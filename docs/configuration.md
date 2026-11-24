@@ -76,3 +76,23 @@ remove any enabling environment override. Reconnect clients to refresh their too
 schema. Existing parked windows can still be restored using an explicit `restore`
 call or `turn-ended`/connection cleanup; disabling does not destroy a display while
 it still holds windows. Old running binaries must be restarted after upgrading.
+
+## Background-only policy (fork)
+
+The JoshD94 fork never changes what the user sees unless the host opts in. Each switch reads the
+caller's environment first, then `~/.config/ocu/config.json`:
+
+| Setting | Environment | Default | Effect |
+| --- | --- | --- | --- |
+| `background.allowActivation` | `OPEN_COMPUTER_USE_ALLOW_ACTIVATION` | `false` | Snapshot recovery may unhide/activate/raise the app; the activation-only click fallback may raise a window. |
+| `background.allowAppLaunch` | `OPEN_COMPUTER_USE_ALLOW_APP_LAUNCH` | `false` | `get_app_state` may launch an app that is not running. |
+| `background.visualCursor` | `OPEN_COMPUTER_USE_VISUAL_CURSOR` | `false` | Draw the software cursor overlay on screen. |
+| `background.focusGuard` | `OPEN_COMPUTER_USE_FOCUS_GUARD` | `true` | Revert a target's self-activation or key-window theft after each call and report it. |
+| `background.refuseSecurePrompts` | `OPEN_COMPUTER_USE_REFUSE_SECURE_PROMPTS` | `true` | Refuse input while secure keyboard input is on or a system auth/consent prompt is on screen. |
+| `apps.blocked` | `OPEN_COMPUTER_USE_BLOCKED_APPS` (comma list) | `[]` | Bundle ids blocked in addition to the defaults. |
+| `apps.allowed` | `OPEN_COMPUTER_USE_ALLOWED_APPS` (comma list) | `[]` | Bundle ids removed from the default blocklist. |
+
+The default blocklist adds Keychain Access, Passwords, 1Password 7, KeePassXC, Terminal, iTerm2,
+Ghostty, Warp, Alacritty, kitty, WezTerm, Hyper, System Settings and the system prompt agents to
+upstream's password managers. Edit the file directly for these keys.
+

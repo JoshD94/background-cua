@@ -17,6 +17,26 @@ This project was inspired by OpenAI's [Codex Computer Use](https://openai.com/in
 
 I started this repo with my [harness template](https://github.com/iFurySt/harness-template), a template for quickly spinning up AI-first projects. It has been one of our most useful workflows lately, especially for nearly 100% AI-generated projects. I also wrote [a post](https://www.ifuryst.com/blog/2026/speedrunning-the-ai-era/) about the methodology behind it.
 
+## Fork additions
+
+This fork ([JoshD94/open-computer-use](https://github.com/JoshD94/open-computer-use)) makes macOS
+Computer Use strictly background-only, for a user who keeps working on the same Mac:
+
+- **No focus changes by default.** No app activation, raise, launch or on-screen cursor overlay unless
+  the host opts in. A focus guard reverts a target app's self-activation or key-window theft and
+  reports it in the result (approach from Cua Driver, MIT).
+- **Window targeting.** `window_id` / `window_title` on `get_app_state` and every action; the
+  state lists the app's windows. A target never falls back to the user's key window.
+- **`type_text` with `element_index`** inserts into that element through accessibility (web
+  textareas, contenteditable, background windows) and reads it back.
+- **Safety.** Input is refused while secure input or a system auth/consent prompt is up; the default
+  blocklist covers password managers, Keychain, terminals and System Settings (configurable).
+- **`pid:1234` app queries**, per-call `elapsed_ms` in `call --calls`, hidden apps parked on the
+  agent display before they are shown, and a focus regression gate (`make focus-gate`).
+
+Settings: [Background-only policy](docs/configuration.md#background-only-policy-fork). Agent
+guidance: [skills/ocu-background](skills/ocu-background/SKILL.md).
+
 ## Demos
 
 ### Codex App and Codex CLI
