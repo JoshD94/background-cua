@@ -209,6 +209,53 @@ class MCP:
             self.p.kill()
 
 
+class CuaMCP:
+    """Runs the same steps through the unified cua server (JS REPL), one app binding per session."""
+
+    def __init__(self, app):
+        env = dict(os.environ, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED="true")
+        self.p = subprocess.Popen([os.environ.get("CUA_MCP", os.path.expanduser("~/.local/bin/cua-mcp"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, bufsize=1)
+        self.next_id = 0
+        self.app = app
+        self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "focus-gate", "version": "1"}})
+        self.run(f"var app = await cua.getApp({json.dumps(app)}, {{ initialState: false }}); 'bound'")
+
+    request = MCP.request
+
+    def run(self, code):
+        result = self.request("tools/call", {"name": "cua", "arguments": {"code": code, "timeout_ms": 60000}})
+        text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+        return text, bool(result.get("isError"))
+
+    def call(self, tool, arguments):
+        a = {k: v for k, v in arguments.items() if k != "app"}
+        if tool == "get_app_state":
+            opts = {"full": True, "emit": False, "screenshot": bool(a.get("include_screenshot"))}
+            if a.get("window_placement"):
+                opts["windowPlacement"] = a["window_placement"]
+            if a.get("text_limit"):
+                opts["textLimit"] = a["text_limit"]
+            code = f"var __t = Date.now(); var __s = await app.getAXState({json.dumps(opts)}); var __ms = Date.now() - __t;"
+        else:
+            i = int(a["element_index"]) if "element_index" in a else None
+            act = {
+                "type_text": lambda: f"await app.typeText({json.dumps(a['text'])}, {{ element: {i} }});",
+                "set_value": lambda: f"await app.setValue({i}, {json.dumps(a['value'])});",
+                "click": lambda: f"await app.click({i});",
+            }[tool]()
+            code = f"var __t = Date.now(); {act} var __ms = Date.now() - __t; var __s = await app.getAXState({{ full: true, emit: false }});"
+        code += " nodeRepl.write('MS ' + __ms + String.fromCharCode(10) + __s)"
+        t = time.time()
+        text, is_error = self.run(code)
+        total = int((time.time() - t) * 1000)
+        m = re.match(r"MS (\d+)\n", text)
+        ms = int(m.group(1)) if m else total
+        return (text[m.end():] if m else text), is_error, ms
+
+    def close(self):
+        MCP.close(self)
+
+
 def find_indices(tree):
     want = {
         "name": r"^\s*(\d+) text field .*\bName\b",
@@ -234,6 +281,7 @@ def main():
     ap.add_argument("--launch", action="store_true", help="chrome: launch the throwaway Chrome (needs idle)")
     ap.add_argument("--min-idle", type=int, default=600)
     ap.add_argument("--keep-chrome", action="store_true")
+    ap.add_argument("--via", choices=["ocu", "cua"], default="ocu", help="drive OCU directly or through the unified cua server")
     ap.add_argument("--out", default=os.path.join(CACHE, "gate", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -286,7 +334,8 @@ def main():
         # One MCP session (the path Claude uses): parked windows stay parked until it ends,
         # and every step re-reads element indexes from the previous result, since they shift
         # when the page changes.
-        mcp = MCP()
+        mcp = CuaMCP(app) if args.via == "cua" else MCP()
+        evidence["via"] = args.via
         steps = []
 
         def step(tool, **kw):
