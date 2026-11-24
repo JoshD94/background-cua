@@ -281,6 +281,7 @@ def main():
     ap.add_argument("--launch", action="store_true", help="chrome: launch the throwaway Chrome (needs idle)")
     ap.add_argument("--min-idle", type=int, default=600)
     ap.add_argument("--keep-chrome", action="store_true")
+    ap.add_argument("--bench", type=int, default=0, help="after the gate, time N extra type_text calls and 3 restore/park cycles")
     ap.add_argument("--via", choices=["ocu", "cua"], default="ocu", help="drive OCU directly or through the unified cua server")
     ap.add_argument("--out", default=os.path.join(CACHE, "gate", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args()
@@ -394,6 +395,17 @@ def main():
             evidence["typing_doc_focus"] = sum("docFocus=true" in l for l in log_lines)
             if any("trusted=false" in l for l in log_lines):
                 evidence["untrusted_events"] = [l for l in log_lines if "trusted=false" in l]
+            if args.bench:
+                bench = {"type_text": [], "restore": [], "park": []}
+                for k in range(args.bench):
+                    final = step("type_text", element_index=index("notes", final), text=f" b{k}")
+                    bench["type_text"].append(steps[-1]["ms"])
+                for _ in range(3):
+                    step("get_app_state", window_placement="restore", include_screenshot=False)
+                    bench["restore"].append(steps[-1]["ms"])
+                    final = step("get_app_state", window_placement="agent_display", include_screenshot=False)
+                    bench["park"].append(steps[-1]["ms"])
+                evidence["bench"] = bench
         except GateError as error:
             failures.append(str(error))
         finally:

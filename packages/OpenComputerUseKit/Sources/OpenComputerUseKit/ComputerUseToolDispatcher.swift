@@ -92,6 +92,8 @@ public final class ComputerUseToolDispatcher {
         switch name {
         case "list_apps":
             return service.listApps()
+        case "element_facts":
+            return try service.elementFacts(app: requireString("app", in: arguments), elementIndex: requireElementIndex(in: arguments))
         case "query":
             let matches = try service.query(
                 app: requireString("app", in: arguments),

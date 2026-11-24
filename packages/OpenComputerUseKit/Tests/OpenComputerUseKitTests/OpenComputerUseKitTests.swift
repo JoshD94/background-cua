@@ -288,12 +288,13 @@ final class OpenComputerUseKitTests: XCTestCase {
     }
 
     func testToolDefinitionCount() {
-        XCTAssertEqual(ToolDefinitions.all.count, 11)
+        XCTAssertEqual(ToolDefinitions.all.count, 15)
         XCTAssertEqual(
             ToolDefinitions.all.map(\.name).sorted(),
             [
                 "click",
                 "drag",
+                "element_facts",
                 "get_app_state",
                 "list_apps",
                 "perform_secondary_action",
@@ -303,6 +304,9 @@ final class OpenComputerUseKitTests: XCTestCase {
                 "select_text",
                 "set_value",
                 "type_text",
+                "window_capture",
+                "window_list",
+                "window_record",
             ]
         )
     }

@@ -117,6 +117,18 @@ public enum ToolDefinitions {
             )
         ),
         ToolDefinition(
+            name: "element_facts",
+            description: "Facts about one element for credential fill engines: the app bundle id, whether it is a masked password field, a text field or other, and the URL of the web page that contains it. No values. This tool is part of plugin `Computer Use`.",
+            annotations: readOnlyAnnotations(),
+            inputSchema: objectSchema(
+                properties: [
+                    "app": stringProperty(description: "App name or bundle identifier"),
+                    "element_index": stringProperty(description: "Element index from the latest get_app_state"),
+                ],
+                required: ["app", "element_index"]
+            )
+        ),
+        ToolDefinition(
             name: "get_app_state",
             description: "Start an app use session if needed, then get the state of the app's key window and return a screenshot and accessibility tree. This must be called once per assistant turn before interacting with the app. This tool is part of plugin `Computer Use`.",
             annotations: defaultAnnotations(),

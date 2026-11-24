@@ -759,6 +759,8 @@ public final class ComputerUseService {
     /// for one after every action.
     private var screenshotPreference: [pid_t: Bool] = [:]
 
+    private var axTextInsertIgnored: Set<String> = []
+
     /// Point this and later calls for `query` at one window. An empty target
     /// changes nothing.
     public func targetWindow(app query: String, _ target: WindowTarget) throws {
@@ -1205,13 +1207,15 @@ public final class ComputerUseService {
         if text.isEmpty { return try actionResult(for: query) }
         let pid = snapshot.app.pid
         let before = stringValue(of: element, attribute: kAXValueAttribute) ?? ""
-        _ = try? focusTextEntry(element)
+        _ = try? focusTextEntry(element, verifyTimeout: 0.1)
         var delivery = "accessibility"
         let current = { self.stringValue(of: element, attribute: kAXValueAttribute) ?? "" }
         let landedCheck = { (now: String) in now != before && typedTextLanded(text, before: before, after: now) }
         var landed = false
-        if try typeTextUsingAccessibility(text, on: element, pid: pid, requireFocus: false) {
+        let engineKey = "\(pid):\(stringValue(of: element, attribute: kAXRoleAttribute) ?? "?")"
+        if !axTextInsertIgnored.contains(engineKey), try typeTextUsingAccessibility(text, on: element, pid: pid, requireFocus: false) {
             landed = pollUntil(timeout: 0.15) { landedCheck(current()) }
+            if !landed, current() == before { axTextInsertIgnored.insert(engineKey) }
         }
         // Nothing applied (some engines ignore AX text writes in an inactive app): key
         // events to the target window, after focusing the element. Only when the value
@@ -1298,6 +1302,42 @@ public final class ComputerUseService {
         }
 
         return SkyKeyboardTarget(windowID: windowID, pid: snapshot.app.pid)
+    }
+
+    public func elementFacts(app query: String, elementIndex: String) throws -> ToolCallResult {
+        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+        guard let element = record.element else {
+            throw ComputerUseError.stateUnavailable("element \(elementIndex) is not an accessibility element")
+        }
+        let role = stringValue(of: element, attribute: kAXRoleAttribute)
+        let kind = isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) ? "secure"
+            : Self.isTextEntryRole(role) ? "text" : "other"
+        var webArea: AXUIElement?
+        var current = element
+        for _ in 0..<64 {
+            if stringValue(of: current, attribute: kAXRoleAttribute) == "AXWebArea" { webArea = current; break }
+            guard let parent = copyParent(of: current) else { break }
+            current = parent
+        }
+        var url: String?
+        if let webArea {
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(webArea, "AXURL" as CFString, &value) == .success, let value {
+                url = (value as? URL)?.absoluteString ?? (value as? String)
+            }
+            guard url != nil else {
+                throw ComputerUseError.stateUnavailable("element \(elementIndex) is in web content whose URL cannot be read")
+            }
+        }
+        let facts: [String: Any] = [
+            "app_id": snapshot.app.bundleIdentifier ?? NSNull(),
+            "element_kind": kind,
+            "role": role ?? NSNull(),
+            "url": url ?? NSNull(),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: facts, options: [.sortedKeys])
+        return .text(String(decoding: data, as: UTF8.self))
     }
 
     public func setValue(app query: String, elementIndex: String, value: String) throws -> ToolCallResult {
@@ -1971,7 +2011,7 @@ public final class ComputerUseService {
     /// 点击文本输入框的语义是把键盘焦点放进去。SwiftUI 的搜索框（Contacts 实测）没有 AXPress，
     /// 只有 AXConfirm / AXShowMenu：按 AXConfirm 等于提交搜索，焦点仍留在列表上，随后 type_text 必然失败。
     /// 所以先设 AXFocused，并核实应用的焦点元素确实换成了它；失败再走原来的动作链。
-    private func focusTextEntry(_ element: AXUIElement) throws -> AccessibilityWriteOutcome {
+    private func focusTextEntry(_ element: AXUIElement, verifyTimeout: TimeInterval = 0.3) throws -> AccessibilityWriteOutcome {
         guard isSettable(element: element, attribute: kAXFocusedAttribute) else { return .notApplied }
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success else { return .notApplied }
@@ -1979,7 +2019,8 @@ public final class ComputerUseService {
             return .notApplied
         }
         // 焦点可能落在字段自己的编辑器上（Preview 的 PDF 表单字段聚焦的是里面的文本区），往上数几层也算。
-        let verified = pollUntil(timeout: 0.3) {
+        let verified = pollUntil(timeout: verifyTimeout) {
+            if self.boolValue(of: element, attribute: kAXFocusedAttribute) == true { return true }
             guard let focused = Self.focusedElement(pid: pid) else { return false }
             return self.isElement(element, ancestorOrSelfOf: focused, maximumDepth: 4)
         }
@@ -2524,6 +2565,12 @@ public final class ComputerUseService {
         }
 
         return (value as! AXUIElement)
+    }
+
+    private func boolValue(of element: AXUIElement, attribute: String) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? Bool
     }
 
     private func stringValue(of element: AXUIElement, attribute: String) -> String? {

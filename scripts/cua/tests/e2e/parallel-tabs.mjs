@@ -14,8 +14,8 @@ const PAGE = `<!doctype html><title>cua parallel form</title>
 <label>Name <input id=name></label>
 <label>Plan <select id=plan><option>Free</option><option>Pro</option></select></label>
 <label><input id=agree type=checkbox> I agree</label>
-<button id=go onclick="document.getElementById('out').textContent='Submitted: '+name.value+' / '+plan.value+' / agree='+agree.checked">Submit</button>
-<p id=out>Not submitted</p>${"<p>filler paragraph for a longer page</p>".repeat(40)}`;
+<button id=go onclick="const g=id=>document.getElementById(id); g('out').textContent='Submitted: '+g('name').value+' / '+g('plan').value+' / agree='+g('agree').checked">Submit</button>
+<p id=out>Not submitted</p>${Array.from({ length: 120 }, (_, i) => `<p><a href="#item${i}">Related item ${i}</a></p>`).join("")}`;
 const server = createServer((req, res) => { res.setHeader("content-type", "text/html"); res.end(PAGE); });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}/form`;

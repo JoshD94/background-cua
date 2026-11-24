@@ -104,6 +104,7 @@ final class AgentDisplay: @unchecked Sendable {
     // Fallback sleeps when the observation SPIs are unavailable.
     static let displayFallbackSettle: TimeInterval = 0.5
     static let moveFallbackSettle: TimeInterval = 1.0
+    static let linger = InputTiming.milliseconds("OPEN_COMPUTER_USE_AGENT_DISPLAY_LINGER_MS", default: 15_000)
 
     struct ParkedWindow {
         let pid: pid_t
@@ -117,6 +118,7 @@ final class AgentDisplay: @unchecked Sendable {
     private(set) var displaySpaceIDs: Set<UInt64> = []
     private var parked: [CGWindowID: ParkedWindow] = [:]
     private var exitHookInstalled = false
+    private var destroyGeneration = 0
     /// Fork: apps that were hidden when parked and unhidden on the agent
     /// display. They are hidden again before a window returns.
     private var unhiddenApps: Set<pid_t> = []
@@ -153,6 +155,7 @@ final class AgentDisplay: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        destroyGeneration += 1
         let bounds = try ensureDisplay()
         if parked[windowID] != nil {
             return bounds
@@ -208,12 +211,13 @@ final class AgentDisplay: @unchecked Sendable {
     }
 
     /// Put a parked window back where it was.
-    func restore(windowID: CGWindowID) throws {
+    func restore(windowID: CGWindowID, lingering: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = parked[windowID] else {
             return
         }
+        let destroyDisplayIfIdle = { self.destroyDisplayIfIdle(lingering: lingering) }
         let start = TimingLog.now()
         if unhiddenApps.remove(entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
             _ = app.hide()
@@ -271,7 +275,7 @@ final class AgentDisplay: @unchecked Sendable {
         var firstError: Error?
         for windowID in windowIDs {
             do {
-                try restore(windowID: windowID)
+                try restore(windowID: windowID, lingering: true)
             } catch {
                 firstError = firstError ?? error
             }
@@ -416,9 +420,19 @@ final class AgentDisplay: @unchecked Sendable {
         return windows
     }
 
-    private func destroyDisplayIfIdle() {
-        if parked.isEmpty {
+    private func destroyDisplayIfIdle(lingering: Bool = false) {
+        guard parked.isEmpty else { return }
+        destroyGeneration += 1
+        guard lingering, Self.linger > 0, displayID != 0 else {
             destroyDisplay()
+            return
+        }
+        let generation = destroyGeneration
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.linger) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.destroyGeneration == generation, self.parked.isEmpty { self.destroyDisplay() }
         }
     }
 
