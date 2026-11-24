@@ -442,8 +442,13 @@ export function createCuaApi(native, activeOutput) {
 }
 
 export class PersistentJavaScriptSession {
-  constructor({ native }) {
+  // createApi/afterEval/showResult let other front ends (scripts/cua) reuse this REPL with
+  // their own API object; the defaults keep the Open Computer Use behavior.
+  constructor({ native, createApi = createCuaApi, afterEval, showResult = false }) {
     this.native = native;
+    this.createApi = createApi;
+    this.afterEval = afterEval;
+    this.showResult = showResult;
     this.active = null;
     this.reset();
   }
@@ -512,7 +517,7 @@ export class PersistentJavaScriptSession {
     Object.freeze(nodeRepl);
     this.nodeRepl = nodeRepl;
     Object.defineProperty(this.repl.context, "nodeRepl", { value: nodeRepl, configurable: false, writable: false });
-    Object.defineProperty(this.repl.context, "cua", { value: createCuaApi(this.native, () => this.#currentOutput()), configurable: false, writable: false });
+    Object.defineProperty(this.repl.context, "cua", { value: this.createApi(this.native, () => this.#currentOutput()), configurable: false, writable: false });
   }
 
   async run(code, timeoutMs = DEFAULT_TIMEOUT_MS, requestMeta = {}) {
@@ -534,6 +539,13 @@ export class PersistentJavaScriptSession {
       const value = enforceTimeout
         ? await Promise.race([evaluation, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`js execution timed out after ${timeoutMs} ms; session reset`)), timeoutMs); })])
         : await evaluation;
+      if (this.afterEval) {
+        await new Promise((resolve, reject) => {
+          active.reject = reject;
+          evaluationOwner.run(active, () => this.repl.eval(this.afterEval, this.repl.context, "open-computer-use-repl-after", error => error ? reject(error) : resolve()));
+        });
+      }
+      if (content.length === 0 && this.showResult && value !== undefined) content.push({ type: "text", text: formatValue(value) });
       if (content.length === 0) content.push({ type: "text", text: "(no output)" });
       return { content, isError: false };
     } catch (error) {
@@ -552,8 +564,9 @@ export class PersistentJavaScriptSession {
 // loop can be terminated without hanging the MCP transport. Native tool calls
 // are brokered back to the parent and still execute serially in the native MCP.
 export class WorkerJavaScriptSession {
-  constructor({ native }) {
+  constructor({ native, kernelUrl = new URL("./open-computer-use-kernel.mjs", import.meta.url) }) {
     this.native = native;
+    this.kernelUrl = kernelUrl;
     this.nextId = 1;
     this.pending = new Map();
     this.runQueue = Promise.resolve();
@@ -562,7 +575,7 @@ export class WorkerJavaScriptSession {
   }
 
   #start() {
-    const worker = new Worker(new URL("./open-computer-use-kernel.mjs", import.meta.url));
+    const worker = new Worker(this.kernelUrl);
     this.worker = worker;
     worker.on("message", message => void this.#onMessage(worker, message));
     worker.on("error", error => {

@@ -1,0 +1,167 @@
+// Backends the unified cua server talks to. Each keeps one persistent connection.
+//   ocu: Open Computer Use native MCP (stdio child; it proxies to the LaunchServices app agent
+//        that holds the Accessibility and Screen Recording grants).
+//   obu: Open Browser Use native host (Unix socket written by the Brave extension's host).
+import { createConnection } from "node:net";
+import { existsSync, readFileSync } from "node:fs";
+import { endianness } from "node:os";
+import path from "node:path";
+import { JsonLinePeer } from "../node-repl/open-computer-use-repl.mjs";
+
+const OCU_APP = "/Applications/Open Computer Use.app/Contents/MacOS/OpenComputerUse";
+
+export function ocuCommand(env = process.env) {
+  if (env.CUA_OCU_COMMAND) return { command: env.CUA_OCU_COMMAND, args: (env.CUA_OCU_ARGS ?? "mcp").split(/\s+/).filter(Boolean) };
+  return { command: OCU_APP, args: ["mcp"] };
+}
+
+export class OcuBackend {
+  constructor({ command, args } = ocuCommand()) {
+    this.command = command;
+    this.args = args;
+    this.peer = null;
+    this.tools = null;
+    this.starting = null;
+  }
+
+  async #ready() {
+    if (this.peer && !this.peer.closed) return this.peer;
+    if (!this.starting) {
+      this.starting = (async () => {
+        // Actions return a short status; state is read explicitly (and diffed) by the adapter.
+        // The visual cursor overlay is drawn on Joshua's screen, so it stays off.
+        const env = { ...process.env, OPEN_COMPUTER_USE_ACTION_READ_BACK: "0", OPEN_COMPUTER_USE_VISUAL_CURSOR: "0" };
+        const peer = new JsonLinePeer({ command: this.command, args: this.args, env });
+        await peer.initialize();
+        const listed = await peer.request("tools/list", {});
+        this.tools = new Set((listed?.tools ?? []).map(tool => tool.name));
+        this.peer = peer;
+        return peer;
+      })().finally(() => { this.starting = null; });
+    }
+    return this.starting;
+  }
+
+  async has(tool) { await this.#ready(); return this.tools.has(tool); }
+
+  async call(name, args = {}, timeoutMs = 30_000) {
+    const peer = await this.#ready();
+    return peer.request("tools/call", { name, arguments: args }, timeoutMs);
+  }
+
+  endSession() { this.peer?.endSession(); }
+  close() { this.peer?.close(); this.peer = null; }
+}
+
+function socketDir(env = process.env) {
+  return env.OPEN_BROWSER_USE_SOCKET_DIR || "/tmp/open-browser-use";
+}
+
+export function readActiveSocket(env = process.env) {
+  const file = path.join(socketDir(env), "active.json");
+  if (!existsSync(file)) return null;
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+}
+
+function encodeFrame(value) {
+  const payload = Buffer.from(JSON.stringify(value), "utf8");
+  const header = Buffer.alloc(4);
+  if (endianness() === "LE") header.writeUInt32LE(payload.length, 0); else header.writeUInt32BE(payload.length, 0);
+  return Buffer.concat([header, payload]);
+}
+
+export class ObuBackend {
+  constructor({ sessionId = `cua-${process.pid}`, env = process.env } = {}) {
+    this.env = env;
+    this.sessionId = sessionId;
+    this.turnId = `turn-${Date.now()}`;
+    this.socket = null;
+    this.socketPath = null;
+    this.buffer = Buffer.alloc(0);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.connecting = null;
+  }
+
+  status() {
+    const record = readActiveSocket(this.env);
+    return { socket: record?.socketPath ?? null, connected: Boolean(this.socket && !this.socket.destroyed) };
+  }
+
+  async #connect() {
+    if (this.socket && !this.socket.destroyed) return this.socket;
+    if (!this.connecting) {
+      this.connecting = new Promise((resolve, reject) => {
+        const record = readActiveSocket(this.env);
+        if (!record?.socketPath || !existsSync(record.socketPath)) {
+          reject(new Error("Browser bridge is not running: no Open Browser Use host socket. The Brave extension must be installed and enabled (browser lane)."));
+          return;
+        }
+        const socket = createConnection(record.socketPath);
+        socket.once("connect", () => { this.socket = socket; this.socketPath = record.socketPath; resolve(socket); });
+        socket.once("error", reject);
+        socket.on("data", chunk => this.#onData(chunk));
+        socket.on("close", () => {
+          if (this.socket === socket) this.socket = null;
+          for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("Browser bridge socket closed")); }
+          this.pending.clear();
+        });
+      }).finally(() => { this.connecting = null; });
+    }
+    return this.connecting;
+  }
+
+  #onData(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    while (this.buffer.length >= 4) {
+      const length = endianness() === "LE" ? this.buffer.readUInt32LE(0) : this.buffer.readUInt32BE(0);
+      if (this.buffer.length < 4 + length) return;
+      const payload = this.buffer.subarray(4, 4 + length);
+      this.buffer = this.buffer.subarray(4 + length);
+      let message;
+      try { message = JSON.parse(payload.toString("utf8")); } catch { continue; }
+      const pending = message?.id !== undefined ? this.pending.get(String(message.id)) : undefined;
+      if (!pending) continue; // notifications are not used yet
+      this.pending.delete(String(message.id));
+      clearTimeout(pending.timer);
+      if (message.error) pending.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
+      else pending.resolve(message.result);
+    }
+  }
+
+  async request(method, params = {}, timeoutMs = 15_000) {
+    const socket = await this.#connect();
+    const id = String(this.nextId++);
+    const frame = encodeFrame({ jsonrpc: "2.0", id, method, params: { session_id: this.sessionId, turn_id: this.turnId, ...params } });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Browser bridge ${method} timed out after ${timeoutMs} ms`)); }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      socket.write(frame);
+    });
+  }
+
+  close() { this.socket?.end(); this.socket = null; }
+}
+
+// One object the JS worker brokers all requests through: "ocu:<tool>", "obu:<method>", "host:<op>".
+export class Router {
+  constructor({ ocu, obu, host = {} }) {
+    this.ocu = ocu;
+    this.obu = obu;
+    this.host = host;
+  }
+
+  async request(method, params = {}, timeoutMs) {
+    const colon = method.indexOf(":");
+    const backend = method.slice(0, colon), name = method.slice(colon + 1);
+    if (backend === "ocu") {
+      if (name === "?has") return this.ocu.has(params.tool);
+      return this.ocu.call(name, params, timeoutMs ?? 30_000);
+    }
+    if (backend === "obu") return this.obu.request(name, params, timeoutMs ?? 15_000);
+    if (backend === "host" && typeof this.host[name] === "function") return this.host[name](params);
+    throw new Error(`Unknown backend request ${method}`);
+  }
+
+  endSession() { this.ocu.endSession(); }
+}
