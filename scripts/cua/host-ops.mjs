@@ -99,11 +99,15 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     const framesDir = mkdtempSync(path.join(os.tmpdir(), "cua-tabrec-"));
     const file = path.join(recordingsDir, `${id}.mp4`);
     await obu.request("attach", { tabId });
-    const state = { id, tabId, path: file, framesDir, fps, startedAt: Date.now(), frames: 0, written: 0, bytes: 0, last: null, stopped: false, maxBytes: maxMB * 1024 * 1024 };
+    for (const [method, commandParams] of [["Emulation.setFocusEmulationEnabled", { enabled: true }], ["Page.setWebLifecycleState", { state: "active" }]]) {
+      await obu.request("executeCdp", { target: { tabId }, method, commandParams }).catch(() => {});
+    }
+    const state = { id, tabId, path: file, framesDir, fps, maxEdge, startedAt: Date.now(), frames: 0, written: 0, bytes: 0, last: null, stopped: false, maxBytes: maxMB * 1024 * 1024 };
     state.unsubscribe = obu.onNotification(message => {
       const p = message.params ?? {};
       if (message.method !== "onCDPEvent" || p.method !== "Page.screencastFrame" || p.source?.tabId !== tabId) return;
       state.last = Buffer.from(p.params.data, "base64");
+      state.lastAt = Date.now();
       state.frames++;
       obu.request("executeCdp", { target: { tabId }, method: "Page.screencastFrameAck", commandParams: { sessionId: p.params.sessionId } }).catch(() => {});
     });
@@ -114,6 +118,17 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
       state.written++;
       state.bytes += state.last.length;
     }, Math.round(1000 / fps));
+    const poll = async () => {
+      while (!state.stopped) {
+        const started = Date.now();
+        if (started - (state.lastAt ?? 0) > 400) {
+          const shot = await obu.request("executeCdp", { target: { tabId }, method: "Page.captureScreenshot", commandParams: { format: "jpeg", quality: 75 } }).catch(() => null);
+          if (shot?.data && !state.stopped) { state.last = Buffer.from(shot.data, "base64"); state.polled = (state.polled ?? 0) + 1; }
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.max(10, Math.round(1000 / fps) - (Date.now() - started))));
+      }
+    };
+    poll();
     state.limit = setTimeout(() => { stopTabRecording({ id }).catch(() => {}); }, maxSeconds * 1000);
     tabRecordings.set(id, state);
     return { id, path: file };
@@ -135,10 +150,10 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     if (!state.written) result = { id, error: "no frames received", seconds };
     else if (!ffmpeg) result = { id, framesDir: state.framesDir, frames: state.written, seconds, error: "ffmpeg not found" };
     else {
-      const encoded = await run(ffmpeg, ["-y", "-loglevel", "error", "-framerate", String(state.fps), "-i", path.join(state.framesDir, "%06d.jpg"), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", state.path]);
+      const encoded = await run(ffmpeg, ["-y", "-loglevel", "error", "-framerate", String(state.fps), "-i", path.join(state.framesDir, "%06d.jpg"), "-vf", `scale='if(gt(iw,ih),min(${state.maxEdge},iw),-2)':'if(gt(iw,ih),-2,min(${state.maxEdge},ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", state.path]);
       if (encoded.ok) {
         rmSync(state.framesDir, { recursive: true, force: true });
-        result = { id, path: state.path, seconds: Math.round(seconds * 10) / 10, frames: state.written, framesReceived: state.frames, bytes: statSync(state.path).size };
+        result = { id, path: state.path, seconds: Math.round(seconds * 10) / 10, frames: state.written, screencastFrames: state.frames, polledFrames: state.polled ?? 0, bytes: statSync(state.path).size };
       } else result = { id, framesDir: state.framesDir, frames: state.written, seconds, error: encoded.stderr };
     }
     state.result = result;
