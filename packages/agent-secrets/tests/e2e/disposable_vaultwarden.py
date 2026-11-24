@@ -20,6 +20,7 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -59,9 +60,17 @@ def http(url, data=None, headers=None, form=False):
             body = json.dumps(data).encode()
             h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=h)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        raw = r.read()
-    return json.loads(raw) if raw.strip() else None
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raise SystemExit("%s -> HTTP %s: %s" % (url.split("/", 3)[-1], e.code, e.read()[:200]))
+    if not raw.strip():
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw.decode().strip().strip('"')
 
 
 def register(base):
