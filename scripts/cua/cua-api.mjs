@@ -406,6 +406,12 @@ export function createCua({ rpc, output, documentation }) {
       if (target.title) args.title = target.title;
       return startRecording(args, { ...target, ...options });
     },
+    async finalize(options = {}) {
+      const keep = (options.keep ?? []).map(entry => typeof entry === "object" ? { tabId: entry.tabId ?? entry.id, status: entry.status ?? "handoff" } : { tabId: entry, status: "handoff" });
+      const result = await obu("finalizeTabs", { keep });
+      for (const key of [...lastState.keys()]) if (key.startsWith("tab:")) lastState.delete(key);
+      return result;
+    },
     async credentials(query, options = {}) {
       const items = await rpc("host:credentials", { query: query ?? null, url: options.url ?? null });
       if (options.emit !== false) write(items.map(i => `${i.id} ${i.name}${i.uris?.length ? ` — ${i.uris.slice(0, 3).join(", ")}` : ""}${i.has_totp ? " [totp]" : ""}`).join("\n") || "(no matching vault items)", "cua.credentials");

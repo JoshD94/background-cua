@@ -151,7 +151,8 @@ export async function runServer() {
 
   function send(message) { process.stdout.write(`${JSON.stringify(message)}\n`); }
   let closing;
-  const shutdown = () => closing ??= session.close().then(() => host.close()).finally(() => { ocu.close(); obu.close(); });
+  const finalizeTabs = () => obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : Promise.resolve();
+  const shutdown = () => closing ??= session.close().then(() => host.close()).then(finalizeTabs).finally(() => { ocu.close(); obu.close(); });
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => void shutdown().finally(() => process.exit(0)));
   process.stdin.on("end", () => void queue.finally(shutdown).finally(() => process.exit(0)));
 }

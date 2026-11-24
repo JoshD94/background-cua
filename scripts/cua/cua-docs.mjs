@@ -23,6 +23,7 @@ Tabs (Brave via the Open Browser Use extension; works on background tabs, no foc
   tab = await cua.getTab(id | "title or url text" | { url })  · tab = await cua.createTab(url)  (agent tab in a collapsed group; use this for your own work)
   await tab.getAXState({ full?, viewport?, all?, textLimit? }) · tab.click(i) · tab.fill(i, text) · tab.select(i, option) · tab.check(i, bool) · await tab.text(selector?)
   tab.goto(url) · tab.evaluate("js expr") · tab.screenshot() · rec = await tab.record({ fps?, maxSeconds? }); await rec.stop()  (all work on background tabs)
+  await cua.finalize({ keep?: [tabId] })  closes your agent tabs (kept ones stay for Joshua) and releases claimed tabs; also runs when the session ends
 Credentials (Bitwarden through agent-secrets; you never see a secret):
   await cua.credentials("github")  → names, ids, URIs only
   await tab.fillCredential(i, { field: "username" | "password" | "totp" | "field:<name>", item? })  → "filled" or "refused: …"
