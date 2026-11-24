@@ -3,7 +3,7 @@
 //        that holds the Accessibility and Screen Recording grants).
 //   obu: Open Browser Use native host (Unix socket written by the Brave extension's host).
 import { createConnection } from "node:net";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { endianness } from "node:os";
 import path from "node:path";
 import { JsonLinePeer } from "../node-repl/open-computer-use-repl.mjs";
@@ -54,7 +54,22 @@ export class OcuBackend {
 }
 
 function socketDir(env = process.env) {
-  return env.OPEN_BROWSER_USE_SOCKET_DIR || "/tmp/open-browser-use";
+  return env.OPEN_BROWSER_USE_SOCKET_DIR || env.OBU_SOCKET_DIR || "/tmp/open-browser-use";
+}
+
+// Same discovery as the browser lane's agent-tabs: OBU_SOCKET, else the newest *.sock (one per
+// connected browser profile), else active.json.
+export function socketCandidates(env = process.env) {
+  if (env.OBU_SOCKET) return [env.OBU_SOCKET];
+  const dir = socketDir(env);
+  let socks = [];
+  try {
+    socks = readdirSync(dir).filter(f => f.endsWith(".sock")).map(f => path.join(dir, f))
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  } catch {}
+  const record = readActiveSocket(env)?.socketPath;
+  if (record && !socks.includes(record)) socks.push(record);
+  return socks;
 }
 
 export function readActiveSocket(env = process.env) {
@@ -84,31 +99,35 @@ export class ObuBackend {
   }
 
   status() {
-    const record = readActiveSocket(this.env);
-    return { socket: record?.socketPath ?? null, connected: Boolean(this.socket && !this.socket.destroyed) };
+    return { socket: this.socketPath ?? socketCandidates(this.env)[0] ?? null, connected: Boolean(this.socket && !this.socket.destroyed) };
   }
 
   async #connect() {
     if (this.socket && !this.socket.destroyed) return this.socket;
     if (!this.connecting) {
-      this.connecting = new Promise((resolve, reject) => {
-        const record = readActiveSocket(this.env);
-        if (!record?.socketPath || !existsSync(record.socketPath)) {
-          reject(new Error("Browser bridge is not running: no Open Browser Use host socket. The Brave extension must be installed and enabled (browser lane)."));
-          return;
+      this.connecting = (async () => {
+        for (const candidate of socketCandidates(this.env)) {
+          try { return await this.#open(candidate); } catch {}
         }
-        const socket = createConnection(record.socketPath);
-        socket.once("connect", () => { this.socket = socket; this.socketPath = record.socketPath; resolve(socket); });
-        socket.once("error", reject);
+        throw new Error("Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension; check `agent-tabs status`).");
+      })().finally(() => { this.connecting = null; });
+    }
+    return this.connecting;
+  }
+
+  #open(socketPath) {
+    return new Promise((resolve, reject) => {
+        const socket = createConnection(socketPath);
+        const timer = setTimeout(() => { socket.destroy(); reject(new Error("connect timeout")); }, 800);
+        socket.once("connect", () => { clearTimeout(timer); this.socket = socket; this.socketPath = socketPath; resolve(socket); });
+        socket.once("error", error => { clearTimeout(timer); reject(error); });
         socket.on("data", chunk => this.#onData(chunk));
         socket.on("close", () => {
           if (this.socket === socket) this.socket = null;
           for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("Browser bridge socket closed")); }
           this.pending.clear();
         });
-      }).finally(() => { this.connecting = null; });
-    }
-    return this.connecting;
+    });
   }
 
   #onData(chunk) {

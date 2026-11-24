@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 function start() {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../cua-mcp.mjs", import.meta.url))], {
-    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent" },
+    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent", OBU_SOCKET_DIR: "/nonexistent" },
     stdio: ["pipe", "pipe", "inherit"] });
   const pending = new Map(); let next = 1;
   readline.createInterface({ input: child.stdout }).on("line", l => { const m = JSON.parse(l); pending.get(m.id)?.(m); });
