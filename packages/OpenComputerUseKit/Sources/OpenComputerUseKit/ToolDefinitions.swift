@@ -34,6 +34,7 @@ public enum ToolDefinitions {
     }
 
     static func configured(virtualDisplayEnabled: Bool) -> [ToolDefinition] {
+        let definitions = Self.definitions.map(withWindowTargeting)
         guard !virtualDisplayEnabled else { return definitions }
         return definitions.map { tool in
             guard tool.name == "get_app_state" else { return tool }
@@ -43,6 +44,17 @@ public enum ToolDefinitions {
             schema["properties"] = properties
             return ToolDefinition(name: tool.name, description: tool.description, annotations: tool.annotations, inputSchema: schema)
         }
+    }
+
+    /// Fork: every tool that reads or acts on an app's window can name the window.
+    private static func withWindowTargeting(_ tool: ToolDefinition) -> ToolDefinition {
+        guard tool.name != "list_apps", tool.name != "query" else { return tool }
+        var schema = tool.inputSchema
+        var properties = schema["properties"] as? [String: Any] ?? [:]
+        properties["window_id"] = positiveIntegerProperty(description: "Use this window of the app (window_id from get_app_state) instead of its key window. Later calls for the app keep using it until get_app_state is called without a window.")
+        properties["window_title"] = stringProperty(description: "Use the app's window whose title contains this text (case-insensitive; must match exactly one window).")
+        schema["properties"] = properties
+        return ToolDefinition(name: tool.name, description: tool.description, annotations: tool.annotations, inputSchema: schema)
     }
 
     private static let definitions: [ToolDefinition] = [
@@ -204,12 +216,13 @@ public enum ToolDefinitions {
         ),
         ToolDefinition(
             name: "type_text",
-            description: "Type literal text using keyboard input. This tool is part of plugin `Computer Use`.",
+            description: "Type literal text. With element_index the text is inserted into that element (focused through accessibility, read back afterwards), which works in background windows, web textareas and contenteditable editors; prefer it. Without element_index it goes to the app's focused element. This tool is part of plugin `Computer Use`.",
             annotations: defaultAnnotations(),
             inputSchema: objectSchema(
                 properties: [
                     "app": stringProperty(description: "App name or bundle identifier"),
                     "text": stringProperty(description: "Literal text to type"),
+                    "element_index": stringProperty(description: "Text element to type into (inserted at its caret)"),
                     "key_method": keyMethodProperty(),
                 ],
                 required: ["app", "text"]

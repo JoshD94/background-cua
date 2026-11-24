@@ -398,6 +398,23 @@ func screenshotPixelToWindowPoint(
     )
 }
 
+/// Fork: whether typed text shows up in an element's value. Web editors may
+/// turn spaces into no-break spaces and newlines into paragraph breaks.
+func typedTextLanded(_ text: String, before: String, after: String) -> Bool {
+    func normalized(_ value: String) -> String {
+        value.replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{2029}", with: "\n")
+    }
+    let typed = normalized(text), now = normalized(after)
+    guard !typed.isEmpty else { return true }
+    if now.contains(typed) { return true }
+    // A multi-line insert may be split into blocks; every line must be there.
+    let lines = typed.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    return !lines.isEmpty && lines.allSatisfy { now.contains($0) } && now.count > normalized(before).count
+}
+
 /// AX ranges use UTF-16. Reject unavailable, out-of-bounds or split-surrogate ranges.
 func typedTextReplacement(value: String, selection: CFRange, text: String) -> (value: String, caret: Int)? {
     let units = Array(value.utf16)
@@ -718,6 +735,39 @@ public final class ComputerUseService {
 
     public func clearQueryIndexes() { targetedElements.clear() }
 
+    /// Fork: apps launched hidden (`open -g -j`) and unhidden only once every
+    /// window sits on the agent display, so nothing ever appears on the user's
+    /// screen. `restore` hides them again first (AgentDisplay).
+    private func unhideIfOnlyParkedWindows(_ app: RunningAppDescriptor) {
+        let running = app.runningApplication
+        guard running.isHidden else { return }
+        let windows = WindowTargeting.windows(appElement: AXUIElementCreateApplication(app.pid))
+        guard !windows.isEmpty, windows.allSatisfy({ $0.windowID.map(AgentDisplay.shared.isParked) ?? false }) else { return }
+        AgentDisplay.shared.noteUnhidden(pid: app.pid)
+        // Unhiding orders the app's windows in without activating it.
+        _ = running.unhide()
+        _ = pollUntil(timeout: 1.0) { !running.isHidden }
+    }
+
+    /// Fork: the window each app's calls read and act on, by pid, once an agent
+    /// has targeted one (window_id / window_title). Never silently replaced by
+    /// the key window; get_app_state without a target clears it.
+    private var windowTargets: [pid_t: CGWindowID] = [:]
+
+    /// Fork: whether action results carry a screenshot follows the app's last
+    /// get_app_state, so an agent that reads without screenshots does not pay
+    /// for one after every action.
+    private var screenshotPreference: [pid_t: Bool] = [:]
+
+    /// Point this and later calls for `query` at one window. An empty target
+    /// changes nothing.
+    public func targetWindow(app query: String, _ target: WindowTarget) throws {
+        guard !target.isEmpty else { return }
+        let app = try AppDiscovery.resolveRunning(query)
+        guard let windowID = try WindowTargeting.windowID(for: target, pid: app.pid) else { return }
+        windowTargets[app.pid] = windowID
+    }
+
     public init() {}
 
     /// An action's result reads the window back, so the app gets a beat to redraw
@@ -753,16 +803,17 @@ public final class ComputerUseService {
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
         windowPlacement: WindowPlacement = .keep,
-        observation: SnapshotObservationOptions = .defaults
+        observation: SnapshotObservationOptions = .defaults,
+        window: WindowTarget = .none
     ) throws -> ToolCallResult {
         if windowPlacement == .agentDisplay { try VirtualDisplayConfig.current.requireEnabled() }
         try observation.validate()
         guard windowPlacement != .keep else {
-            return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation), style: .fullState)
+            return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation, window: window), style: .fullState)
         }
 
         // Explicit placements never activate or raise; they only move the frame.
-        let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation)
+        let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, window: window)
         guard snapshot.mode != .fixture else {
             throw ComputerUseError.message("window_placement '\(windowPlacement.rawValue)' is not supported for fixture apps")
         }
@@ -783,13 +834,16 @@ public final class ComputerUseService {
                 windowID = parentID
             }
             try AgentDisplay.shared.park(windowID: windowID, pid: snapshot.app.pid, window: windowElement)
+            unhideIfOnlyParkedWindows(snapshot.app)
         case .restore:
             try AgentDisplay.shared.restoreAll(pid: snapshot.app.pid)
         case .keep:
             break
         }
 
-        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation), style: .fullState)
+        // The same window, wherever it now is.
+        let placed = snapshot.targetWindowID.map { WindowTarget(windowID: $0) } ?? window
+        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, window: placed), style: .fullState)
     }
 
     public func click(
@@ -1085,7 +1139,10 @@ public final class ComputerUseService {
         )
     }
 
-    public func typeText(app query: String, text: String, keyMethod: KeyMethod = .auto) throws -> ToolCallResult {
+    public func typeText(app query: String, text: String, keyMethod: KeyMethod = .auto, elementIndex: String? = nil) throws -> ToolCallResult {
+        if let elementIndex, keyMethod == .auto {
+            return try typeText(app: query, text: text, intoElement: elementIndex)
+        }
         let snapshot = try currentSnapshot(for: query)
         if snapshot.mode == .fixture {
             try requireAutoKeyMethodForFixture(keyMethod)
@@ -1110,6 +1167,7 @@ public final class ComputerUseService {
         guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
         }
+        try requireFocusInTargetWindow(focused, snapshot: snapshot, tool: "type_text")
         if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
             pauseBeforeReadBack(0.1)
             return try actionResult(for: query)
@@ -1122,6 +1180,68 @@ public final class ComputerUseService {
         try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
         try InputSimulation.typeText(text, pid: snapshot.app.pid)
         return try actionResult(for: query)
+    }
+
+    /// Fork: `type_text` with `element_index` focuses that element through AX
+    /// and inserts the text there (AXSelectedText at the caret, else AXValue
+    /// plus caret), falling back to window-targeted `sky_key` key events. It
+    /// never depends on which window of the app is key, so it works in a
+    /// background window and in a web textarea or contenteditable. The result
+    /// is read back.
+    private func typeText(app query: String, text: String, intoElement elementIndex: String) throws -> ToolCallResult {
+        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+        if snapshot.mode == .fixture {
+            try FixtureBridge.post(FixtureCommand(kind: "type_text", identifier: record.identifier ?? "fixture-input", value: text))
+            Thread.sleep(forTimeInterval: 0.15)
+            return try actionResult(for: query)
+        }
+        guard let element = record.element else {
+            throw ComputerUseError.stateUnavailable("element \(elementIndex) is not an accessibility element")
+        }
+        if isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
+            throw ComputerUseError.permissionDenied("type_text refuses password fields. Ask the user to enter it.")
+        }
+        if text.isEmpty { return try actionResult(for: query) }
+        let pid = snapshot.app.pid
+        let before = stringValue(of: element, attribute: kAXValueAttribute) ?? ""
+        _ = try? focusTextEntry(element)
+        var delivery = "accessibility"
+        let current = { self.stringValue(of: element, attribute: kAXValueAttribute) ?? "" }
+        let landedCheck = { (now: String) in now != before && typedTextLanded(text, before: before, after: now) }
+        var landed = false
+        if try typeTextUsingAccessibility(text, on: element, pid: pid, requireFocus: false) {
+            landed = pollUntil(timeout: 0.15) { landedCheck(current()) }
+        }
+        // Nothing applied (some engines ignore AX text writes in an inactive app): key
+        // events to the target window, after focusing the element. Only when the value
+        // is provably unchanged, so text is never inserted twice.
+        if !landed, current() == before {
+            guard let windowID = snapshot.targetWindowID else {
+                throw ComputerUseError.stateUnavailable("type_text could not insert into element \(elementIndex) through accessibility and has no target window for key events. Use set_value.")
+            }
+            try InputSimulation.typeTextWithSkyLight(text, windowID: windowID, pid: pid)
+            delivery = "sky_key"
+            landed = pollUntil(timeout: 0.5) { landedCheck(current()) }
+        }
+        guard landed else {
+            throw ComputerUseError.stateUnavailable("type_text (\(delivery)) could not confirm the text in element \(elementIndex). Read the app state before retrying.")
+        }
+        pauseBeforeReadBack(0.05)
+        return try actionResult(for: query)
+    }
+
+    /// Keyboard input goes to the app's key window. When the agent targeted
+    /// another window of the app (the user may be typing in the key one),
+    /// refuse instead of typing into the user's window.
+    private func requireFocusInTargetWindow(_ focused: AXUIElement, snapshot: AppSnapshot, tool: String) throws {
+        guard windowTargets[snapshot.app.pid] != nil, let target = snapshot.targetWindowID else { return }
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXWindowAttribute as CFString, &window) == .success,
+              let window, CFGetTypeID(window) == AXUIElementGetTypeID() else { return }
+        if let focusedWindow = SkyLightSPI.shared.windowID(for: window as! AXUIElement), focusedWindow != target {
+            throw ComputerUseError.stateUnavailable("\(tool): the app's keyboard focus is in another of its windows (\(focusedWindow)), not the targeted window \(target). Pass element_index to type into an element of the targeted window, or key_method=sky_key.")
+        }
     }
 
     private static func focusedElement(pid: pid_t) -> AXUIElement? {
@@ -1151,6 +1271,13 @@ public final class ComputerUseService {
             )
         }
 
+        // Fork: keys posted to the pid reach the app's key window. When the
+        // agent targets another window of the app, deliver to that window.
+        if windowTargets[snapshot.app.pid] != nil, let target = snapshot.targetWindowID,
+           FocusGuard.keyWindowID(of: snapshot.app.pid) != target {
+            try InputSimulation.pressKeyWithSkyLight(key, windowID: target, pid: snapshot.app.pid)
+            return try actionResult(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: .skyKey))
+        }
         try InputSimulation.pressKey(key, pid: snapshot.app.pid)
         return try actionResult(for: query)
     }
@@ -1400,6 +1527,10 @@ public final class ComputerUseService {
 
     func currentSnapshot(for query: String) throws -> AppSnapshot {
         if let snapshot = snapshotsByApp[query.lowercased()] {
+            // Fork: a newer window target makes the remembered snapshot stale.
+            if let target = windowTargets[snapshot.app.pid], target != snapshot.targetWindowID {
+                return try refreshSnapshot(for: query)
+            }
             if snapshot.mode != .fixture {
                 do {
                     try requireUsableComputerUseSession()
@@ -1423,16 +1554,31 @@ public final class ComputerUseService {
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
         recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation,
-        observation: SnapshotObservationOptions = .defaults
+        observation explicitObservation: SnapshotObservationOptions? = nil,
+        window: WindowTarget? = nil
     ) throws -> AppSnapshot {
         let app = try AppDiscovery.resolve(query)
-        let snapshot = try SnapshotBuilder.build(
-            for: app,
-            textLimit: textLimit,
-            treeLimits: treeLimits,
-            recoveryPolicy: recoveryPolicy,
-            observation: observation
-        )
+        let observation = explicitObservation
+            ?? SnapshotObservationOptions(includeAX: true, includeScreenshot: screenshotPreference[app.pid] ?? true)
+        if let explicitObservation { screenshotPreference[app.pid] = explicitObservation.includeScreenshot }
+        // nil: keep the app's remembered window target; empty: forget it and
+        // read the key window; otherwise target that window from now on.
+        if let window, window.isEmpty { windowTargets.removeValue(forKey: app.pid) }
+        let target = window ?? windowTargets[app.pid].map { WindowTarget(windowID: $0) } ?? .none
+        let snapshot: AppSnapshot
+        do {
+            snapshot = try SnapshotBuilder.build(
+                for: app,
+                textLimit: textLimit,
+                treeLimits: treeLimits,
+                recoveryPolicy: recoveryPolicy,
+                observation: observation,
+                window: target
+            )
+        } catch let error as ComputerUseError where window == nil && !target.isEmpty {
+            throw ComputerUseError.stateUnavailable("\(error.errorDescription ?? "Window target unavailable.") The targeted window may have closed: call get_app_state with window_id or window_title, or without them to use the app's key window.")
+        }
+        if !target.isEmpty, let windowID = snapshot.targetWindowID { windowTargets[app.pid] = windowID }
 
         rememberSnapshot(snapshot, for: query)
         return snapshot
@@ -1858,12 +2004,15 @@ public final class ComputerUseService {
     private func activateClickTarget(element: AXUIElement, availableActions: [String]) throws -> Bool {
         var activated = false
 
-        if try performAction(named: kAXRaiseAction as String, on: element, availableActions: availableActions) {
-            activated = true
-        }
+        // Fork: raising or making a window main changes what the user sees.
+        if BackgroundPolicy.current.allowActivation {
+            if try performAction(named: kAXRaiseAction as String, on: element, availableActions: availableActions) {
+                activated = true
+            }
 
-        if try setBoolAttribute(named: kAXMainAttribute, on: element) {
-            activated = true
+            if try setBoolAttribute(named: kAXMainAttribute, on: element) {
+                activated = true
+            }
         }
 
         if try setBoolAttribute(named: kAXFocusedAttribute, on: element) {
@@ -2165,7 +2314,7 @@ public final class ComputerUseService {
         return range
     }
 
-    private func typeTextUsingAccessibility(_ text: String, on element: AXUIElement, pid: pid_t) throws -> Bool {
+    private func typeTextUsingAccessibility(_ text: String, on element: AXUIElement, pid: pid_t, requireFocus: Bool = true) throws -> Bool {
         if isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) { return false }
         let attribute: String
         let value: String
@@ -2197,7 +2346,7 @@ public final class ComputerUseService {
             caret = replacement.caret
         }
 
-        try requireCurrentTextFocus(element, pid: pid)
+        if requireFocus { try requireCurrentTextFocus(element, pid: pid) }
         let result = AXUIElementSetAttributeValue(element, attribute as CFString, value as CFString)
         guard result == .success else {
             // A failed/timed-out write may already have changed the control.
@@ -2205,7 +2354,7 @@ public final class ComputerUseService {
             throw ComputerUseError.message("type_text AXUIElementSetAttributeValue(\(attribute)) failed with \(result.rawValue). Read the current text before retrying.")
         }
         if let caret {
-            try requireCurrentTextFocus(element, pid: pid)
+            if requireFocus { try requireCurrentTextFocus(element, pid: pid) }
             guard stringValue(of: element, attribute: kAXValueAttribute) == value else {
                 throw ComputerUseError.stateUnavailable("type_text value changed after writing; caret was not moved. Read the current text before retrying.")
             }

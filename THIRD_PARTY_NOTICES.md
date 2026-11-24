@@ -8,6 +8,12 @@ The macOS `sky_click` event recipe, the private SkyLight bridge shared by `sky_c
 - Source revision: `b8a0f32a06c75225ba24ebb5ab14f6507fa90d15`
 - License: MIT
 
+The fork's focus guard (`FocusGuard.swift`: reverting a background target's self-activation with
+`SLPSSetFrontProcessWithOptions` plus the make-key records, the post-action watch) and the list of
+system prompt owners in `BackgroundPolicy.swift` are derived from Cua Driver's `key_focus_guard.rs`,
+`input/skylight.rs` and `security_prompt.rs` at revision `54bb339bfcfba4c5ecf1b3041dc3223f86e9618e`,
+under the same MIT license below.
+
 MIT License
 
 Copyright (c) 2025 Cua AI, Inc.

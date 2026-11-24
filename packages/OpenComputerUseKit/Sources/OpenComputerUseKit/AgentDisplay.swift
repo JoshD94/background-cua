@@ -55,6 +55,15 @@ func agentDisplayOrigin(displaysBefore: [CGRect], displaysNow: [CGRect]) -> CGPo
     return CGPoint(x: rightmost.maxX, y: rightmost.minY)
 }
 
+/// Fork: the agent display touches the user's displays only at one corner,
+/// below and right of all of them, so the pointer cannot wander onto the
+/// invisible display along an edge. Nil when the arrangement is empty.
+func agentDisplayCornerOrigin(userDisplays: [CGRect]) -> CGPoint? {
+    let valid = userDisplays.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }
+    guard let maxX = valid.map(\.maxX).max(), let maxY = valid.map(\.maxY).max() else { return nil }
+    return CGPoint(x: maxX, y: maxY)
+}
+
 /// Windows macOS moved onto a new agent display: on one of the user's displays
 /// before the agent display was created, and moved onto the agent display since.
 /// Each maps to the origin it had before. A window that reached into the agent
@@ -108,6 +117,15 @@ final class AgentDisplay: @unchecked Sendable {
     private(set) var displaySpaceIDs: Set<UInt64> = []
     private var parked: [CGWindowID: ParkedWindow] = [:]
     private var exitHookInstalled = false
+    /// Fork: apps that were hidden when parked and unhidden on the agent
+    /// display. They are hidden again before a window returns.
+    private var unhiddenApps: Set<pid_t> = []
+
+    func noteUnhidden(pid: pid_t) {
+        lock.lock()
+        defer { lock.unlock() }
+        unhiddenApps.insert(pid)
+    }
 
     var isSupported: Bool {
         ocu_virtual_display_is_supported() != 0
@@ -197,6 +215,10 @@ final class AgentDisplay: @unchecked Sendable {
             return
         }
         let start = TimingLog.now()
+        if unhiddenApps.remove(entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
+            _ = app.hide()
+            _ = waitUntil(timeout: 0.5) { app.isHidden }
+        }
         do {
             try setAXPosition(entry.element, entry.originalPosition)
         } catch {
@@ -318,7 +340,8 @@ final class AgentDisplay: @unchecked Sendable {
               Set(Self.activeDisplays()) == Set(displaysBefore.map(\.id) + [id]),
               displaysBefore.allSatisfy({ CGDisplayMirrorsDisplay($0.id) == $0.mirror && CGDisplayBounds($0.id).size == $0.bounds.size }) else { return }
         let theirs = displaysBefore.filter { $0.mirror == kCGNullDirectDisplay }
-        guard let origin = agentDisplayOrigin(displaysBefore: theirs.map(\.bounds), displaysNow: theirs.map { CGDisplayBounds($0.id) }) else {
+        guard let origin = agentDisplayCornerOrigin(userDisplays: theirs.map(\.bounds)),
+              CGDisplayBounds(id).origin != origin || theirs.contains(where: { CGDisplayBounds($0.id) != $0.bounds }) else {
             return
         }
         var config: CGDisplayConfigRef?
