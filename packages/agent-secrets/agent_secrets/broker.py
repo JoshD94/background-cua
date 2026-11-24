@@ -31,7 +31,12 @@ class Broker:
         self.engine = engine
         self.client = client or {}
 
-    def _engine(self):
+    def _engine(self, target=None):
+        if target and target.get("tab") is not None:
+            if getattr(self, "_tabs_engine", None) is None:
+                self._tabs_engine = self.engine if getattr(self.engine, "name", None) == "tabs" \
+                    else targets.backend(self.cfg, "tabs")
+            return self._tabs_engine
         if self.engine is None:
             self.engine = targets.backend(self.cfg)
         return self.engine
@@ -130,17 +135,23 @@ class Broker:
             raise Refused("element %s is not a text field" % element)
         return value
 
-    def fill(self, field, app, element, item=None, window=None):
-        """Inspect the target with the fill engine, guard, fill, re-check. Returns "filled"."""
-        target = {"app": app, "element": element, "window": window}
-        log = {"field": field, "app": app, "element": element, "window": window, "selector": item,
+    def fill(self, field, app=None, element=None, item=None, window=None, tab=None, session=None):
+        """Inspect the target with the fill engine, guard, fill, re-check. Returns "filled".
+
+        Target: app + element (+ window) for native/accessibility engines, or tab + element (+ session)
+        for the browser-tab engine."""
+        if element is None or (app is None and tab is None):
+            raise Refused("need element and either app or tab")
+        target = {"app": app, "element": element, "window": window, "tab": tab, "session": session}
+        log = {"field": field, "app": app, "tab": tab, "element": element, "window": window, "selector": item,
                "caller": dict(audit.caller(), **self.client)}
+        eng = self._engine(target)
         try:
-            t = self._engine().inspect(target)
+            t = eng.inspect(target)
             value = self._guard(field, t, item, element, log)
-            log["method"] = self._engine().fill(target, value, t.get("element_kind"))
+            log["method"] = eng.fill(target, value, t.get("element_kind"))
             del value
-            after = self._engine().inspect(target)
+            after = eng.inspect(target)
             if t.get("url") and (not after.get("url") or uri_match.base_domain(_hostname(after["url"]))
                                  != uri_match.base_domain(_hostname(t["url"]))):
                 log["result"] = "filled_but_page_changed"

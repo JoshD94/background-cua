@@ -157,11 +157,68 @@ class HandsBackend:
         return "type_text"
 
 
-BACKENDS = {"hands": HandsBackend}
+TEXT_INPUT_TYPES = {"", "text", "email", "tel", "number", "search", "url"}
 
 
-def backend(cfg):
-    name = cfg.get("fill_backend", "hands")
+class TabsBackend:
+    """Browser tabs through the Open Browser Use extension (agent-tabs SDK, quiet DOM path).
+
+    Target: {"tab": tab id, "element": index from that tab's snapshot, "session": agent session}.
+    The URL is the tab's location.href as the extension reads it; the element is in the top frame.
+    """
+    name = "tabs"
+
+    def __init__(self, cfg):
+        import importlib.util
+        path = os.path.expanduser(cfg.get("agent_tabs_path") or "~/.local/share/open-browser-use/agent_tabs.py")
+        if not os.path.exists(path):
+            raise TargetError("agent-tabs SDK not found at %s" % path)
+        spec = importlib.util.spec_from_file_location("agent_tabs", path)
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self._clients = {}
+
+    def _tabs(self, target):
+        session = target.get("session") or "agent-secrets"
+        if session not in self._clients:
+            try:
+                self._clients[session] = self.mod.Tabs(session=session)
+            except Exception as e:
+                raise TargetError("browser extension not reachable: %s" % str(e)[:200])
+        return self._clients[session]
+
+    def inspect(self, target):
+        try:
+            snap = self._tabs(target).snapshot(int(target["tab"]), limit=500)
+        except Exception as e:
+            raise TargetError("tab snapshot failed: %s" % str(e)[:200])
+        idx = int(target["element"])
+        el = next((e for e in snap.get("elements") or [] if e.get("index") == idx), None)
+        if el is None:
+            raise TargetError("element %s is not in tab %s; take a new snapshot" % (idx, target["tab"]))
+        tag, typ = el.get("tag"), (el.get("type") or "").lower()
+        if tag == "input" and typ == "password":
+            kind = "secure"
+        elif (tag == "input" and typ in TEXT_INPUT_TYPES) or tag == "textarea":
+            kind = "text"
+        else:
+            kind = "other"
+        return {"app_id": None, "url": snap.get("url"), "url_lossy": False, "url_truncated": False,
+                "element_kind": kind}
+
+    def fill(self, target, value, kind):
+        try:
+            self._tabs(target).fill(int(target["tab"]), int(target["element"]), value)
+        except Exception as e:
+            raise TargetError("tab fill failed: %s" % type(e).__name__)
+        return "tab_fill"
+
+
+BACKENDS = {"hands": HandsBackend, "tabs": TabsBackend}
+
+
+def backend(cfg, name=None):
+    name = name or cfg.get("fill_backend", "hands")
     if name not in BACKENDS:
         raise TargetError("unknown fill_backend %r (have: %s)" % (name, ", ".join(BACKENDS)))
     return BACKENDS[name](cfg)

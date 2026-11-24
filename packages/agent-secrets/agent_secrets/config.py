@@ -14,6 +14,8 @@ DEFAULTS = {
     # Fill engine: "hands" (Agent Hands socket). Other engines plug in through agent_secrets.targets.
     "fill_backend": "hands",
     "hands_socket": "~/Library/Application Support/AgentHands/hands.sock",
+    # Browser-tab engine (used when a fill names a tab): the Open Browser Use agent-tabs SDK.
+    "agent_tabs_path": "~/.local/share/open-browser-use/agent_tabs.py",
     # Lock the vault after this many idle minutes; sync at most this often while unlocked.
     "lock_after_minutes": 30,
     "sync_every_minutes": 60,

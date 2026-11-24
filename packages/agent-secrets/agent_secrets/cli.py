@@ -97,7 +97,9 @@ def main(argv=None):
     s.add_argument("query", nargs="?")
     s.add_argument("--url")
     s = sp.add_parser("fill", help="fill a field (same guards as the MCP tool)")
-    s.add_argument("--app", required=True)
+    s.add_argument("--app")
+    s.add_argument("--tab", type=int)
+    s.add_argument("--session")
     s.add_argument("--element", required=True, type=int)
     s.add_argument("--field", default="password")
     s.add_argument("--item")
@@ -151,7 +153,7 @@ def main(argv=None):
             _out(Broker().list_credentials(a.query, a.url))
         elif a.cmd == "fill":
             window = int(a.window) if a.window and a.window.isdigit() else a.window
-            _out(Broker().fill(a.field, a.app, a.element, a.item, window))
+            _out(Broker().fill(a.field, a.app, a.element, a.item, window, a.tab, a.session))
         elif a.cmd == "audit":
             for e in audit.recent(a.n):
                 print(json.dumps(e, sort_keys=True))

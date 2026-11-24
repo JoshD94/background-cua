@@ -11,7 +11,8 @@ INSTRUCTIONS = """agent-secrets fills logins from the user's password vault with
 
 - list_credentials: item names, ids and URIs (never usernames or passwords).
 - fill_credential: types the username, password or a custom field of a vault item straight into a field
-  you picked from the UI tree (app + element index, as in get_app_state). It answers only "filled".
+  you picked from the UI tree (app + element index from get_app_state, or tab + element index from a tab
+  snapshot). It answers only "filled".
 - get_totp: fills the current 2FA code the same way.
 - Fills happen only when the page (as the browser reports it) or app matches the item's URIs, and passwords only
   go into masked password fields. A refusal is a guard, not a bug: never try to work around it, and never
@@ -21,7 +22,9 @@ INSTRUCTIONS = """agent-secrets fills logins from the user's password vault with
 """
 
 TARGET = {
-    "app": {"type": "string", "description": "App name or bundle id, as for get_app_state"},
+    "app": {"type": "string", "description": "App name, bundle id or pid:N, as for get_app_state"},
+    "tab": {"type": "integer", "description": "Browser tab id (agent tab group) instead of app"},
+    "session": {"type": "string", "description": "agent-tabs session that owns the tab"},
     "element": {"type": "integer", "description": "Element index of the field from the latest get_app_state"},
     "window": {"type": ["string", "integer"], "description": "Window title substring or index (optional)"},
     "item": {"type": "string",
@@ -35,10 +38,10 @@ TOOLS = [
          "url": {"type": "string", "description": "Only items that would fill on this URL"}}}},
     {"name": "fill_credential",
      "description": "Fill a vault item's username, password, totp or field:<name> into a UI field. Returns 'filled'.",
-     "inputSchema": {"type": "object", "required": ["app", "element", "field"], "properties": dict(
+     "inputSchema": {"type": "object", "required": ["element", "field"], "properties": dict(
          TARGET, field={"type": "string", "description": "username | password | totp | field:<custom field name>"})}},
     {"name": "get_totp", "description": "Fill the item's current TOTP 2FA code into a UI field. Returns 'filled'.",
-     "inputSchema": {"type": "object", "required": ["app", "element"], "properties": TARGET}},
+     "inputSchema": {"type": "object", "required": ["element"], "properties": TARGET}},
     {"name": "vault_status", "description": "Vault lock state, server and last sync.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "vault_sync", "description": "Sync the vault now (after the user added or changed an item).",
@@ -50,9 +53,11 @@ def run_tool(broker, name, a):
     if name == "list_credentials":
         return json.dumps(broker.list_credentials(a.get("query"), a.get("url")), indent=1)
     if name == "fill_credential":
-        return broker.fill(a.get("field"), a.get("app"), a.get("element"), a.get("item"), a.get("window"))
+        return broker.fill(a.get("field"), a.get("app"), a.get("element"), a.get("item"), a.get("window"),
+                           a.get("tab"), a.get("session"))
     if name == "get_totp":
-        return broker.fill("totp", a.get("app"), a.get("element"), a.get("item"), a.get("window"))
+        return broker.fill("totp", a.get("app"), a.get("element"), a.get("item"), a.get("window"),
+                           a.get("tab"), a.get("session"))
     if name == "vault_status":
         return json.dumps(broker.status(), indent=1)
     if name == "vault_sync":
