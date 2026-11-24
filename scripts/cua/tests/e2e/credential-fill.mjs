@@ -47,11 +47,13 @@ readline.createInterface({ input: mcp.stdout }).on("line", line => { const m = J
 let nextId = 1;
 const rpc = (method, params) => new Promise(resolve => { const id = nextId++; waiting.set(id, resolve); mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); });
 const timings = {};
+const transcript = {};
 async function cua(name, code) {
   const t = Date.now();
   const reply = await rpc("tools/call", { name: "cua", arguments: { code, timeout_ms: 90_000 } });
   timings[name] = Date.now() - t;
   const content = reply.result?.content ?? [];
+  transcript[name] = content.filter(c => c.type === "text").map(c => c.text).join("\n").replace(/## cua API[\s\S]*?getApp\("Brave"\)\./, "(docs)").slice(0, 4000);
   return { text: content.filter(c => c.type === "text").map(c => c.text).join("\n"), images: content.filter(c => c.type === "image"), isError: reply.result?.isError };
 }
 
@@ -128,8 +130,9 @@ print(json.dumps({"username": data["u"] == login["username"], "password": data["
   }
   mcp.stdin.end();
   server.close();
-  writeFileSync(path.join(OUT, "credential-fill.json"), JSON.stringify({ results, timings }, null, 1));
+  writeFileSync(path.join(OUT, "credential-fill.json"), JSON.stringify({ results, timings, transcript }, null, 1));
   const failed = results.filter(r => !r.ok).length;
   console.log(`${failed ? "FAIL" : "PASS"} ${results.length - failed}/${results.length}; timings ${JSON.stringify(timings)}`);
-  setTimeout(() => process.exit(failed ? 1 : 0), 2000).unref();
+  process.exitCode = failed ? 1 : 0;
+  setTimeout(() => process.exit(failed ? 1 : 0), 2000);
 }

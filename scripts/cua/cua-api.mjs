@@ -213,8 +213,8 @@ export function createCua({ rpc, output, documentation }) {
 
   async function withDebugger(tabId, fn) {
     await obu("attach", { tabId });
-    // Keeps focus-dependent pages working in a background tab (as agent-tabs does).
     await obu("executeCdp", { target: { tabId }, method: "Emulation.setFocusEmulationEnabled", commandParams: { enabled: true } }).catch(() => {});
+    await obu("executeCdp", { target: { tabId }, method: "Page.setWebLifecycleState", commandParams: { state: "active" } }).catch(() => {});
     try { return await fn(); } finally { await obu("detach", { tabId }).catch(() => {}); }
   }
   const cdp = (tabId, method, commandParams = {}, timeoutMs) =>
