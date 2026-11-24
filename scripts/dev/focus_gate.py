@@ -349,6 +349,11 @@ def main():
 
         try:
             tree = step("get_app_state", window_placement="agent_display", include_screenshot=False)
+            for _ in range(20):
+                if not find_indices(tree)[1]:
+                    break
+                time.sleep(0.5)
+                tree = step("get_app_state", include_screenshot=False)
             m = re.search(r"window_id=(\d+)", tree)
             evidence["window_id"] = int(m.group(1)) if m else None
 
