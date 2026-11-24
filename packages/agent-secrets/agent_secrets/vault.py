@@ -117,7 +117,7 @@ class Vault:
         st = self.raw_status(sess and sess.get("key"))
         return {
             "status": st.get("status"),
-            "server": st.get("serverUrl") or "default",
+            "server": st.get("serverUrl") or self.cfg.get("server_url") or "default",
             "last_sync": st.get("lastSync"),
             "idle_minutes": round((_now() - sess["last_used"]) / 60, 1) if sess else None,
             "lock_after_minutes": self.cfg["lock_after_minutes"],

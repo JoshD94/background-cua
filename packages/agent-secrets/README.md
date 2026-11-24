@@ -30,7 +30,7 @@ read the stored unlock credentials. Unattended unlock and same-user isolation ca
 
 ```sh
 brew install bitwarden-cli
-packages/agent-secrets/scripts/install.sh   # links agent-secrets into ~/.local/bin, installs the LaunchAgent
+packages/agent-secrets/scripts/install.sh   # copies to ~/.local/share, links ~/.local/bin, installs the LaunchAgent
 ```
 
 Store the unlock credentials (each read from stdin, never argv):
