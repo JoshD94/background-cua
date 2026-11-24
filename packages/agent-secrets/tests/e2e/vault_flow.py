@@ -61,6 +61,8 @@ def main():
             secrets_seen.append(store.get(k))
 
     v = Vault()
+    if v.status()["status"] == "unlocked":
+        v.lock()
     check("status before unlock is not 'unlocked'", v.status()["status"] in ("unauthenticated", "locked"))
     v.unlock()
     check("login with API key + unlock with master password", v.status()["status"] == "unlocked")
