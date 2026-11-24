@@ -1,0 +1,168 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const TEXT_TYPES = new Set(["", "text", "email", "tel", "number", "search", "url"]);
+const FIELDS = /^(username|password|totp|field:.+)$/;
+
+export function elementKind(element) {
+  if (!element) return "other";
+  const tag = element.tag, type = String(element.type ?? "").toLowerCase();
+  if (tag === "input" && type === "password") return "secure";
+  if ((tag === "input" && TEXT_TYPES.has(type)) || tag === "textarea") return "text";
+  return "other";
+}
+
+function originOf(url) {
+  try { return new URL(url).origin; } catch { return null; }
+}
+
+function ffmpegPath() {
+  return ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"].find(existsSync) ?? null;
+}
+
+function run(command, args, timeout = 120_000) {
+  return new Promise(resolve => execFile(command, args, { timeout }, (error, stdout, stderr) => resolve({ ok: !error, stderr: String(stderr ?? "").slice(-400) })));
+}
+
+export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.homedir(), "Library/Caches/cua/recordings") }) {
+  const sealed = new Set();
+  const tabRecordings = new Map();
+
+  const quiet = (tabId, action, selector, value, extra = {}) => obu.request("quietAction", { tabId, action, selector, value, ...extra });
+
+  async function fillTabCredential({ tabId, element, field = "password", item = null }) {
+    if (!Number.isSafeInteger(tabId)) throw new Error("fillCredential needs a tab id");
+    if (!Number.isSafeInteger(element) || element < 0) throw new Error("fillCredential needs an element index from the latest tab state");
+    if (!FIELDS.test(String(field))) throw new Error("field must be username, password, totp or field:<custom field name>");
+    const snap = await quiet(tabId, "snapshot", null, null, { limit: element + 1 });
+    const target = (snap?.elements ?? []).find(e => e.index === element);
+    if (!target) throw new Error(`element ${element} is not in tab ${tabId}; read the tab state again`);
+    const kind = elementKind(target);
+    const facts = { url: snap.url ?? null, app_id: null, url_lossy: false, url_truncated: false, element_kind: kind };
+    const context = { engine: "cua/tab", app: `tab ${tabId}`, element };
+    const reply = await secrets.ask({ op: "resolve", field, item, target: facts, context });
+    if (!reply.ok) return `refused: ${reply.refused}`;
+    let filled;
+    try {
+      filled = await quiet(tabId, "fill", element, reply.value, { guard: { origin: originOf(snap.url), masked: kind === "secure", tag: target.tag } });
+    } catch (error) {
+      reply.value = null;
+      await secrets.ask({ op: "report", result: "failed", reason: String(error?.message ?? error).slice(0, 200), context });
+      return "error: could not fill the field";
+    }
+    reply.value = null;
+    sealed.add(tabId);
+    if (!filled?.filled) {
+      await secrets.ask({ op: "report", result: "failed", reason: "no fill confirmation", context });
+      return "error: could not fill the field";
+    }
+    if (originOf(filled.url) !== originOf(snap.url)) {
+      await secrets.ask({ op: "report", result: "page_changed", context });
+      return "filled, but the page changed during the fill; check the page before continuing";
+    }
+    return "filled";
+  }
+
+  async function fillAppCredential({ app, element, windowId, field = "password", item = null }) {
+    if (typeof app !== "string" || !app) throw new Error("fillCredential needs an app");
+    if (!Number.isSafeInteger(element) || element < 0) throw new Error("fillCredential needs an element index from the latest app state");
+    if (!FIELDS.test(String(field))) throw new Error("field must be username, password, totp or field:<custom field name>");
+    if (!(await ocu.has("element_facts"))) return "refused: this Open Computer Use build cannot report element facts";
+    const args = { app, element_index: String(element), ...(windowId !== undefined ? { window_id: windowId } : {}) };
+    const factsResult = await ocu.call("element_facts", args);
+    if (factsResult?.isError) throw new Error((factsResult.content ?? []).map(c => c.text).join("\n") || "element_facts failed");
+    const facts = JSON.parse((factsResult.content ?? []).find(c => c.type === "text")?.text ?? "{}");
+    const context = { engine: "cua/app", app, element };
+    const reply = await secrets.ask({ op: "resolve", field, item, target: { url: facts.url ?? null, app_id: facts.app_id ?? null, url_lossy: false, url_truncated: false, element_kind: facts.element_kind ?? "other" }, context });
+    if (!reply.ok) return `refused: ${reply.refused}`;
+    const result = await ocu.call("set_value", { ...args, value: reply.value });
+    reply.value = null;
+    if (result?.isError) {
+      await secrets.ask({ op: "report", result: "failed", reason: "set_value error", context });
+      return "error: could not fill the field";
+    }
+    return "filled";
+  }
+
+  async function credentials({ query = null, url = null } = {}) {
+    const reply = await secrets.ask({ op: "list", query, url });
+    if (!reply.ok) throw new Error(`agent-secrets: ${reply.refused}`);
+    return reply.items;
+  }
+
+  async function startTabRecording({ tabId, fps = 8, maxSeconds = 120, maxEdge = 1280, maxMB = 100 }) {
+    if (!Number.isSafeInteger(tabId)) throw new Error("record needs a tab id");
+    mkdirSync(recordingsDir, { recursive: true });
+    const id = `tab-${tabId}-${Date.now().toString(36)}`;
+    const framesDir = mkdtempSync(path.join(os.tmpdir(), "cua-tabrec-"));
+    const file = path.join(recordingsDir, `${id}.mp4`);
+    await obu.request("attach", { tabId });
+    const state = { id, tabId, path: file, framesDir, fps, startedAt: Date.now(), frames: 0, written: 0, bytes: 0, last: null, stopped: false, maxBytes: maxMB * 1024 * 1024 };
+    state.unsubscribe = obu.onNotification(message => {
+      const p = message.params ?? {};
+      if (message.method !== "onCDPEvent" || p.method !== "Page.screencastFrame" || p.source?.tabId !== tabId) return;
+      state.last = Buffer.from(p.params.data, "base64");
+      state.frames++;
+      obu.request("executeCdp", { target: { tabId }, method: "Page.screencastFrameAck", commandParams: { sessionId: p.params.sessionId } }).catch(() => {});
+    });
+    await obu.request("executeCdp", { target: { tabId }, method: "Page.startScreencast", commandParams: { format: "jpeg", quality: 80, maxWidth: maxEdge, maxHeight: maxEdge, everyNthFrame: 1 } });
+    state.ticker = setInterval(() => {
+      if (!state.last || state.bytes > state.maxBytes) return;
+      writeFileSync(path.join(framesDir, `${String(state.written).padStart(6, "0")}.jpg`), state.last);
+      state.written++;
+      state.bytes += state.last.length;
+    }, Math.round(1000 / fps));
+    state.limit = setTimeout(() => { stopTabRecording({ id }).catch(() => {}); }, maxSeconds * 1000);
+    tabRecordings.set(id, state);
+    return { id, path: file };
+  }
+
+  async function stopTabRecording({ id }) {
+    const state = tabRecordings.get(id);
+    if (!state) throw new Error(`No tab recording ${id}`);
+    if (state.stopped) return state.result;
+    state.stopped = true;
+    clearInterval(state.ticker);
+    clearTimeout(state.limit);
+    state.unsubscribe();
+    await obu.request("executeCdp", { target: { tabId: state.tabId }, method: "Page.stopScreencast", commandParams: {} }).catch(() => {});
+    await obu.request("detach", { tabId: state.tabId }).catch(() => {});
+    const seconds = (Date.now() - state.startedAt) / 1000;
+    const ffmpeg = ffmpegPath();
+    let result;
+    if (!state.written) result = { id, error: "no frames received", seconds };
+    else if (!ffmpeg) result = { id, framesDir: state.framesDir, frames: state.written, seconds, error: "ffmpeg not found" };
+    else {
+      const encoded = await run(ffmpeg, ["-y", "-loglevel", "error", "-framerate", String(state.fps), "-i", path.join(state.framesDir, "%06d.jpg"), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", state.path]);
+      if (encoded.ok) {
+        rmSync(state.framesDir, { recursive: true, force: true });
+        result = { id, path: state.path, seconds: Math.round(seconds * 10) / 10, frames: state.written, framesReceived: state.frames, bytes: statSync(state.path).size };
+      } else result = { id, framesDir: state.framesDir, frames: state.written, seconds, error: encoded.stderr };
+    }
+    state.result = result;
+    setTimeout(() => tabRecordings.delete(id), 60_000).unref();
+    return result;
+  }
+
+  function listTabRecordings() {
+    return [...tabRecordings.values()].map(s => ({ id: s.id, tabId: s.tabId, path: s.path, running: !s.stopped, frames: s.written }));
+  }
+
+  return {
+    fillTabCredential,
+    fillAppCredential,
+    credentials,
+    isSealed: ({ tabId }) => sealed.has(tabId),
+    unseal: ({ tabId }) => { sealed.delete(tabId); return true; },
+    startTabRecording,
+    stopTabRecording,
+    listTabRecordings,
+    async close() {
+      for (const state of tabRecordings.values()) if (!state.stopped) await stopTabRecording({ id: state.id }).catch(() => {});
+      secrets.close();
+    },
+  };
+}
+

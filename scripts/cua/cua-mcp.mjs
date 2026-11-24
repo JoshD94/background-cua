@@ -7,7 +7,8 @@ import { realpathSync } from "node:fs";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { WorkerJavaScriptSession } from "../node-repl/open-computer-use-repl.mjs";
-import { OcuBackend, ObuBackend, Router, ocuCommand } from "./backends.mjs";
+import { OcuBackend, ObuBackend, Router, SecretsEngine, ocuCommand } from "./backends.mjs";
+import { createHostOps } from "./host-ops.mjs";
 import { CUA_DESCRIPTION, RECORD_DESCRIPTION, SCREENSHOT_DESCRIPTION, SERVER_INSTRUCTIONS } from "./cua-docs.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -77,7 +78,8 @@ function snippetForRecord(args) {
 export async function runServer() {
   const ocu = new OcuBackend(ocuCommand());
   const obu = new ObuBackend();
-  const router = new Router({ ocu, obu });
+  const host = createHostOps({ obu, ocu, secrets: new SecretsEngine() });
+  const router = new Router({ ocu, obu, host });
   const session = new WorkerJavaScriptSession({ native: router, kernelUrl: new URL("./cua-kernel.mjs", import.meta.url) });
 
   async function runCode(code, timeoutMs = DEFAULT_TIMEOUT_MS, meta = {}) {
@@ -149,7 +151,7 @@ export async function runServer() {
 
   function send(message) { process.stdout.write(`${JSON.stringify(message)}\n`); }
   let closing;
-  const shutdown = () => closing ??= session.close().finally(() => { ocu.close(); obu.close(); });
+  const shutdown = () => closing ??= session.close().then(() => host.close()).finally(() => { ocu.close(); obu.close(); });
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => void shutdown().finally(() => process.exit(0)));
   process.stdin.on("end", () => void queue.finally(shutdown).finally(() => process.exit(0)));
 }

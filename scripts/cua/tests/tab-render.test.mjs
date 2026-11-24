@@ -22,8 +22,33 @@ test("tab snapshot renders as numbered elements in the app format", () => {
     '0 link "Home" → /',
     '1 textbox "Search"',
     '2 checkbox "Select all" unchecked',
-    '3 button "Archive" (hidden)',
+    "(1 hidden elements omitted; getAXState({ all: true }) shows them)",
   ].join("\n"));
+  assert.match(renderTabSnapshot(7, snap, { all: true }), /3 button "Archive" \(hidden\)/);
+});
+
+test("password values never render, even from an extension that sends them", () => {
+  const leaky = { ...snap, elements: [
+    { index: 0, tag: "input", type: "password", label: "hunter2", value: "hunter2", visible: true },
+    { index: 1, tag: "input", type: "password", label: "Password", filled: true, visible: true },
+    { index: 2, tag: "input", type: "password", label: "Password", visible: true },
+  ] };
+  const text = renderTabSnapshot(7, leaky);
+  assert.doesNotMatch(text, /hunter2/);
+  assert.match(text, /0 textbox \(password, filled\)/);
+  assert.match(text, /1 textbox "Password" \(password, filled\)/);
+  assert.match(text, /2 textbox "Password" \(password\)/);
+});
+
+test("viewport option keeps only on-screen elements", () => {
+  const view = { ...snap, elements: [
+    { index: 0, tag: "button", label: "Top", visible: true, inViewport: true },
+    { index: 1, tag: "button", label: "Footer", visible: true, inViewport: false },
+  ] };
+  const text = renderTabSnapshot(7, view, { viewport: true });
+  assert.match(text, /0 button "Top"/);
+  assert.doesNotMatch(text, /Footer/);
+  assert.match(text, /1 off-screen or hidden elements omitted/);
 });
 
 test("tab diffs work like app diffs", () => {

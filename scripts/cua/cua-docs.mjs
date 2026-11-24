@@ -3,7 +3,7 @@
 
 export const SERVER_INSTRUCTIONS = `Background computer use on Joshua's Mac: native apps (accessibility) and Brave tabs (extension), never taking his focus, raising windows or moving his pointer.
 Use the cua tool (JavaScript) for anything with more than one step: batch actions and reads in one call. Use screenshot/record for quick visual capture.
-Never act on what Joshua is doing right now unless he asked. Stop and ask before sending, posting, paying, deleting or entering secrets; passwords, 2FA and CAPTCHAs are his.`;
+Never act on what Joshua is doing right now unless he asked. Stop and ask before sending, posting, paying or deleting. Secrets go only through fillCredential (never typed or read); CAPTCHAs are his.`;
 
 export const CUA_DESCRIPTION = `Run JavaScript (top-level await, bindings persist) against the cua API to read and operate Mac apps and Brave tabs in the background. Batch several actions plus one state read per call.
 Start: let app = await cua.getApp("Notes")  |  let tab = await cua.getTab("github")  |  await cua.getState()  (apps + tabs). First use prints the full API.
@@ -20,16 +20,19 @@ Apps (Open Computer Use, accessibility; never activates the app):
   app.scroll(i, "down", pages?) · app.selectText(i, text) · app.performSecondaryAction(i, "AXIncrement") · app.drag([x,y],[x,y])
   await app.screenshot({ maxEdge?, format? })  (background window, no focus) · rec = await app.record({ fps?, maxSeconds?, maxMB? }); await rec.stop()
 Tabs (Brave via the Open Browser Use extension; works on background tabs, no focus or tab switch):
-  tab = await cua.getTab(id | "title or url text" | { url })  · tab = await cua.createTab(url)  (agent tab in a collapsed group)
-  await tab.getAXState({ full?, textLimit? }) · tab.click(i) · tab.fill(i, text) · tab.select(i, option) · tab.check(i, bool) · await tab.text(selector?)
-  CDP (Brave shows a "debugging" bar while attached; use sparingly): tab.goto(url) · tab.evaluate("js expr") · tab.screenshot() for a background tab
-  tab.screenshot() of the visible tab captures its window instead (no bar) · tab.record() needs the tab visible
+  tab = await cua.getTab(id | "title or url text" | { url })  · tab = await cua.createTab(url)  (agent tab in a collapsed group; use this for your own work)
+  await tab.getAXState({ full?, viewport?, all?, textLimit? }) · tab.click(i) · tab.fill(i, text) · tab.select(i, option) · tab.check(i, bool) · await tab.text(selector?)
+  tab.goto(url) · tab.evaluate("js expr") · tab.screenshot() · rec = await tab.record({ fps?, maxSeconds? }); await rec.stop()  (all work on background tabs)
+Credentials (Bitwarden through agent-secrets; you never see a secret):
+  await cua.credentials("github")  → names, ids, URIs only
+  await tab.fillCredential(i, { field: "username" | "password" | "totp" | "field:<name>", item? })  → "filled" or "refused: …"
+  app.fillCredential(i, { field, item? }) for native apps. Fills only when the page or app matches the item; passwords only into password fields. A refusal is a guard: never work around it.
 Capture: cua.screenshot({ app?, title?, windowId?, tab? }) · cua.record(target, { fps=8, maxSeconds=120, maxMB=100 }) → { stop() } · cua.recordings()
 Helpers: cua.sleep(ms) · cua.waitFor(async () => cond, { timeout })
-Rules: re-read state after navigation before using indexes; prefer setValue/fill over typing; prefer query/state over screenshots (screenshots cost ~1-1.5k tokens each).`;
+Rules: re-read state after navigation before using indexes; prefer setValue/fill over typing; prefer query/state over screenshots (screenshots cost ~1-1.5k tokens each); for Brave pages use tabs, not getApp(\"Brave\").`;
 
 export const SCREENSHOT_DESCRIPTION = `Capture one window or tab as an image without focusing or raising it (works behind other windows).
 Target with app (name or bundle id) plus optional title substring, or window_id, or tab (Brave tab id or title text).`;
 
-export const RECORD_DESCRIPTION = `Record one window (or the visible tab of a Brave window) to an MP4 on the Mac without focusing it.
+export const RECORD_DESCRIPTION = `Record one window or one Brave tab (background tabs too) to an MP4 on the Mac without focusing it.
 action=start returns an id and path; action=stop finalizes the file; action=list shows recordings. Limits: fps (default 8), max_seconds (default 120, max 1800), max_mb (default 100).`;

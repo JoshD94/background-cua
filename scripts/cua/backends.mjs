@@ -2,7 +2,9 @@
 //   ocu: Open Computer Use native MCP (stdio child; it proxies to the LaunchServices app agent
 //        that holds the Accessibility and Screen Recording grants).
 //   obu: Open Browser Use native host (Unix socket written by the Brave extension's host).
+import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
+import readline from "node:readline";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { endianness } from "node:os";
 import path from "node:path";
@@ -96,6 +98,12 @@ export class ObuBackend {
     this.nextId = 1;
     this.pending = new Map();
     this.connecting = null;
+    this.listeners = new Set();
+  }
+
+  onNotification(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   status() {
@@ -140,7 +148,10 @@ export class ObuBackend {
       let message;
       try { message = JSON.parse(payload.toString("utf8")); } catch { continue; }
       const pending = message?.id !== undefined ? this.pending.get(String(message.id)) : undefined;
-      if (!pending) continue; // notifications are not used yet
+      if (!pending) {
+        if (message?.method) for (const listener of this.listeners) { try { listener(message); } catch {} }
+        continue;
+      }
       this.pending.delete(String(message.id));
       clearTimeout(pending.timer);
       if (message.error) pending.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
@@ -160,6 +171,51 @@ export class ObuBackend {
   }
 
   close() { this.socket?.end(); this.socket = null; }
+}
+
+export class SecretsEngine {
+  constructor({ command = process.env.CUA_SECRETS_COMMAND || `${process.env.HOME}/.local/bin/agent-secrets`, args = ["engine"] } = {}) {
+    this.command = command;
+    this.args = args;
+    this.child = null;
+    this.nextId = 1;
+    this.waiting = new Map();
+  }
+
+  #start() {
+    if (this.child && this.child.exitCode === null && !this.child.killed) return this.child;
+    const child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "ignore"] });
+    readline.createInterface({ input: child.stdout }).on("line", line => {
+      let reply;
+      try { reply = JSON.parse(line); } catch { return; }
+      const waiter = this.waiting.get(reply.id);
+      if (!waiter) return;
+      this.waiting.delete(reply.id);
+      clearTimeout(waiter.timer);
+      waiter.resolve(reply);
+    });
+    const fail = error => {
+      for (const waiter of this.waiting.values()) { clearTimeout(waiter.timer); waiter.resolve({ ok: false, refused: `agent-secrets unavailable: ${error}` }); }
+      this.waiting.clear();
+      if (this.child === child) this.child = null;
+    };
+    child.on("error", error => fail(error.code ?? error.message));
+    child.on("exit", code => fail(`exited ${code}`));
+    this.child = child;
+    return child;
+  }
+
+  ask(request, timeoutMs = 60_000) {
+    const child = this.#start();
+    const id = this.nextId++;
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { this.waiting.delete(id); resolve({ ok: false, refused: "agent-secrets timed out" }); }, timeoutMs);
+      this.waiting.set(id, { resolve, timer });
+      child.stdin.write(`${JSON.stringify({ id, ...request })}\n`);
+    });
+  }
+
+  close() { this.child?.stdin.end(); this.child = null; }
 }
 
 // One object the JS worker brokers all requests through: "ocu:<tool>", "obu:<method>", "host:<op>".

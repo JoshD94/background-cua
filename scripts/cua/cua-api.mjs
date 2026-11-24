@@ -24,20 +24,27 @@ function shortHref(href, pageUrl) {
 }
 
 /** Render an Open Browser Use quiet snapshot as numbered elements, like app AX state. */
-export function renderTabSnapshot(tabId, snap, { textLimit = 1500 } = {}) {
+export function renderTabSnapshot(tabId, snap, options = {}) {
+  const { textLimit = 1500 } = options;
   const head = [`Tab ${tabId} "${clip(snap.title, 120)}" ${snap.url} [${snap.visibility ?? "?"}${snap.hasFocus ? ", user focused" : ""}]`];
   const text = clip(snap.text ?? "", textLimit);
   if (text) head.push(`Text: ${text}`);
-  const lines = (snap.elements ?? []).map(e => {
+  const all = snap.elements ?? [];
+  const shownElements = all.filter(e => options.all || (e.visible !== false && (!options.viewport || e.inViewport !== false)));
+  const omitted = all.length - shownElements.length;
+  const lines = shownElements.map(e => {
     const role = e.tag === "input" ? (ROLE_BY_TYPE[e.type] ?? "textbox") : (ROLE_BY_TAG[e.tag] ?? e.tag);
     let line = `${e.index} ${role}`;
-    if (e.label) line += ` "${clip(e.label, 80)}"`;
-    if (e.value !== undefined && e.value !== "" && role !== "button") line += ` value="${clip(e.value, 80)}"`;
+    if (e.label && !(e.tag === "input" && String(e.type ?? "").toLowerCase() === "password" && e.value !== undefined && e.label === String(e.value).trim().slice(0, 120))) line += ` "${clip(e.label, 80)}"`;
+    const secret = e.tag === "input" && String(e.type ?? "").toLowerCase() === "password";
+    if (secret) line += e.filled || (e.value !== undefined && e.value !== "") ? " (password, filled)" : " (password)";
+    else if (e.value !== undefined && e.value !== "" && role !== "button") line += ` value="${clip(e.value, 80)}"`;
     if (e.checked !== undefined) line += e.checked ? " checked" : " unchecked";
     if (e.href) line += ` → ${clip(shortHref(e.href, snap.url), 80)}`;
     if (e.visible === false) line += " (hidden)";
     return line;
   });
+  if (omitted) lines.push(`(${omitted} ${options.viewport ? "off-screen or hidden" : "hidden"} elements omitted; getAXState({ all: true }) shows them)`);
   return [...head, ...lines].join("\n");
 }
 
@@ -187,6 +194,11 @@ export function createCua({ rpc, output, documentation }) {
       screenshot: (options = {}) => windowCapture(captureTarget(options), options),
       getScreenshot(options) { return binding.screenshot(options); },
       record: (options = {}) => startRecording(captureTarget(options), options),
+      async fillCredential(i, options = {}) {
+        indexArg(i);
+        dirty.add(binding);
+        return rpc("host:fillAppCredential", { app, element: i, windowId: bindOptions.windowId, field: options.field ?? "password", item: options.item ?? null });
+      },
     });
     return binding;
   }
@@ -246,8 +258,13 @@ export function createCua({ rpc, output, documentation }) {
       fill: (i, value) => act("fill", i, String(value)),
       select: (i, value) => act("select", i, String(value)),
       check: (i, checked = true) => act("check", i, checked),
+      async fillCredential(i, options = {}) {
+        if (!Number.isSafeInteger(i) || i < 0) throw new Error(`Element index must be a non-negative integer from the latest tab state, got ${i}`);
+        dirty.add(binding);
+        return rpc("host:fillTabCredential", { tabId, element: i, field: options.field ?? "password", item: options.item ?? null });
+      },
       async evaluate(expression) {
-        // CDP: Brave shows its "started debugging this browser" bar while attached.
+        if (await rpc("host:isSealed", { tabId })) throw new Error("evaluate is off for this tab after a credential fill; navigate with tab.goto() first");
         return withDebugger(tabId, async () => {
           const result = await cdp(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
           if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -256,6 +273,7 @@ export function createCua({ rpc, output, documentation }) {
       },
       async goto(url, options = {}) {
         dirty.add(binding);
+        await rpc("host:unseal", { tabId });
         return withDebugger(tabId, async () => {
           await cdp(tabId, "Page.enable");
           await cdp(tabId, "Page.navigate", { url }, options.timeoutMs ?? 15_000);
@@ -286,8 +304,16 @@ export function createCua({ rpc, output, documentation }) {
       getScreenshot(options) { return binding.screenshot(options); },
       async record(options = {}) {
         const tab = await current();
-        if (!tab.active) throw new Error("Recording needs the tab to be the visible tab of its window (background tabs are not rendered).");
-        return startRecording({ app: "com.brave.Browser", title: tab.title ?? "" }, options);
+        if (tab.active && options.cdp !== true) return startRecording({ app: "com.brave.Browser", title: tab.title ?? "" }, options);
+        const started = await rpc("host:startTabRecording", { tabId, fps: options.fps ?? 8, maxSeconds: options.maxSeconds ?? 120, maxEdge: options.maxEdge ?? 1280, maxMB: options.maxMB ?? 100 });
+        const recording = Object.freeze({
+          id: started.id,
+          path: started.path,
+          async stop() { recordings.delete(started.id); return rpc("host:stopTabRecording", { id: started.id }, 120_000); },
+          async status() { return (await rpc("host:listTabRecordings", {})).find(r => r.id === started.id) ?? null; },
+        });
+        recordings.set(started.id, recording);
+        return recording;
       },
     });
     return binding;
@@ -380,13 +406,21 @@ export function createCua({ rpc, output, documentation }) {
       if (target.title) args.title = target.title;
       return startRecording(args, { ...target, ...options });
     },
+    async credentials(query, options = {}) {
+      const items = await rpc("host:credentials", { query: query ?? null, url: options.url ?? null });
+      if (options.emit !== false) write(items.map(i => `${i.id} ${i.name}${i.uris?.length ? ` — ${i.uris.slice(0, 3).join(", ")}` : ""}${i.has_totp ? " [totp]" : ""}`).join("\n") || "(no matching vault items)", "cua.credentials");
+      return items;
+    },
     async stopRecording(id) {
+      if (String(id).startsWith("tab-")) { recordings.delete(id); return rpc("host:stopTabRecording", { id }, 120_000); }
       const stopped = JSON.parse(textOf(await ocu("window_record", { action: "stop", id }, 60_000)));
       recordings.delete(id);
       return stopped;
     },
     async recordings() {
-      return JSON.parse(textOf(await ocu("window_record", { action: "list" })));
+      const windows = JSON.parse(textOf(await ocu("window_record", { action: "list" })));
+      const tabs = await rpc("host:listTabRecordings", {});
+      return Array.isArray(windows) ? [...windows, ...tabs] : { windows, tabs };
     },
     sleep,
     async waitFor(predicate, { timeout = 10_000, interval = 200 } = {}) {
