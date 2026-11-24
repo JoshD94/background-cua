@@ -121,7 +121,8 @@ class Broker:
                 raise Refused("rate limit: more than %d fills in the last minute" % limit)
 
             t = self._engine().inspect(target)
-            log.update(target_app=t.get("app_id"), target_url=t.get("url"), element_kind=t.get("element_kind"))
+            log.update(target_app=t.get("app_id"), target_origin=_origin(t.get("url")),
+                       element_kind=t.get("element_kind"))
             match_target = {"url": t["url"], "lossy": t.get("url_lossy"), "truncated": t.get("url_truncated")} \
                 if t.get("url") else {"app_id": t.get("app_id")}
             chosen = self._select(item, match_target)
@@ -193,6 +194,14 @@ class Broker:
 
     def status(self):
         return self.vault.status()
+
+
+def _origin(url):
+    """Audit only the origin: paths and queries can hold private ids (mail, documents)."""
+    p = uri_match.parse(url) if url else None
+    if not p:
+        return None
+    return "%s://%s%s" % (p["scheme"], p["host"], ":%d" % p["port"] if p["port"] else "")
 
 
 def _hostname(url):
