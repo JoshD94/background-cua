@@ -34,7 +34,7 @@ public enum ToolDefinitions {
     }
 
     static func configured(virtualDisplayEnabled: Bool) -> [ToolDefinition] {
-        let definitions = Self.definitions.map(withWindowTargeting)
+        let definitions = Self.definitions.map(withWindowTargeting) + AgentCapture.toolDefinitions
         guard !virtualDisplayEnabled else { return definitions }
         return definitions.map { tool in
             guard tool.name == "get_app_state" else { return tool }

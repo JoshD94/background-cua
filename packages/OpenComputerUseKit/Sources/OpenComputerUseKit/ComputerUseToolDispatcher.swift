@@ -178,6 +178,7 @@ public final class ComputerUseToolDispatcher {
                 selection: try parseSelectionMode(try selectionString("selection", in: arguments))
             )
         default:
+            if let result = try AgentCapture.dispatch(name: name, arguments: arguments) { return result }
             throw ComputerUseError.unsupportedTool(name)
         }
     }
