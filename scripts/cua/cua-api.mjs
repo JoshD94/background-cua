@@ -247,6 +247,15 @@ export function createCua({ rpc, output, documentation }) {
         return present(key, renderTabSnapshot(tabId, snap, options), options);
       },
       state(options) { return binding.getAXState(options); },
+      async query(options = {}) {
+        if (typeof options === "string") options = { text: options };
+        const snap = await quiet("snapshot", null, null, { limit: options.maxNodes ?? 2000 });
+        const needle = String(options.text ?? "").toLowerCase();
+        const lines = renderTabSnapshot(tabId, { ...snap, text: "" }, { all: true }).split("\n").slice(1);
+        const matches = lines.filter(line => /^\d+ /.test(line) && (!needle || line.toLowerCase().includes(needle)) && (!options.role || line.split(" ")[1] === options.role)).slice(0, options.limit ?? 20);
+        if (options.emit !== false) write(matches.join("\n") || "(no matches)", "cua.query");
+        return matches;
+      },
       async text(selector = null, options = {}) {
         const result = await quiet("read", selector ?? null, null);
         const text = String(result?.text ?? "").slice(0, options.limit ?? 20_000);
