@@ -91,7 +91,7 @@ def main(argv=None):
     s.add_argument("--remove-source", action="store_true")
     s = sp.add_parser("forget-secret")
     s.add_argument("name", choices=sorted(store.KNOWN))
-    for c in ("unlock", "lock", "sync", "maintain", "mcp"):
+    for c in ("unlock", "lock", "sync", "maintain", "mcp", "engine"):
         sp.add_parser(c)
     s = sp.add_parser("list", help="item names, ids and URIs")
     s.add_argument("query", nargs="?")
@@ -144,6 +144,9 @@ def main(argv=None):
         elif a.cmd == "mcp":
             from . import mcp_server
             mcp_server.main()
+        elif a.cmd == "engine":
+            from . import engine_pipe
+            engine_pipe.main()
         elif a.cmd == "list":
             _out(Broker().list_credentials(a.query, a.url))
         elif a.cmd == "fill":

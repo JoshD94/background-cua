@@ -266,6 +266,20 @@ class BrokerTests(TempHome):
                 self.assertNotIn(v, out)
 
 
+class ResolveTests(TempHome):
+    def test_resolve_applies_the_same_guards(self):
+        b = self.broker([login("Example", ["https://example.com"])])
+        ok = {"url": "https://example.com/login", "app_id": "com.brave.Browser", "element_kind": "secure"}
+        self.assertEqual(b.resolve("password", ok, context={"engine": "test"}), PASSWORD)
+        with self.assertRaises(Refused):
+            b.resolve("password", dict(ok, url="https://example.com.evil.io/"))
+        with self.assertRaises(Refused):
+            b.resolve("password", dict(ok, element_kind="text"))
+        log = self.audit_text()
+        self.assertIn("released_to_engine", log)
+        self.assertNotIn(PASSWORD, log)
+
+
 class StoreTests(TempHome):
     def test_put_get_and_permissions(self):
         store.put("bw-master-password", "x-not-real")

@@ -107,39 +107,39 @@ class Broker:
             raise Refused("several items match %s: %s. Pass item=<id>." % (_host(where), names))
         return matching[0]
 
-    def fill(self, field, app, element, item=None, window=None):
+    def _guard(self, field, t, item, element, log):
+        """All checks between "the engine reports this target" and "this value may be typed there"."""
         field = (field or "password").strip()
-        custom = field.startswith("field:")
-        if field not in FIELDS and not custom:
+        if field not in FIELDS and not field.startswith("field:"):
             raise Refused("field must be username, password, totp or field:<custom field name>")
+        limit = int(self.cfg["max_fills_per_minute"])
+        if audit.count_since("fill", 60) >= limit:
+            raise Refused("rate limit: more than %d fills in the last minute" % limit)
+        log.update(target_app=t.get("app_id"), target_origin=_origin(t.get("url")),
+                   element_kind=t.get("element_kind"))
+        match_target = {"url": t["url"], "lossy": t.get("url_lossy"), "truncated": t.get("url_truncated")} \
+            if t.get("url") else {"app_id": t.get("app_id")}
+        chosen = self._select(item, match_target)
+        log.update(item_id=chosen["id"], item_name=chosen.get("name"))
+        value, secret_kind = self._value(chosen, field)
+        kind = t.get("element_kind")
+        if secret_kind and kind != "secure" and not self.cfg.get("allow_password_in_plain_field"):
+            raise Refused("a %s only goes into a masked password field; element %s is a %s field"
+                          % (field, element, kind))
+        if kind not in ("secure", "text"):
+            raise Refused("element %s is not a text field" % element)
+        return value
+
+    def fill(self, field, app, element, item=None, window=None):
+        """Inspect the target with the fill engine, guard, fill, re-check. Returns "filled"."""
         target = {"app": app, "element": element, "window": window}
         log = {"field": field, "app": app, "element": element, "window": window, "selector": item,
                "caller": dict(audit.caller(), **self.client)}
         try:
-            limit = int(self.cfg["max_fills_per_minute"])
-            if audit.count_since("fill", 60) >= limit:
-                raise Refused("rate limit: more than %d fills in the last minute" % limit)
-
             t = self._engine().inspect(target)
-            log.update(target_app=t.get("app_id"), target_origin=_origin(t.get("url")),
-                       element_kind=t.get("element_kind"))
-            match_target = {"url": t["url"], "lossy": t.get("url_lossy"), "truncated": t.get("url_truncated")} \
-                if t.get("url") else {"app_id": t.get("app_id")}
-            chosen = self._select(item, match_target)
-            log.update(item_id=chosen["id"], item_name=chosen.get("name"))
-
-            value, secret_kind = self._value(chosen, field)
-            kind = t.get("element_kind")
-            if secret_kind and kind != "secure" and not self.cfg.get("allow_password_in_plain_field"):
-                raise Refused("a %s only goes into a masked password field; element %s is a %s field"
-                              % (field, element, kind))
-            if kind not in ("secure", "text"):
-                raise Refused("element %s is not a text field" % element)
-
-            method = self._engine().fill(target, value, kind)
+            value = self._guard(field, t, item, element, log)
+            log["method"] = self._engine().fill(target, value, t.get("element_kind"))
             del value
-            log["method"] = method
-
             after = self._engine().inspect(target)
             if t.get("url") and (not after.get("url") or uri_match.base_domain(_hostname(after["url"]))
                                  != uri_match.base_domain(_hostname(t["url"]))):
@@ -158,6 +158,33 @@ class Broker:
             log.update(result="error", reason=str(e)[:300])
             audit.record("fill", **log)
             raise Refused(str(e))
+
+    def resolve(self, field, facts, item=None, context=None):
+        """For engines that type through their own session (for example the unified cua server).
+
+        `facts` must come from the engine's own reading of the UI, never from the model:
+        {"url": page URL of the frame holding the element or None, "app_id": bundle id,
+         "element_kind": "secure" | "text" | "other", "url_lossy": bool}.
+        Returns the value for the engine to type. The engine must not show it to the model.
+        """
+        context = context or {}
+        element = context.get("element")
+        log = {"field": field, "app": context.get("app"), "element": element, "selector": item,
+               "engine": context.get("engine", "?"), "caller": dict(audit.caller(), **self.client)}
+        try:
+            value = self._guard(field, facts, item, element, log)
+        except Refused as e:
+            log.update(result="refused", reason=str(e))
+            audit.record("fill", **log)
+            raise
+        except (VaultError, totp.TotpError) as e:
+            log.update(result="error", reason=str(e)[:300])
+            audit.record("fill", **log)
+            raise Refused(str(e))
+        log["result"] = "filled"  # counted for the rate limit; the engine reports failures separately
+        log["method"] = "released_to_engine"
+        audit.record("fill", **log)
+        return value
 
     def _value(self, item, field):
         """Return (value, is_secret_field). is_secret_field fields must land in masked inputs."""
