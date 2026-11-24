@@ -25,10 +25,18 @@ import urllib.parse
 import urllib.request
 import uuid
 
+import datetime
+import ipaddress
+import shutil
+import ssl
+import tempfile
+
+from cryptography import x509
 from cryptography.hazmat.primitives import hashes, padding, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+from cryptography.x509.oid import NameOID
 
 IMAGE = "docker.io/vaultwarden/server:1.37.4@sha256:efb3cde962015fcc036b2ea625242248611943b27212ebf4392841fb30fad055"
 EMAIL = "agent-secrets-e2e@example.invalid"
@@ -49,6 +57,33 @@ def enc_string(key64, plaintext):
     return "2." + "|".join(map(b64, [iv, ct, tag]))
 
 
+CTX = None
+
+
+def make_tls(d):
+    """Self-signed cert for 127.0.0.1/localhost, valid for one day. bw requires HTTPS."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "agent-secrets e2e")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                                                        x509.DNSName("localhost")]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    pem = cert.public_bytes(serialization.Encoding.PEM)
+    with open(os.path.join(d, "cert.pem"), "wb") as f:
+        f.write(pem)
+    with open(os.path.join(d, "key.pem"), "wb") as f:
+        f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
+    os.chmod(d, 0o755)
+    for n in ("cert.pem", "key.pem"):
+        os.chmod(os.path.join(d, n), 0o644)  # read by the container user; the dir is removed on exit
+    return pem.decode()
+
+
 def http(url, data=None, headers=None, form=False):
     body = None
     h = dict(headers or {})
@@ -61,7 +96,7 @@ def http(url, data=None, headers=None, form=False):
             h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=30, context=CTX) as r:
             raw = r.read()
     except urllib.error.HTTPError as e:
         raise SystemExit("%s -> HTTP %s: %s" % (url.split("/", 3)[-1], e.code, e.read()[:200]))
@@ -112,12 +147,17 @@ def main():
     a = ap.parse_args()
     os.umask(0o077)
     name = "agent-secrets-e2e-%d" % os.getpid()
-    base = "http://127.0.0.1:%d" % a.port
+    global CTX
+    base = "https://127.0.0.1:%d" % a.port
+    tls_dir = tempfile.mkdtemp(prefix="vw-e2e-tls-")
+    ca_pem = make_tls(tls_dir)
+    CTX = ssl.create_default_context(cadata=ca_pem)
     label = os.environ.get("JOBQ_DOCKER_OWNER", "manual")
     cmd = ["docker", "run", "-d", "--rm", "--name", name, "--label", "io.jobq.attempt=" + label,
            "-p", "127.0.0.1:%d:8080" % a.port, "--memory", "256m", "--cpus", "1", "--read-only",
            "--tmpfs", "/data:rw,size=32m,uid=1000,gid=1000,mode=0700", "--user", "1000:1000",
-           "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", tls_dir + ":/tls:ro",
+           "-e", 'ROCKET_TLS={certs="/tls/cert.pem",key="/tls/key.pem"}',
            "-e", "ROCKET_PORT=8080", "-e", "DOMAIN=" + base, "-e", "SIGNUPS_ALLOWED=true",
            "-e", "SIGNUPS_VERIFY=false", "-e", "WEB_VAULT_ENABLED=false", "-e", "PUSH_ENABLED=false",
            "-e", "DISABLE_ICON_DOWNLOAD=true", "-e", "INVITATIONS_ALLOWED=false", "-e", "LOG_LEVEL=warn",
@@ -127,7 +167,7 @@ def main():
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         for _ in range(60):
             try:
-                urllib.request.urlopen(base + "/alive", timeout=2)
+                urllib.request.urlopen(base + "/alive", timeout=2, context=CTX)
                 break
             except OSError:
                 time.sleep(1)
@@ -135,6 +175,7 @@ def main():
             raise SystemExit("vaultwarden did not come up")
         creds = register(base)
         creds["server_url"] = base
+        creds["ca_pem"] = ca_pem
         fd = os.open(a.creds, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(creds, f)
@@ -155,6 +196,7 @@ def main():
         subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if os.path.exists(a.creds):
             os.unlink(a.creds)
+        shutil.rmtree(tls_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

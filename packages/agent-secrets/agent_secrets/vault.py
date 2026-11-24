@@ -66,6 +66,8 @@ class Vault:
             "BW_NOINTERACTION": "true",
             "LANG": "en_US.UTF-8",
         }
+        if self.cfg.get("extra_ca_file"):
+            env["NODE_EXTRA_CA_CERTS"] = os.path.expanduser(self.cfg["extra_ca_file"])
         if extra:
             env.update(extra)
         return env

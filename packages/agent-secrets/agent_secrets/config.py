@@ -7,6 +7,8 @@ import stat
 DEFAULTS = {
     # Bitwarden or Vaultwarden server. None keeps the CLI default (bitwarden.com, US).
     "server_url": None,
+    # PEM file with an extra CA for a self-hosted server behind a private CA (NODE_EXTRA_CA_CERTS).
+    "extra_ca_file": None,
     # Path to the bw CLI. None searches Homebrew prefixes and PATH.
     "bw_path": None,
     # Fill engine: "hands" (Agent Hands socket). Other engines plug in through agent_secrets.targets.

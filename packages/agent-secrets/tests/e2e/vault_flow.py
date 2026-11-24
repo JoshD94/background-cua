@@ -49,8 +49,13 @@ def main():
             store.put(k, creds[k])
             secrets_seen.append(creds[k])
         config.ensure_private_dir(config.home())
+        c = {"server_url": creds["server_url"], "lock_after_minutes": 30}
+        if creds.get("ca_pem"):
+            c["extra_ca_file"] = os.path.join(config.home(), "e2e-ca.pem")
+            with open(c["extra_ca_file"], "w") as f:
+                f.write(creds["ca_pem"])
         with open(config.config_path(), "w") as f:
-            json.dump({"server_url": creds["server_url"], "lock_after_minutes": 30}, f)
+            json.dump(c, f)
     for k in ("bw-master-password", "bw-client-id", "bw-client-secret"):
         if store.has(k):
             secrets_seen.append(store.get(k))
