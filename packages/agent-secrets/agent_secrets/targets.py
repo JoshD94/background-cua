@@ -71,6 +71,8 @@ def locate(nodes, element_id):
     for i, n in enumerate(nodes):
         if n["id"] != element_id:
             continue
+        if n["kind"] == "web_area":
+            return n, n["url"]
         depth = n["depth"]
         for j in range(i - 1, -1, -1):
             a = nodes[j]

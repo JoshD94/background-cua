@@ -144,6 +144,7 @@ class TreeTests(unittest.TestCase):
         node, url = targets.locate(nodes, 1)
         self.assertEqual((node["kind"], url), ("text", None))  # the address bar is not web content
         self.assertEqual(targets.locate(nodes, 99), (None, None))
+        self.assertEqual(targets.locate(nodes, 6)[1], "evil.example.net/frame")  # a web area is its own origin
 
     def test_hands_url_normalization(self):
         self.assertEqual(targets.normalize_hands_url("example.com/a…"), ("https://example.com/a", True))
