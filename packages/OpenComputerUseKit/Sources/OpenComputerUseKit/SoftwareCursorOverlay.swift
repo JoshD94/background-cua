@@ -69,8 +69,9 @@ public enum VisualCursorSupport {
 }
 
 func visualCursorEnabled(environment: [String: String]) -> Bool {
-    guard let rawValue = environment["OPEN_COMPUTER_USE_VISUAL_CURSOR"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-        return true
+    // Fork: the overlay draws on the user's screen, so it is off by default.
+    guard let rawValue = environment["OPEN_COMPUTER_USE_VISUAL_CURSOR"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawValue.isEmpty else {
+        return BackgroundPolicy.visualCursorDefault(document: OCUConfiguration.document())
     }
 
     return !["0", "false", "no", "off"].contains(rawValue)

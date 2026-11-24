@@ -4,14 +4,14 @@ import Darwin
 
 /// Shared path resolution for native calls and app-agent request forwarding.
 public enum OCUConfiguration {
-    public static let environmentKeys: Set<String> = [
+    public static let environmentKeys: Set<String> = ([
         "OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED",
         "OPEN_COMPUTER_USE_CONFIG_FILE", "OPEN_COMPUTER_USE_IMAGE_FORMAT",
         "OPEN_COMPUTER_USE_IMAGE_JPEG_QUALITY", "OPEN_COMPUTER_USE_IMAGE_CAPTURE_TIMEOUT",
         "OPEN_COMPUTER_USE_IMAGE_MAX_DIMENSION",
         "OPEN_COMPUTER_USE_IMAGE_SCALE_DOWN_AFTER_MAX_SIZE",
         "OPEN_COMPUTER_USE_IMAGE_DISCARD_BELOW_PIXEL_COUNT",
-    ]
+    ] as Set<String>).union(BackgroundPolicy.environmentKeys)
     public static var environment: [String: String] {
         let keys = environmentKeys.union(["HOME", "XDG_CONFIG_HOME"])
         return Dictionary(uniqueKeysWithValues: keys.compactMap { key in

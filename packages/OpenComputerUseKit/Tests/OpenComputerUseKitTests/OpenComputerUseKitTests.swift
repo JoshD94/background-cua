@@ -1794,8 +1794,9 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertLessThan(callerBlockedMs, 100, "the tool thread must not wait for the animation")
     }
 
-    func testVisualCursorEnvFlagDefaultsToEnabled() {
-        XCTAssertTrue(visualCursorEnabled(environment: [:]))
+    func testVisualCursorEnvFlagDefaultsToDisabledInFork() {
+        // Fork: the overlay draws on the user's screen, so it is opt-in.
+        XCTAssertFalse(visualCursorEnabled(environment: ["OPEN_COMPUTER_USE_CONFIG_FILE": "/nonexistent/ocu.json"]))
         XCTAssertTrue(visualCursorEnabled(environment: ["OPEN_COMPUTER_USE_VISUAL_CURSOR": "1"]))
         XCTAssertFalse(visualCursorEnabled(environment: ["OPEN_COMPUTER_USE_VISUAL_CURSOR": "0"]))
         XCTAssertFalse(visualCursorEnabled(environment: ["OPEN_COMPUTER_USE_VISUAL_CURSOR": "false"]))
