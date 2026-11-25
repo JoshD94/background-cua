@@ -54,12 +54,12 @@ test("call log buffers, appends one line per entry, prunes old days, and the rep
   const dir = mkdtempSync(path.join(os.tmpdir(), "cua-log-"));
   try {
     writeFileSync(path.join(dir, "cua-2000-01-01.jsonl"), "{}\n");
-    const log = createCallLog({ dir, flushMs: 10, pruneMs: 80 });
+    const log = createCallLog({ dir, pruneMs: 60_000 });
     log.write({ ts: "t", session: "a", client: "mac", tool: "cua", ms: 100, outcome: "ok", tokens: 50, methods: { "ocu:get_app_state": 1 }, targets: ["app:Notes"] });
     log.write({ ts: "t", session: "a", client: "yoga", tool: "cua", ms: 900, outcome: "error", tokens: 5, error: 'No element labeled "…"', methods: { "obu:quietAction.snapshot": 1 }, targets: ["https://site.example"], events: [{ ev: "park", ms: 400, ok: true }] });
-    log.flush(true);
+    log.flush();
     log.write({ src: "ocu", ts: "t", ev: "pointer_on_agent_display" });
-    await new Promise(r => setTimeout(r, 50));
+    log.flush();
     const file = path.join(dir, `cua-${localDay()}.jsonl`);
     assert.equal(readFileSync(file, "utf8").trim().split("\n").length, 3);
     const options = parseArgs(["--dir", dir, "--days", "1"]);
@@ -70,7 +70,7 @@ test("call log buffers, appends one line per entry, prunes old days, and the rep
     assert.match(md, /\| 1 \| No element labeled "…" \|/);
     assert.match(md, /park 1 \(failed 0\), p50 400 ms/);
     assert.match(md, /pointer on agent display 1/);
-    await new Promise(r => setTimeout(r, 100));
+    log.prune();
     assert.deepEqual(readdirSync(dir).sort(), [`cua-${localDay()}.jsonl`]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -78,5 +78,6 @@ test("call log buffers, appends one line per entry, prunes old days, and the rep
 test("disabled log writes nothing", () => {
   const log = createCallLog({ dir: "off" });
   log.write({ a: 1 });
-  log.flush(true);
+  log.flush();
+  log.prune();
 });

@@ -1,4 +1,4 @@
-import { appendFile, appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { imageSize } from "./elements.mjs";
@@ -42,12 +42,12 @@ export function methodName(method, params = {}) {
 }
 
 export function createCallLog({ dir = defaultLogDir(), keepDays = 30, flushMs = 1000, pruneMs = 5000 } = {}) {
-  if (dir === "off") return { write() {}, flush() {} };
+  if (dir === "off") return { write() {}, flush() {}, prune() {} };
   let buffer = [];
   let timer = null;
   let ready = false;
   const file = () => path.join(dir, `cua-${localDay()}.jsonl`);
-  function flush(sync = false) {
+  function flush() {
     clearTimeout(timer);
     timer = null;
     if (!buffer.length) return;
@@ -55,8 +55,7 @@ export function createCallLog({ dir = defaultLogDir(), keepDays = 30, flushMs = 
     buffer = [];
     try {
       if (!ready) { mkdirSync(dir, { recursive: true }); ready = true; }
-      if (sync) appendFileSync(file(), data);
-      else appendFile(file(), data, () => {});
+      appendFileSync(file(), data);
     } catch {}
   }
   function prune() {
@@ -75,6 +74,7 @@ export function createCallLog({ dir = defaultLogDir(), keepDays = 30, flushMs = 
       if (!timer) { timer = setTimeout(flush, flushMs); timer.unref(); }
     },
     flush,
+    prune,
   };
 }
 

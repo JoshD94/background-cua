@@ -104,7 +104,7 @@ export function runServer() {
   const shutdown = () => closing ??= repl.close()
     .then(() => host.close())
     .then(() => obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : null)
-    .finally(() => { log.flush(true); ocu.close(); obu.close(); });
+    .finally(() => { log.flush(); ocu.close(); obu.close(); });
   const exit = () => void shutdown().finally(() => process.exit(0));
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, exit);
   process.stdin.on("end", () => void queue.finally(exit));

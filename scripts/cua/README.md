@@ -20,7 +20,7 @@ Tests: `node --test tests/*.test.mjs`. Lint: `node lint.mjs`. Bench: `bench/comp
 ## Call log and report
 
 - Every tool call appends one JSONL line to `~/Library/Logs/cua/cua-YYYY-MM-DD.jsonl` on the Mac (`calllog.mjs`,
-  buffered async append, ~0.1 ms per call; `CUA_LOG_DIR=off` disables, files older than 30 days are deleted).
+  lines are buffered and appended once a second off the call path, ~0.1 ms per call; `CUA_LOG_DIR=off` disables, files older than 30 days are deleted).
   Fields: `ts`, `session`, `client` (`mac`, or `yoga` when the Yoga ssh wrapper started it), `tool`, `ms`, `outcome` (`ok`/`error`/`timeout`/`refused`),
   `tokens` (output estimate), `error` (first line, quoted text and URL paths removed), `methods` (backend calls and
   counts, e.g. `obu:quietAction.click`), `targets` (`app:<name>` or tab origin), `events` (`park`/`unpark` with
