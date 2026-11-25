@@ -19,8 +19,9 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
    `~` changed, `+` added, `-` removed, `Text +` new page text. Re-read after navigation before using numbers.
 4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
    `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
-5. Clean up: `await cua.finalize()` as soon as you're done closes every tab you spawned (`{ keep: [id] }` hands one
-   to the user; say so). Only your own tabs: never close, reload or regroup his tabs or another agent's.
+5. Clean up (hard rule): `await cua.finalize()` the moment a tab's work is done, not at session end; it closes every
+   tab you spawned (`{ keep: [id] }` hands one to the user; say so, close it later). Restore parked windows and close
+   app windows you opened. Only your own: never close, reload or regroup his tabs or another agent's.
 
 ## Cheap and fast
 
