@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Build the app signed with the local stable identity (keeps Accessibility/Screen Recording grants across rebuilds),
-# then install it to /Applications. Mac only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 K="$HOME/.config/agent-hands-signing"

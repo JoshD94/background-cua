@@ -1,10 +1,3 @@
-"""Bitwarden CLI wrapper: unattended login (API key), unlock (master password), sync, lock.
-
-The CLI keeps its own data directory under ~/.config/agent-secrets/bw, separate from any desktop app. The
-session key is cached in a 0600 file and removed on lock. Every bw call runs under a file lock so parallel
-agents do not corrupt the CLI's state file.
-"""
-
 import contextlib
 import fcntl
 import json
@@ -45,7 +38,6 @@ class Vault:
         self._items = None
         self._folders = None
 
-    # ---- plumbing -------------------------------------------------------------------------------------
 
     @contextlib.contextmanager
     def _locked(self):
@@ -104,7 +96,6 @@ class Vault:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.session_file)
 
-    # ---- state ----------------------------------------------------------------------------------------
 
     def raw_status(self, session_key=None):
         env = {"BW_SESSION": session_key} if session_key else None
@@ -112,7 +103,6 @@ class Vault:
         return json.loads(out)
 
     def status(self):
-        """Model-safe status: no email, no keys."""
         sess = self._read_session()
         st = self.raw_status(sess and sess.get("key"))
         return {
@@ -140,7 +130,6 @@ class Vault:
         self._run(["login", "--apikey"], env={"BW_CLIENTID": cid, "BW_CLIENTSECRET": csec}, secrets=(cid, csec))
 
     def unlock(self):
-        """Return a live session key, logging in and unlocking as needed."""
         with self._locked():
             sess = self._read_session()
             if sess:
@@ -188,7 +177,6 @@ class Vault:
             self._items = None
 
     def maintain(self):
-        """Run from launchd every few minutes: lock when idle, sync when stale."""
         sess = self._read_session()
         if not sess:
             return "locked"
@@ -202,7 +190,6 @@ class Vault:
             return "synced"
         return "unlocked, idle %d min" % (idle // 60)
 
-    # ---- items (decrypted values stay in this process) ------------------------------------------------
 
     def items(self, refresh=False):
         if self._items is None or refresh:
@@ -223,7 +210,6 @@ class Vault:
         with self._locked():
             return self._run(["get", "totp", item_id], env={"BW_SESSION": key}).strip()
 
-    # ---- test helpers (used only by the dummy-item self test) -----------------------------------------
 
     def create_login_item(self, name, username, password, uris, totp=None, notes=None):
         key = self.unlock()

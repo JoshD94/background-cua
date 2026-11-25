@@ -1,5 +1,3 @@
-"""MCP stdio server (newline-delimited JSON-RPC). No secret value is ever part of a tool result."""
-
 import json
 import sys
 import traceback
@@ -84,7 +82,7 @@ def main():
             continue
         mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
         if mid is None:
-            continue  # notification
+            continue
         if method == "initialize":
             info = params.get("clientInfo") or {}
             broker.client = {"mcp_client": "%s %s" % (info.get("name", "?"), info.get("version", ""))}
@@ -102,7 +100,7 @@ def main():
                 text, err = run_tool(broker, params.get("name"), params.get("arguments") or {}), False
             except Refused as e:
                 text, err = "refused: %s" % e, True
-            except Exception as e:  # never echo locals: they may hold secrets
+            except Exception as e:
                 text, err = "error: %s" % type(e).__name__, True
                 sys.stderr.write("agent-secrets: %s\n" % traceback.format_exception_only(type(e), e)[-1][:300])
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}],

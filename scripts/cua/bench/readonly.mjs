@@ -1,5 +1,3 @@
-// Read-only latency/token benchmark (no actions, no screenshots, nothing launched).
-// node readonly.mjs "<mcp command>" [app] [n]
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 const [cmd, app = "Finder", nArg = "10"] = process.argv.slice(2); const n = Number(nArg);

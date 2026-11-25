@@ -1,5 +1,3 @@
-"""RFC 6238 TOTP from a Bitwarden login.totp value (base32 secret or otpauth:// URI)."""
-
 import base64
 import hashlib
 import hmac

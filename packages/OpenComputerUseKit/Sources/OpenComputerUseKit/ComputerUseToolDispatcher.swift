@@ -51,14 +51,10 @@ public final class ComputerUseToolDispatcher {
         try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
     }
 
-    /// Tools that send input to the target app.
     static let inputTools: Set<String> = [
         "click", "drag", "perform_secondary_action", "press_key", "scroll", "set_value", "select_text", "type_text",
     ]
 
-    /// Fork: every call except the read-only listings runs inside the focus
-    /// guard; input tools first refuse secure input and system prompts, and
-    /// window_id / window_title point the call at one window of the app.
     private func dispatchTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
         guard name != "list_apps", name != "query", let app = arguments["app"] as? String, !app.isEmpty else {
             return try dispatchUnguarded(name: name, arguments: arguments)
@@ -419,7 +415,6 @@ public func runOpenComputerUseCall(
             outputs.append([
                 "tool": call.tool,
                 "result": result.asDictionary,
-                // Fork: per-call latency for benchmarks.
                 "elapsed_ms": Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded()),
             ])
 

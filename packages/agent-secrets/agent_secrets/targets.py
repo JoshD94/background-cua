@@ -1,13 +1,3 @@
-"""Fill engines. An engine answers two questions without the model's help:
-
-- inspect(target): which app is this, which page URL contains this element, and is it a masked field?
-- fill(target, value): put the value into the element. The engine's own reply is never shown to the model.
-
-HandsBackend drives Agent Hands (a background accessibility service with a newline-JSON Unix socket and
-Codex-style tree text). Other engines (Open Computer Use, a browser extension lane) implement the same two
-methods and register in BACKENDS.
-"""
-
 import json
 import os
 import re
@@ -39,7 +29,6 @@ def _kind(rest):
 
 
 def parse_tree(text):
-    """Parse Codex-style tree text into header info and a list of nodes {id, depth, kind, url, settable}."""
     lines = text.splitlines()
     info = {"bundle_id": None, "pid": None}
     nodes = []
@@ -67,7 +56,6 @@ def parse_tree(text):
 
 
 def locate(nodes, element_id):
-    """Return (node, url of the nearest enclosing web area or None)."""
     for i, n in enumerate(nodes):
         if n["id"] != element_id:
             continue
@@ -85,7 +73,6 @@ def locate(nodes, element_id):
 
 
 def normalize_hands_url(url):
-    """Agent Hands shows URLs without scheme and without "www.", clipped with an ellipsis."""
     if not url:
         return None, False
     truncated = url.endswith("…")
@@ -97,7 +84,7 @@ def normalize_hands_url(url):
 
 class HandsBackend:
     name = "hands"
-    lossy_urls = True  # scheme and "www." are not visible in Agent Hands trees
+    lossy_urls = True
 
     def __init__(self, cfg):
         if not cfg.get("hands_socket"):
@@ -123,7 +110,6 @@ class HandsBackend:
             s.close()
         reply = json.loads(buf.decode() or "{}")
         if "error" in reply:
-            # Errors from Agent Hands describe the request, never the value, but keep them short anyway.
             raise TargetError(str(reply["error"])[:300])
         return reply.get("result", {})
 
@@ -152,7 +138,6 @@ class HandsBackend:
         now = msg.split("it now reads '", 1)[1].rsplit("'", 1)[0] if "it now reads '" in msg else ""
         if kind == "secure" and now and len(now) == len(value) and set(now) <= set("•●*·"):
             return "set_value"
-        # The page rewrote or ignored the value: clear it and type it instead.
         self._call("set_value", dict(base, value=""))
         self._call("type_text", dict(base, text=value))
         return "type_text"
@@ -162,11 +147,6 @@ TEXT_INPUT_TYPES = {"", "text", "email", "tel", "number", "search", "url"}
 
 
 class TabsBackend:
-    """Browser tabs through the Open Browser Use extension (agent-tabs SDK, quiet DOM path).
-
-    Target: {"tab": tab id, "element": index from that tab's snapshot, "session": agent session}.
-    The URL is the tab's location.href as the extension reads it; the element is in the top frame.
-    """
     name = "tabs"
 
     def __init__(self, cfg):

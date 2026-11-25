@@ -442,8 +442,6 @@ export function createCuaApi(native, activeOutput) {
 }
 
 export class PersistentJavaScriptSession {
-  // createApi/afterEval/showResult let other front ends (scripts/cua) reuse this REPL with
-  // their own API object; the defaults keep the Open Computer Use behavior.
   constructor({ native, createApi = createCuaApi, afterEval, showResult = false }) {
     this.native = native;
     this.createApi = createApi;

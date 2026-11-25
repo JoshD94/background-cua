@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""End-to-end fill test through Agent Hands in a throwaway Brave instance. Prints PASS/FAIL, never a value.
-
-- Serves a login page on 127.0.0.1:PORT with a username field, a password field, an OTP field and a
-  cross-origin iframe (localhost:PORT) that has its own password field.
-- Starts a separate Brave process with an empty --user-data-dir (not the user's profile), in the background.
-- Creates a dummy vault item for http://127.0.0.1:PORT, fills through the broker, and lets the page report
-  the values back to this process, where they are compared in memory.
-- Refusals: password into the iframe (other origin), password into the plain username field.
-- Checks the accessibility tree after the fill does not contain the password.
-- Cleans up: kills that Brave process, removes its profile, deletes the dummy item.
-
-Launches a window: run only when nobody is using the Mac.
-"""
 
 import http.server
 import json
@@ -27,8 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, PKG)
 
-from agent_secrets import targets, totp  # noqa: E402
-from agent_secrets.broker import Broker, Refused  # noqa: E402
+from agent_secrets import targets, totp
+from agent_secrets.broker import Broker, Refused
 
 PORT = int(os.environ.get("FILL_E2E_PORT", "18300"))
 BROWSER = os.environ.get("FILL_E2E_BROWSER", "/Applications/Brave Browser.app")
@@ -98,7 +85,6 @@ def main():
         password = "fake-" + __import__("secrets").token_urlsafe(18)
         item_id = broker.vault.create_login_item("agent-test", "agent-test-user", password,
                                                  ["http://127.0.0.1:%d" % PORT], totp=tsecret)
-        # open -g: launch in the background without activating; -n: a separate instance of the app.
         subprocess.run(["/usr/bin/open", "-g", "-n", "-a", BROWSER, "--args", "--user-data-dir=" + profile,
                         "--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-size=900,700",
                         "http://127.0.0.1:%d/login" % PORT], check=True)

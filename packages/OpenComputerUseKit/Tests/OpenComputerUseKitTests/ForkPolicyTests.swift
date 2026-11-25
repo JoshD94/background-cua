@@ -2,7 +2,6 @@ import CoreGraphics
 import XCTest
 @testable import OpenComputerUseKit
 
-/// Fork (JoshD94/open-computer-use): background-only policy, window targeting, type_text read-back.
 final class ForkPolicyTests: XCTestCase {
     func testBackgroundPolicyDefaultsKeepEverythingInTheBackground() {
         let policy = BackgroundPolicy.resolve(document: [:], environment: [:])

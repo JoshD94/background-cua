@@ -1,5 +1,3 @@
-"""Unit tests with a fake vault and a fake fill engine. Run: python3 -m unittest discover -s tests"""
-
 import base64
 import json
 import os
@@ -9,8 +7,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent_secrets import audit, config, mcp_server, store, targets, totp, uri_match  # noqa: E402
-from agent_secrets.broker import Broker, Refused  # noqa: E402
+from agent_secrets import audit, config, mcp_server, store, targets, totp, uri_match
+from agent_secrets.broker import Broker, Refused
 
 PASSWORD = "fake-Pa55word-not-real"
 TOTP_SECRET = base64.b32encode(b"12345678901234567890").decode()
@@ -46,7 +44,6 @@ class FakeVault:
 
 
 class FakeEngine:
-    """Reports a page URL and field kinds like the hands backend; records what was typed."""
 
     def __init__(self, url="https://example.com/login", kinds=None, app_id="com.brave.Browser", url_after=None):
         self.url, self.app_id, self.url_after = url, app_id, url_after
@@ -142,9 +139,9 @@ class TreeTests(unittest.TestCase):
         node, url = targets.locate(nodes, 7)
         self.assertEqual((node["kind"], url), ("secure", "evil.example.net/frame"))
         node, url = targets.locate(nodes, 1)
-        self.assertEqual((node["kind"], url), ("text", None))  # the address bar is not web content
+        self.assertEqual((node["kind"], url), ("text", None))
         self.assertEqual(targets.locate(nodes, 99), (None, None))
-        self.assertEqual(targets.locate(nodes, 6)[1], "evil.example.net/frame")  # a web area is its own origin
+        self.assertEqual(targets.locate(nodes, 6)[1], "evil.example.net/frame")
 
     def test_hands_url_normalization(self):
         self.assertEqual(targets.normalize_hands_url("example.com/a…"), ("https://example.com/a", True))

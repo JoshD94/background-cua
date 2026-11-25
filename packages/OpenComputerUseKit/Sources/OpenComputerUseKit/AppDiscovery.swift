@@ -167,7 +167,6 @@ enum AppDiscovery {
             return match
         }
 
-        // Fork: launching activates the app on the user's screen.
         guard BackgroundPolicy.current.allowAppLaunch else {
             throw ComputerUseError.stateUnavailable("App '\(normalizedQuery)' is not running. Apps are never launched (background.allowAppLaunch is off): ask the user to open it, or check list_apps for its name.")
         }
@@ -191,7 +190,6 @@ enum AppDiscovery {
     }
 
     private static func resolvedRunningApp(in descriptors: [RunningAppDescriptor], matching query: String) -> RunningAppDescriptor? {
-        // Fork: "pid:1234" names one process when several instances share a name.
         if let pid = pidQuery(query) {
             return descriptors.first { $0.pid == pid && !AppSafetyPolicy.isBlocked(bundleIdentifier: $0.bundleIdentifier) }
         }
@@ -428,8 +426,6 @@ enum AppDiscovery {
         if isBundleIdentifierQuery(query) {
             return AppSafetyPolicy.isBlocked(bundleIdentifier: query) ? query : nil
         }
-        // A name query that only a blocked running app answers gets the refusal,
-        // not "app not found".
         return NSWorkspace.shared.runningApplications.first { app in
             AppSafetyPolicy.isBlocked(bundleIdentifier: app.bundleIdentifier)
                 && (appName(app).caseInsensitiveCompare(query) == .orderedSame
@@ -579,7 +575,6 @@ enum AppDiscovery {
             return scopes as [CFString]
         }
 
-
     }
 }
 
@@ -595,10 +590,6 @@ enum AppSafetyPolicy {
         "me.proton.pass.catalyst",
     ]
 
-    /// Fork defaults: password managers, Keychain, terminals, System Settings
-    /// and the processes that draw auth/consent prompts. Hosts add entries
-    /// with `apps.blocked` / OPEN_COMPUTER_USE_BLOCKED_APPS and lift defaults
-    /// with `apps.allowed` / OPEN_COMPUTER_USE_ALLOWED_APPS (bundle ids).
     static let forkBlockedBundleIdentifiers: Set<String> = [
         "com.agilebits.onepassword7", "com.agilebits.onepassword-osx", "com.1password.1password-launcher",
         "com.apple.Passwords", "org.keepassxc.keepassxc", "com.keepassxc.keepassxc", "in.sinew.Enpass-Desktop",

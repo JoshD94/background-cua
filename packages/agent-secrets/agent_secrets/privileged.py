@@ -1,10 +1,3 @@
-"""Password-based equivalents of Touch ID prompts, without lowering system security settings.
-
-- sudo: `sudo -A` with SUDO_ASKPASS pointing at bin/agent-secrets-askpass, which prints the stored macOS
-  password only to a sudo parent process.
-- Keychains: SecKeychainUnlock through ctypes, so the password never appears in argv.
-"""
-
 import ctypes
 import ctypes.util
 import os
@@ -27,7 +20,6 @@ def _parent_command(pid):
 
 
 def askpass_main():
-    """Entry point of the askpass helper. Prints the password only when sudo is the parent."""
     parent = _parent_command(os.getppid())
     if parent != "sudo":
         audit.record("askpass", result="refused", reason="parent is %r, not sudo" % parent,
@@ -45,7 +37,6 @@ def askpass_main():
 
 
 def sudo(argv, timeout=None):
-    """Run argv as root through sudo -A. Returns the CompletedProcess (output not captured)."""
     if not argv:
         raise ValueError("no command")
     env = dict(os.environ, SUDO_ASKPASS=ASKPASS)
@@ -54,7 +45,6 @@ def sudo(argv, timeout=None):
 
 
 def unlock_keychain(path=None):
-    """Unlock a keychain (default: the login keychain) with the stored macOS password."""
     path = os.path.expanduser(path or "~/Library/Keychains/login.keychain-db")
     sec = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Security"))
     kc = ctypes.c_void_p()

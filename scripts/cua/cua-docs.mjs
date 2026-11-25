@@ -1,5 +1,3 @@
-// Text the model sees. Kept short: the tool description is in every request, API_DOCS is
-// shown once per session (on the first getApp/getTab/getState).
 
 export const SERVER_INSTRUCTIONS = `Background computer use on the user's Mac: native apps (accessibility) and Brave tabs (extension), never taking the user's focus, raising windows, switching tabs or moving the pointer.
 Use the cua tool (JavaScript) for anything with more than one step: batch actions and reads in one call. Use screenshot/record for quick visual capture.

@@ -1,20 +1,6 @@
 import AppKit
 import Foundation
 
-/// Fork policy (JoshD94/open-computer-use): the user keeps working on the same
-/// Mac while the agent acts, so nothing may take focus, raise a window, launch
-/// an app or draw on the user's screen unless the host opts in.
-///
-/// Every switch reads the environment first (`OPEN_COMPUTER_USE_*`, applied per
-/// request by the app agent) and then the `background` section of
-/// `~/.config/ocu/config.json`:
-///
-/// ```json
-/// { "background": { "allowActivation": false, "allowAppLaunch": false,
-///                   "visualCursor": false, "focusGuard": true,
-///                   "refuseSecurePrompts": true },
-///   "apps": { "blocked": ["com.example.app"], "allowed": ["com.apple.Terminal"] } }
-/// ```
 struct BackgroundPolicy: Equatable {
     static let allowActivationKey = "OPEN_COMPUTER_USE_ALLOW_ACTIVATION"
     static let allowAppLaunchKey = "OPEN_COMPUTER_USE_ALLOW_APP_LAUNCH"
@@ -27,16 +13,10 @@ struct BackgroundPolicy: Equatable {
         blockedAppsKey, allowedAppsKey, "OPEN_COMPUTER_USE_VISUAL_CURSOR",
     ]
 
-    /// Snapshot recovery may unhide/activate/raise the app, and the
-    /// activation-only click fallback may raise a window (upstream behavior).
     var allowActivation = false
-    /// `AppDiscovery.resolve` may launch an app that is not running.
     var allowAppLaunch = false
-    /// Undo a target's self-activation and key-window theft after each action.
     var focusGuard = true
-    /// Refuse input while secure input is on or a system auth/consent prompt is up.
     var refuseSecurePrompts = true
-    /// Bundle ids added to / removed from the default blocklist.
     var blockedApps: Set<String> = []
     var allowedApps: Set<String> = []
 
@@ -75,8 +55,6 @@ struct BackgroundPolicy: Equatable {
         return policy
     }
 
-    /// The software cursor is an overlay window on the user's screen: off unless
-    /// `OPEN_COMPUTER_USE_VISUAL_CURSOR=1` or `background.visualCursor: true`.
     static func visualCursorDefault(document: [String: Any]) -> Bool {
         let section = document["background"] as? [String: Any] ?? [:]
         if let number = section["visualCursor"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
@@ -87,8 +65,6 @@ struct BackgroundPolicy: Equatable {
 }
 
 extension OCUConfiguration {
-    /// The whole config document, or empty when the file is missing or invalid.
-    /// Cached per path and modification date: policy is read several times per call.
     static func document() -> [String: Any] {
         guard let url = try? fileURL(environment: environment) else { return [:] }
         let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
@@ -113,13 +89,7 @@ extension OCUConfiguration {
     private static let documentCache = DocumentCache()
 }
 
-// MARK: - Secure input and system prompts
-
-/// Input that could reach a password field or a system security/consent prompt
-/// is refused: those belong to the user.
 enum SecurePromptGuard {
-    /// Processes that draw system authentication or consent prompts
-    /// (list from Cua Driver's `MACOS_PROMPT_OWNERS`, MIT).
     static let promptOwners: [(bundle: String, name: String)] = [
         ("com.apple.UserNotificationCenter", "UserNotificationCenter"),
         ("com.apple.SecurityAgent", "SecurityAgent"),
@@ -135,15 +105,12 @@ enum SecurePromptGuard {
         }
     }
 
-    /// The pid holding secure keyboard input (a focused password field, an
-    /// auth prompt, or Terminal's Secure Keyboard Entry), if any.
     static func secureInputPID() -> pid_t? {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
         if let pid = (session["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 { return pid }
         return nil
     }
 
-    /// On-screen windows of prompt owners, any layer.
     static func visiblePromptOwner(windowInfo: [[String: Any]]? = nil) -> String? {
         let info = windowInfo ?? (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
         for window in info {

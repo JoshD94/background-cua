@@ -46,7 +46,6 @@ public enum ToolDefinitions {
         }
     }
 
-    /// Fork: every tool that reads or acts on an app's window can name the window.
     private static func withWindowTargeting(_ tool: ToolDefinition) -> ToolDefinition {
         guard tool.name != "list_apps", tool.name != "query" else { return tool }
         var schema = tool.inputSchema

@@ -1,5 +1,3 @@
-"""agent-secrets CLI. Nothing here prints a secret value."""
-
 import argparse
 import json
 import os
@@ -36,7 +34,6 @@ def cmd_store_secret(a):
 
 
 def cmd_test_item(a):
-    """Create or delete a dummy login item with a random fake password, for end-to-end tests."""
     v = Vault()
     if a.action == "create":
         totp_secret = None

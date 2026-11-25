@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Start a throwaway Vaultwarden with one dummy account, for end-to-end tests of agent-secrets.
-
-- Data lives in tmpfs inside the container; the container is removed on exit.
-- Listens on 127.0.0.1:PORT only. Optionally reverse-tunnels that port to a Mac over ssh (--tunnel HOST).
-- Writes the dummy account's master password and API key to --creds (a 0600 JSON file) and never prints them.
-- Serves until --minutes pass or the --stop file appears.
-
-Needs: docker, python3 with `cryptography`. Usage:
-  disposable_vaultwarden.py --creds out/creds.json --port 18299 --tunnel mac --minutes 40
-"""
 
 import argparse
 import base64
@@ -61,7 +51,6 @@ CTX = None
 
 
 def make_tls(d):
-    """Self-signed cert for 127.0.0.1/localhost, valid for one day. bw requires HTTPS."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "agent-secrets e2e")])
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -80,7 +69,7 @@ def make_tls(d):
                                   serialization.NoEncryption()))
     os.chmod(d, 0o755)
     for n in ("cert.pem", "key.pem"):
-        os.chmod(os.path.join(d, n), 0o644)  # read by the container user; the dir is removed on exit
+        os.chmod(os.path.join(d, n), 0o644)
     return pem.decode()
 
 

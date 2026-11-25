@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Build, start or stop the invisible benchmark fixture (CUA Bench Fixture.app, LSUIElement,
-# window below the desktop layer). Start only when the user is idle; the start is checked with
-# focus-watch and fails if the front app changes.
-#   fixture.sh build | start [ttl-seconds] | stop
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="$HOME/Library/Caches/cua/bench"

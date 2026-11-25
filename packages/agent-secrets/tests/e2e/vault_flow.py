@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""End-to-end vault flow on macOS with the real bw CLI. Prints PASS/FAIL lines, never a secret.
-
-Runs against whatever AGENT_SECRETS_HOME / AGENT_SECRETS_STATE point at. With --creds-stdin it first stores
-the credentials JSON written by disposable_vaultwarden.py (keys bw-master-password, bw-client-id,
-bw-client-secret, server_url) into that home.
-
-Flow: login (API key) + unlock, create a dummy item, list it (names/URIs only), compute TOTP, lock, auto-unlock,
-idle auto-lock via maintain, permissions, audit hygiene, delete the dummy item.
-"""
 
 import json
 import os
@@ -19,9 +10,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, PKG)
 
-from agent_secrets import audit, config, store, totp  # noqa: E402
-from agent_secrets.broker import Broker  # noqa: E402
-from agent_secrets.vault import Vault  # noqa: E402
+from agent_secrets import audit, config, store, totp
+from agent_secrets.broker import Broker
+from agent_secrets.vault import Vault
 
 RESULTS = []
 

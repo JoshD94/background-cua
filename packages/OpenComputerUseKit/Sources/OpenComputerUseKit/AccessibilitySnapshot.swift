@@ -153,7 +153,6 @@ public struct AppSnapshot {
     let elements: [Int: ElementRecord]
     var screenshotNote: String? = nil
     var observation: SnapshotObservationOptions = .defaults
-    /// Fork: the app's other windows, as `id "title"`, so an agent can target one.
     var otherWindows: [String] = []
 
     public var renderedText: String {
@@ -209,7 +208,6 @@ enum SnapshotBuilder {
         }
 
         try requireUsableComputerUseSession()
-        // Fork: recovery unhides, activates and raises the app. Never unless the host opts in.
         let recoveryPolicy: SnapshotRecoveryPolicy = BackgroundPolicy.current.allowActivation ? recoveryPolicy : .readOnly
 
         let permissions = PermissionDiagnostics.current()
@@ -222,7 +220,6 @@ enum SnapshotBuilder {
             || appHasLazyWebAccessibility(bundleURL: app.runningApplication.bundleURL))
         let systemWide = AXUIElementCreateSystemWide()
         var focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
-        // Fork: an explicit window target is used as given, never replaced by the key window.
         var focusedWindow = target.isEmpty
             ? preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
             : try WindowTargeting.resolve(target, appElement: appElement, pid: app.pid)
@@ -2696,7 +2693,6 @@ extension SnapshotBuilder {
             prettyActions: scan.role.map { meaningfulActions(rawActions, role: $0) } ?? rawActions
         )
     }
-
 
 }
 

@@ -1,17 +1,7 @@
-// Focus-gate host: a background-only app with one WKWebView window showing the gate page.
-//
-// It is built into GateHost.app (LSUIElement, so no Dock icon and no menu bar) by focus-gate.sh
-// and launched with `open -g -j -n`. Nothing here ever activates the app or orders a window in
-// front. The window is created off every display (frame constraint disabled) and ordered in behind
-// everything. It is opaque and clickable only while it sits on the agent display ("Open Computer
-// Use"); anywhere else (macOS relocates windows when the agent display goes away) it is made fully
-// transparent, click-through, and sent back off-screen, so it never shows on the user's screen and
-// never takes their clicks. Usage: GateHost <file-url>
 import AppKit
 import WebKit
 
 final class OffscreenWindow: NSWindow {
-    // Titled windows are normally pulled back onto a screen when ordered in.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override var canBecomeMain: Bool { true }
     override var canBecomeKey: Bool { true }
@@ -23,7 +13,6 @@ final class Host: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if !NSApp.isHidden { NSApp.hide(nil) }
         let url = URL(string: CommandLine.arguments.dropFirst().first ?? "about:blank")!
-        // Far outside any display arrangement.
         let frame = NSRect(x: -30000, y: -30000, width: 900, height: 820)
         window = OffscreenWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "OCU focus gate"
@@ -51,7 +40,6 @@ final class Host: NSObject, NSApplicationDelegate {
         NSScreen.screens.first { $0.localizedName == "Open Computer Use" }?.frame
     }
 
-    /// Opaque only on the agent display; elsewhere transparent, click-through and off-screen.
     func guardPlacement() {
         let frame = window.frame
         let onAgent = agentScreenFrame().map { $0.intersects(frame) } ?? false

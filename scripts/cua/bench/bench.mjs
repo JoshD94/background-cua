@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Benchmark the cua MCP server (and raw Open Computer Use for comparison) against the invisible
-// fixture. Usage:
-//   node bench.mjs --label mac --cmd "$HOME/.local/bin/cua-mcp" [--raw "/Applications/Open Computer Use.app/Contents/MacOS/OpenComputerUse mcp"]
-//   node bench.mjs --label remote --cmd "ssh mac .local/bin/cua-mcp"
-// Tokens are estimated: text chars / 4; images (w*h)/750 per Anthropic's image token formula.
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { writeFileSync } from "node:fs";
@@ -101,7 +96,6 @@ async function benchCua() {
   results.cua.click_with_auto_state = await repeat(N, i => js(`await app.click(${items[i % items.length]})`));
   results.cua.noop_roundtrip = await repeat(N, () => js(`1`));
 
-  // Same task two ways: one batched call vs one call per action (each returning state).
   const steps = [
     `await app.click(${items[0]})`, `await app.click(${items[1]})`, `await app.click(${items[2]})`,
     `await app.setValue(${nameField}, "bench ${Date.now() % 1000}")`, `await app.click(${agree})`, `await app.click(${items[3]})`,
@@ -133,7 +127,6 @@ async function benchCua() {
 }
 
 async function benchRaw() {
-  // Open Computer Use's own MCP, hands-style: one tool call per action, state (with screenshot) after each.
   const c = client(RAW);
   await c.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bench", version: "1" } });
   results.raw.startup_ms = Math.round(performance.now() - c.t0);

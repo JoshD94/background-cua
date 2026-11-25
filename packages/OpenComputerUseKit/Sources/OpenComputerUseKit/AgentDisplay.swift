@@ -55,9 +55,6 @@ func agentDisplayOrigin(displaysBefore: [CGRect], displaysNow: [CGRect]) -> CGPo
     return CGPoint(x: rightmost.maxX, y: rightmost.minY)
 }
 
-/// Fork: the agent display touches the user's displays only at one corner,
-/// below and right of all of them, so the pointer cannot wander onto the
-/// invisible display along an edge. Nil when the arrangement is empty.
 func agentDisplayCornerOrigin(userDisplays: [CGRect]) -> CGPoint? {
     let valid = userDisplays.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }
     guard let maxX = valid.map(\.maxX).max(), let maxY = valid.map(\.maxY).max() else { return nil }
@@ -119,8 +116,6 @@ final class AgentDisplay: @unchecked Sendable {
     private var parked: [CGWindowID: ParkedWindow] = [:]
     private var exitHookInstalled = false
     private var destroyGeneration = 0
-    /// Fork: apps that were hidden when parked and unhidden on the agent
-    /// display. They are hidden again before a window returns.
     private var unhiddenApps: Set<pid_t> = []
 
     func noteUnhidden(pid: pid_t) {

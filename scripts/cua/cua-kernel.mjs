@@ -1,5 +1,3 @@
-// Worker that hosts the persistent REPL for the unified cua server. Same broker protocol as
-// scripts/node-repl/open-computer-use-kernel.mjs, but with the unified `cua` API.
 import { parentPort } from "node:worker_threads";
 import { PersistentJavaScriptSession } from "../node-repl/open-computer-use-repl.mjs";
 import { createCua } from "./cua-api.mjs";

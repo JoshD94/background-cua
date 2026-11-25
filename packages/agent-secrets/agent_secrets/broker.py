@@ -1,13 +1,3 @@
-"""The credential broker: the only code path that turns a vault item into keystrokes.
-
-Guards, in order:
-1. rate limit (max_fills_per_minute);
-2. the fill engine reports the real page URL (or app bundle id) and field type; the model's words are not trusted;
-3. passwords and hidden fields only go into masked (secure) text fields, so they cannot be read back from the UI;
-4. the vault item must match that page or app (Bitwarden URI rules), and pass folder/deny policy;
-5. the value goes engine-side only; the model gets "filled" or a refusal; every attempt is audited.
-"""
-
 import time
 
 from . import audit, config, targets, totp, uri_match
@@ -41,7 +31,6 @@ class Broker:
             self.engine = targets.backend(self.cfg)
         return self.engine
 
-    # ---- policy ---------------------------------------------------------------------------------------
 
     def _allowed(self, item):
         if item.get("type") != 1 or item.get("deletedDate"):
@@ -70,7 +59,6 @@ class Broker:
             out["username"] = login.get("username")
         return out
 
-    # ---- tools ----------------------------------------------------------------------------------------
 
     def list_credentials(self, query=None, url=None):
         items = self._logins()
@@ -113,7 +101,6 @@ class Broker:
         return matching[0]
 
     def _guard(self, field, t, item, element, log):
-        """All checks between "the engine reports this target" and "this value may be typed there"."""
         field = (field or "password").strip()
         if field not in FIELDS and not field.startswith("field:"):
             raise Refused("field must be username, password, totp or field:<custom field name>")
@@ -136,10 +123,6 @@ class Broker:
         return value
 
     def fill(self, field, app=None, element=None, item=None, window=None, tab=None, session=None):
-        """Inspect the target with the fill engine, guard, fill, re-check. Returns "filled".
-
-        Target: app + element (+ window) for native/accessibility engines, or tab + element (+ session)
-        for the browser-tab engine."""
         if element is None or (app is None and tab is None):
             raise Refused("need element and either app or tab")
         target = {"app": app, "element": element, "window": window, "tab": tab, "session": session}
@@ -171,13 +154,6 @@ class Broker:
             raise Refused(str(e))
 
     def resolve(self, field, facts, item=None, context=None):
-        """For engines that type through their own session (for example the unified cua server).
-
-        `facts` must come from the engine's own reading of the UI, never from the model:
-        {"url": page URL of the frame holding the element or None, "app_id": bundle id,
-         "element_kind": "secure" | "text" | "other", "url_lossy": bool}.
-        Returns the value for the engine to type. The engine must not show it to the model.
-        """
         context = context or {}
         element = context.get("element")
         log = {"field": field, "app": context.get("app"), "element": element, "selector": item,
@@ -192,13 +168,12 @@ class Broker:
             log.update(result="error", reason=str(e)[:300])
             audit.record("fill", **log)
             raise Refused(str(e))
-        log["result"] = "filled"  # counted for the rate limit; the engine reports failures separately
+        log["result"] = "filled"
         log["method"] = "released_to_engine"
         audit.record("fill", **log)
         return value
 
     def _value(self, item, field):
-        """Return (value, is_secret_field). is_secret_field fields must land in masked inputs."""
         login = item.get("login") or {}
         if field == "username":
             v = login.get("username")
@@ -225,7 +200,7 @@ class Broker:
             if f is None:
                 raise Refused("item %r has no custom field %r" % (item.get("name"), name))
             v = f.get("value")
-            secret = f.get("type") == 1  # hidden
+            secret = f.get("type") == 1
         if not v:
             raise Refused("item %r has an empty %s" % (item.get("name"), field))
         return v, secret
@@ -235,7 +210,6 @@ class Broker:
 
 
 def _origin(url):
-    """Audit only the origin: paths and queries can hold private ids (mail, documents)."""
     p = uri_match.parse(url) if url else None
     if not p:
         return None

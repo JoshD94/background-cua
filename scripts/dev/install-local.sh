@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Build the signed release (stable local identity, keeps TCC grants) and install it to /Applications.
-# Keeps the previous app in ~/Library/Caches/open-computer-use/app-backup. Mac only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ./scripts/dev/build-signed.sh release

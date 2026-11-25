@@ -1,4 +1,3 @@
-// Minimal stand-in for the Open Computer Use MCP: a list of rows; clicking row N selects it.
 import readline from "node:readline";
 let selected = 2;
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";

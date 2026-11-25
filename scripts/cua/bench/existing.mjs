@@ -1,5 +1,3 @@
-// Benchmark on existing windows (read-only AX, capture, recording). Prints stats only, never content.
-// node existing.mjs "<mcp command>" <axApp> <axWindowId> <captureWindowId> [n]
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 const [cmd, axApp, axWin, capWin, nArg = "10"] = process.argv.slice(2); const n = Number(nArg);

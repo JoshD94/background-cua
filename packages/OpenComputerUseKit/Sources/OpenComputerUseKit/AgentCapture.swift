@@ -6,11 +6,6 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-/// Window listing, capture and recording for agents, without activating, raising or focusing
-/// anything. Frames come from WindowServer's per-window hardware capture (works for covered
-/// windows and other Spaces, ~10-40 ms, and does not go through ScreenCaptureKit's picker
-/// consent), falling back to a ScreenCaptureKit screenshot only when that returns nothing.
-/// Tools: window_list, window_capture, window_record.
 enum AgentCapture {
     struct WindowInfo {
         let id: CGWindowID
@@ -56,7 +51,6 @@ enum AgentCapture {
         }
     }
 
-    /// window_id, or app (+ optional title substring). Blocked apps (password managers, etc.) are refused.
     static func resolve(_ arguments: [String: Any]) throws -> WindowInfo {
         if let raw = arguments["window_id"] {
             guard let number = (raw as? NSNumber)?.uint32Value ?? (raw as? String).flatMap({ UInt32($0) }) else {
@@ -83,7 +77,6 @@ enum AgentCapture {
             }
             return first
         }
-        // Front-most on-screen window first; window list order is front to back.
         return candidates.first(where: \.onScreen) ?? candidates[0]
     }
 
@@ -104,8 +97,6 @@ enum AgentCapture {
         }
         return image.flatMap { $0 }.map { ($0, "sck") }
     }
-
-    // MARK: tools
 
     static func list(_ arguments: [String: Any]) throws -> ToolCallResult {
         var pid: pid_t?
@@ -183,8 +174,6 @@ final class RecorderRegistry: @unchecked Sendable {
     func all() -> [WindowRecorder] { lock.withLock { Array(recorders.values) }.sorted { $0.id < $1.id } }
 }
 
-/// Samples one window at a fixed rate into an H.264 MP4. Stops by itself at the time or size limit,
-/// or when the window disappears.
 final class WindowRecorder: @unchecked Sendable {
     let id: String
     let path: String
@@ -218,7 +207,6 @@ final class WindowRecorder: @unchecked Sendable {
         self.maxSeconds = maxSeconds
         self.maxBytes = maxBytes
         queue = DispatchQueue(label: "cua.record.\(window.id)", qos: .userInitiated)
-        // Output size: window points at retina scale, bounded by maxEdge; H.264 needs even sides.
         let scale = NSScreen.screens.first(where: { $0.frame.intersects(window.bounds) })?.backingScaleFactor ?? 2
         var width = window.bounds.width * scale, height = window.bounds.height * scale
         let factor = min(1, maxEdge / max(width, height))
@@ -231,7 +219,6 @@ final class WindowRecorder: @unchecked Sendable {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        // Bitrate scaled to pixels and frame rate; screen content compresses well.
         let bitrate = max(500_000, Int(size.width * size.height * fps * 0.08))
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -273,7 +260,6 @@ final class WindowRecorder: @unchecked Sendable {
         if frames % Int(max(1, fps)) == 0, currentBytes() >= Int64(Double(maxBytes) * 0.97) { return finish(reason: "max_mb") }
         guard input.isReadyForMoreMediaData else { droppedFrames += 1; return }
         guard let image = AgentCapture.captureFrame(window, timeout: 1)?.0 else {
-            // Window closed or hidden for good: stop after a second of misses.
             droppedFrames += 1
             if now - max(lastFrameTime, startTime) > 1.5 { finish(reason: "window_unavailable") }
             return
@@ -290,7 +276,6 @@ final class WindowRecorder: @unchecked Sendable {
         {
             context.setFillColor(CGColor(gray: 0, alpha: 1))
             context.fill(CGRect(origin: .zero, size: size))
-            // Aspect-fit: the window may have been resized since the start.
             let scale = min(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
             let drawn = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
             context.interpolationQuality = .medium
@@ -305,7 +290,6 @@ final class WindowRecorder: @unchecked Sendable {
         ((try? FileManager.default.attributesOfItem(atPath: path)[.size]) as? NSNumber)?.int64Value ?? 0
     }
 
-    /// Runs on `queue`.
     private func finish(reason: String) {
         guard state == "recording" else { return }
         state = "finishing"

@@ -1,8 +1,4 @@
 #!/bin/sh
-# Install agent-secrets for the current user:
-# - copies the package to ~/.local/share/agent-secrets (launchd jobs cannot read ~/Documents under TCC),
-# - links agent-secrets and agent-secrets-askpass into ~/.local/bin,
-# - creates private config/state dirs and installs the lock/sync LaunchAgent.
 set -eu
 src=$(cd "$(dirname "$0")/.." && pwd)
 dest=${AGENT_SECRETS_PREFIX:-$HOME/.local/share/agent-secrets}
@@ -15,7 +11,6 @@ find "$dest" -name __pycache__ -type d -prune -exec rm -rf {} +
 chmod 755 "$dest/bin/agent-secrets" "$dest/bin/agent-secrets-askpass"
 ln -sf "$dest/bin/agent-secrets" "$HOME/.local/bin/agent-secrets"
 ln -sf "$dest/bin/agent-secrets-askpass" "$HOME/.local/bin/agent-secrets-askpass"
-# Keep plaintext unlock credentials out of Time Machine backups.
 tmutil addexclusion "$HOME/.config/agent-secrets/secrets" 2>/dev/null || true
 if [ ! -f "$HOME/.config/agent-secrets/config.json" ]; then
   printf '{\n  "server_url": null,\n  "lock_after_minutes": 30\n}\n' > "$HOME/.config/agent-secrets/config.json"

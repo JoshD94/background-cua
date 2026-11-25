@@ -1,10 +1,3 @@
-"""Local secret store: one 0600 file per secret in a 0700 directory.
-
-Same-user processes can read these files; that is the honest boundary of any unattended unlock. The store
-exists so that secrets never sit in argv, environment files, shell history, logs or the model's context.
-Names are fixed so a caller cannot use the store as a general file reader.
-"""
-
 import os
 import stat
 import tempfile

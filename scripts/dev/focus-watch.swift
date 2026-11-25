@@ -1,13 +1,3 @@
-// Focus regression watcher for the focus gate (scripts/dev/focus-gate.sh).
-//
-// Usage: focus-watch [seconds] [--pointer] [--once] [--windows PID]
-//   Prints one line at start and one line whenever WindowServer's front process or the number
-//   of active displays changes. With --pointer it also reports pointer moves (off by default:
-//   the user keeps using the Mac while the gate runs). --once prints the current state and exits.
-//
-// The front process is read from WindowServer (_SLPSGetFrontProcess) every 10 ms, not from
-// NSWorkspace, whose frontmostApplication only updates once this process's run loop handles
-// the activation notice and can miss a short activation entirely.
 import AppKit
 import Darwin
 
@@ -55,8 +45,6 @@ func line() -> String {
     return text
 }
 
-// --windows PID: the pid's on-screen layer-0 windows that overlap an active display, as
-// "id x,y wxh" lines (empty when none can be seen).
 if let i = args.firstIndex(of: "--windows"), i + 1 < args.count, let pid = Int32(args[i + 1]) {
     var count: UInt32 = 0
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)

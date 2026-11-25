@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Unified computer-use MCP server: one JavaScript REPL tool (`cua`) over Open Computer Use
-// (native apps) and Open Browser Use (Brave tabs), plus plain screenshot/record/status tools.
-// Runs on the Mac. From another host: ssh mac ~/.local/bin/cua-mcp (stdio passes through).
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import process from "node:process";

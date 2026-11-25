@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Focus gate driver (macOS). Run through scripts/dev/focus-gate.sh.
-
-Drives a throwaway Chrome (own profile) on the agent display with `ocu call --calls`
-and fails when WindowServer's front process changes at any point, when the focus
-guard had to revert anything, or when the page result / event log is wrong.
-
-Launching rules (the user works on this Mac at the same time):
-  * Without --launch the gate only reuses a running throwaway Chrome.
-  * --launch refuses unless the HID idle time is >= --min-idle seconds.
-  * Chrome starts hidden (`open -g -j`) with no startup window; the test window is made
-    through DevTools as a background target, parked on the agent display while the app
-    is still hidden, and only then unhidden by OCU. Nothing is meant to show on the
-    user's screen and nothing may activate.
-"""
 import argparse, base64, json, os, re, signal, socket, struct, subprocess, sys, time, urllib.request
 
 HOME = os.path.expanduser("~")
@@ -33,14 +19,13 @@ def host_pids():
 
 
 def launch_host():
-    """GateHost never activates and keeps its window off every display (see gate-host.swift)."""
     p = sh(["open", "-g", "-j", "-n", HOST_APP, "--args", PAGE])
     if p.returncode != 0:
         raise SystemExit("open GateHost failed: " + p.stderr)
     deadline = time.time() + 10
     while not host_pids() and time.time() < deadline:
         time.sleep(0.1)
-    time.sleep(1.5)  # page load
+    time.sleep(1.5)
 
 
 def log(msg):
@@ -89,7 +74,6 @@ def texts(entry):
     return "\n".join(c.get("text", "") for c in entry["result"].get("content", []) if c.get("type") == "text")
 
 
-# --- minimal DevTools websocket client (stdlib only) ---
 class CDP:
     def __init__(self, ws_url):
         m = re.match(r"ws://([^/:]+):(\d+)(/.*)", ws_url)
@@ -158,7 +142,6 @@ def devtools_version(timeout=15):
 
 
 def launch_hidden_chrome():
-    """Start the throwaway Chrome hidden with no window, then make one background window."""
     os.makedirs(PROFILE, exist_ok=True)
     p = sh(["open", "-g", "-j", "-n", "-a", "Google Chrome", "--args", PROFILE_FLAG, "--no-first-run",
             "--no-default-browser-check", "--no-startup-window", f"--remote-debugging-port={DEVTOOLS_PORT}",
@@ -178,7 +161,6 @@ class GateError(Exception):
 
 
 class MCP:
-    """Minimal stdio MCP client for `ocu mcp`."""
 
     def __init__(self):
         env = dict(os.environ, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED="true")
@@ -217,7 +199,6 @@ class MCP:
 
 
 class CuaMCP:
-    """Runs the same steps through the unified cua server (JS REPL), one app binding per session."""
 
     def __init__(self, app):
         env = dict(os.environ, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED="true")
@@ -325,7 +306,6 @@ def main():
             launch_hidden_chrome()
             launched = True
             pids = chrome_pids()
-            # Hidden app: its new window must not be on the user's screen.
             for p in pids:
                 visible = sh([WATCH, "--windows", str(p)]).stdout.strip()
                 evidence["onscreen_after_launch"] = visible
@@ -340,9 +320,6 @@ def main():
 
         if failures:
             raise SystemExit("aborting before OCU: " + "; ".join(failures))
-        # One MCP session (the path Claude uses): parked windows stay parked until it ends,
-        # and every step re-reads element indexes from the previous result, since they shift
-        # when the page changes.
         mcp = CuaMCP(app) if args.via == "cua" else MCP()
         evidence["via"] = args.via
         steps = []
@@ -395,8 +372,6 @@ def main():
             for needed in ["input on name", "input on notes", "input on rich", "click on agree", "click on go", "click on far"]:
                 if not any(needed in l for l in log_lines):
                     failures.append(f"event log lacks '{needed}'")
-            # sky_key makes the target window key inside the target app only, so the page sees
-            # focus while it types; outside typing the page must never think it has focus.
             focused = [l for l in log_lines if "docFocus=true" in l and not re.search(r" (?:focus|keydown|input) on (?:name|notes|rich) ", l)]
             if focused:
                 failures.append("page saw document focus outside typing: " + "; ".join(focused))
@@ -444,8 +419,6 @@ def main():
     evidence["focus_watch"] = lines
     fronts = [re.search(r"front=(\S+)", l).group(1) for l in lines]
     displays = [re.search(r"displays=(-?\d+)", l).group(1) for l in lines]
-    # The user keeps working during the gate: a switch between their own apps is theirs. The front
-    # process becoming the target, OCU, or a system prompt/Finder is ours and fails the gate.
     ours = re.compile(r"dev\.ocu\.|com\.google\.Chrome|opencomputeruse|com\.apple\.(UserNotificationCenter|SecurityAgent|finder|coreservices)", re.I)
     changed = list(dict.fromkeys(fronts))
     if len(changed) > 1:

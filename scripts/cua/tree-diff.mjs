@@ -1,9 +1,3 @@
-// Element-tree diffs shared by apps (Open Computer Use AX text) and tabs (DOM snapshots).
-//
-// A state is text: optional header lines, then entries. An entry starts with a line
-// "<tabs><index> <description>" and owns any following lines that do not start a new
-// entry (multi-line values). Indexes are renumbered on every read, so entries are
-// matched by their text with the index removed, never by index.
 
 const ENTRY = /^(\t*)(\d+) (.*)$/s;
 
@@ -21,7 +15,6 @@ export function parseState(text) {
     }
   }
   for (const entry of entries) {
-    // Trailing blank lines belong to nobody; keep keys stable when only spacing changes.
     while (entry.extra.length && entry.extra[entry.extra.length - 1] === "") entry.extra.pop();
     entry.key = entry.indent + entry.body + (entry.extra.length ? "\n" + entry.extra.join("\n") : "");
   }
@@ -32,7 +25,6 @@ function render(entry, prefix = "") {
   return `${prefix}${entry.indent}${entry.index} ${entry.body}${entry.extra.length ? "\n" + entry.extra.join("\n") : ""}`;
 }
 
-// Myers O(ND) diff over entry keys. Returns ops: ["=", i, j] | ["-", i] | ["+", j].
 export function diffKeys(a, b) {
   const n = a.length, m = b.length, max = n + m;
   const v = new Int32Array(2 * max + 2);
@@ -65,10 +57,6 @@ function backtrack(trace, a, b, max, dEnd) {
   return ops.reverse();
 }
 
-/**
- * Compare two states. Returns { text, full, stats }.
- * full=true when there is no previous state or the change is too large to be worth a diff.
- */
 export function diffStates(previousText, currentText, { maxChangeRatio = 0.5, maxRuns = 6 } = {}) {
   const current = parseState(currentText);
   if (previousText == null) return { text: currentText, full: true, stats: { entries: current.entries.length } };
@@ -94,7 +82,6 @@ export function diffStates(previousText, currentText, { maxChangeRatio = 0.5, ma
       i++;
       continue;
     }
-    // One hunk: consecutive - and + ops.
     const dels = [], adds = [];
     while (i < ops.length && ops[i][0] !== "=") {
       if (ops[i][0] === "-") dels.push(previous.entries[ops[i][1]]); else adds.push(current.entries[ops[i][1]]);

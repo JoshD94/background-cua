@@ -1,6 +1,3 @@
-// The `cua` object the model drives inside the REPL. One element-index model for apps and
-// tabs: every state read returns numbered elements; actions take those numbers; repeated reads
-// of the same target return a diff. Runs in the worker; all I/O goes through rpc().
 import { diffStates } from "./tree-diff.mjs";
 
 const textOf = result => (result?.content ?? []).filter(i => i?.type === "text").map(i => i.text ?? "").join("\n");
@@ -23,7 +20,6 @@ function shortHref(href, pageUrl) {
   } catch { return href; }
 }
 
-/** Render an Open Browser Use quiet snapshot as numbered elements, like app AX state. */
 export function renderTabSnapshot(tabId, snap, options = {}) {
   const { textLimit = 1500 } = options;
   const head = [`Tab ${tabId} "${clip(snap.title, 120)}" ${snap.url} [${snap.visibility ?? "?"}${snap.hasFocus ? ", user focused" : ""}]`];
@@ -78,7 +74,6 @@ export function createCua({ rpc, output, documentation }) {
   }
 
   function present(key, text, options = {}) {
-    // Store the full state; show a diff unless asked for the full tree.
     const previous = lastState.get(key);
     lastState.set(key, text);
     const shown = options.full || options.diff === false ? text : diffStates(previous, text).text;
@@ -129,10 +124,7 @@ export function createCua({ rpc, output, documentation }) {
     return recording;
   }
 
-  // ---------------------------------------------------------------- apps
   function appBinding(app, bindOptions = {}) {
-    // Window pinning follows the native lane: get_app_state(window_id|window_title) makes later
-    // actions for that app stay on that window; actions themselves take only the app.
     const pin = {};
     if (bindOptions.windowId !== undefined) pin.window_id = bindOptions.windowId;
     if (bindOptions.windowTitle !== undefined) pin.window_title = bindOptions.windowTitle;
@@ -203,7 +195,6 @@ export function createCua({ rpc, output, documentation }) {
     return binding;
   }
 
-  // ---------------------------------------------------------------- tabs
   async function sessionTabIds() {
     const tabs = await obu("getTabs", {});
     return new Set((tabs ?? []).map(t => t.id));
@@ -298,7 +289,6 @@ export function createCua({ rpc, output, documentation }) {
       async screenshot(options = {}) {
         const tab = await current();
         if (tab.active && tab.windowId !== undefined && options.cdp !== true) {
-          // Visible in its window: capture that Brave window without touching the tab.
           const shot = await windowCapture({ app: "com.brave.Browser", title: tab.title ?? "" }, options);
           return shot;
         }
@@ -448,7 +438,6 @@ export function createCua({ rpc, output, documentation }) {
       }
     },
     rewriteDocumentation() { docsShown = false; showDocs(); },
-    /** Called by the kernel after each cua call: show the state of targets acted on but not re-read. */
     async __flushDirty() {
       for (const binding of [...dirty]) {
         dirty.delete(binding);

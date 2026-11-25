@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Full benchmark on the Mac against the invisible fixture, with this checkout's dist/ app running
-# as a separate app agent (own socket namespace: never replaces the installed app's agent).
-# Watches the front app for the whole run and records replayd's capture-alert counters before/after.
-#   run-mac.sh [n]    → ~/Library/Caches/cua/bench/results-mac.json, focus-watch-run.log, replayd-*.txt
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"

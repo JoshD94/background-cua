@@ -1,5 +1,3 @@
-"""Append-only JSONL audit log. Records who filled what where; never a secret value."""
-
 import json
 import os
 import time
@@ -10,7 +8,6 @@ FORBIDDEN_KEYS = {"value", "password", "secret", "totp_code", "session", "key"}
 
 
 def caller():
-    """Best-effort identity of the calling agent. Set AGENT_SECRETS_CALLER in agent launchers for precision."""
     parts = {}
     for k in ("AGENT_SECRETS_CALLER", "T3_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "SSH_CONNECTION"):
         v = os.environ.get(k)

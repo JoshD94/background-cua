@@ -2,10 +2,6 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-/// Fork: which of an app's windows a call reads and acts on. An agent can drive
-/// one window of an app (one Brave window) while the user works in another
-/// window of the same app. A target that matches no window, or several, is an
-/// error: the call never falls back to the user's key window.
 public struct WindowTarget: Equatable, Hashable, Sendable {
     public var windowID: CGWindowID?
     public var title: String?
@@ -47,8 +43,6 @@ enum WindowTargeting {
         }
     }
 
-    /// The pure matching rule, for tests: an id match wins; otherwise a title
-    /// equal to `title` (case-insensitive), else the only title containing it.
     struct MatchFailure: Error, Equatable { let reason: String }
 
     static func match(_ target: WindowTarget, among candidates: [(windowID: CGWindowID?, title: String)]) -> Result<Int, MatchFailure> {
@@ -99,8 +93,6 @@ enum WindowTargeting {
         return "\(candidate.windowID.map(String.init) ?? "?") \"\(title)\""
     }
 
-    /// The window id a target names right now (resolving a title), or nil
-    /// when the target is empty.
     static func windowID(for target: WindowTarget, pid: pid_t) throws -> CGWindowID? {
         guard !target.isEmpty else { return nil }
         if let windowID = target.windowID, target.title == nil { return windowID }

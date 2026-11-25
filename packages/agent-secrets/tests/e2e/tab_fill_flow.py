@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""End-to-end fill through the browser-tab engine (Open Browser Use extension, agent tab group).
-
-Opens one background tab in the agent group (no window, no focus change) on a local login page, creates a
-dummy vault item for http://127.0.0.1:PORT, fills username, password and TOTP through the broker, and lets the
-page report the values back to this process (compared in memory, never printed). Then checks refusals:
-password into a plain field, and any fill after the tab navigates to another origin (localhost).
-Cleans up: finalizes the tab, deletes the dummy item. Prints PASS/FAIL only.
-"""
 
 import os
 import secrets
@@ -18,9 +10,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 
-import fill_flow  # noqa: E402  (reuses its login page server)
-from agent_secrets import targets, totp  # noqa: E402
-from agent_secrets.broker import Broker, Refused  # noqa: E402
+import fill_flow
+from agent_secrets import targets, totp
+from agent_secrets.broker import Broker, Refused
 
 SESSION = "agent-secrets-e2e"
 RESULTS = []

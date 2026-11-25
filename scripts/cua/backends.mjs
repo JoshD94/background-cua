@@ -1,7 +1,3 @@
-// Backends the unified cua server talks to. Each keeps one persistent connection.
-//   ocu: Open Computer Use native MCP (stdio child; it proxies to the LaunchServices app agent
-//        that holds the Accessibility and Screen Recording grants).
-//   obu: Open Browser Use native host (Unix socket written by the Brave extension's host).
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import readline from "node:readline";
@@ -30,7 +26,6 @@ export class OcuBackend {
     if (this.peer && !this.peer.closed) return this.peer;
     if (!this.starting) {
       this.starting = (async () => {
-        // Actions return a short status; state is read explicitly (and diffed) by the adapter.
         const env = { ...process.env, OPEN_COMPUTER_USE_ACTION_READ_BACK: "0", OPEN_COMPUTER_USE_VISUAL_CURSOR: "0" };
         const peer = new JsonLinePeer({ command: this.command, args: this.args, env });
         await peer.initialize();
@@ -58,8 +53,6 @@ function socketDir(env = process.env) {
   return env.OPEN_BROWSER_USE_SOCKET_DIR || env.OBU_SOCKET_DIR || "/tmp/open-browser-use";
 }
 
-// Same discovery as the browser lane's agent-tabs: OBU_SOCKET, else the newest *.sock (one per
-// connected browser profile), else active.json.
 export function socketCandidates(env = process.env) {
   if (env.OBU_SOCKET) return [env.OBU_SOCKET];
   const dir = socketDir(env);
@@ -217,7 +210,6 @@ export class SecretsEngine {
   close() { this.child?.stdin.end(); this.child = null; }
 }
 
-// One object the JS worker brokers all requests through: "ocu:<tool>", "obu:<method>", "host:<op>".
 export class Router {
   constructor({ ocu, obu, host = {} }) {
     this.ocu = ocu;

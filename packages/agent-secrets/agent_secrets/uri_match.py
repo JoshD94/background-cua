@@ -1,13 +1,3 @@
-"""Bitwarden-style URI matching between a vault item's URIs and the real target.
-
-The target URL or app id always comes from the UI (the browser's own accessibility tree or the running app's
-bundle id), never from the model. That is the phishing and prompt-injection guard: a password for
-example.com can only be filled into a page the browser itself reports as example.com.
-
-Match types follow Bitwarden: 0 domain, 1 host, 2 starts_with, 3 exact, 4 regex, 5 never.
-Native apps use app URIs: macapp://<bundle id> (and iosapp://<bundle id> for iOS apps on Apple silicon).
-"""
-
 import ipaddress
 import re
 from urllib.parse import urlsplit
@@ -17,9 +7,6 @@ NAMES = {"domain": DOMAIN, "host": HOST, "starts_with": STARTS_WITH, "exact": EX
          "never": NEVER}
 APP_SCHEMES = ("macapp", "iosapp")
 
-# Small built-in list of multi-label public suffixes. Without the full Public Suffix List, an unknown
-# two-label suffix (for example "foo.pvt.k12.ma.us") falls back to the last two labels, which is stricter
-# than Bitwarden for such names, never looser for common ones.
 MULTI_SUFFIXES = {
     "co.uk", "org.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "me.uk", "net.uk",
     "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "org.nz", "net.nz",
@@ -33,7 +20,6 @@ MULTI_SUFFIXES = {
 
 
 def parse(url, assume_scheme="https"):
-    """Split a URL; add a scheme when missing (Bitwarden treats scheme-less URIs as http)."""
     if not url:
         return None
     if "://" not in url:
@@ -66,7 +52,6 @@ def base_domain(host):
 
 
 def _strip(u):
-    """Drop scheme and a leading "www." for targets whose engine hides them (lossy URLs)."""
     u = u.split("://", 1)[1] if "://" in u else u
     return u[4:] if u.startswith("www.") else u
 
@@ -79,8 +64,6 @@ def _match_type(uri_obj, default):
 
 
 def uri_matches(uri_obj, target, default="domain"):
-    """uri_obj: {"uri": str, "match": int|None}.
-    target: {"url": str|None, "app_id": str|None, "lossy": bool, "truncated": bool}."""
     raw = (uri_obj.get("uri") or "").strip()
     if not raw:
         return False
