@@ -47,7 +47,8 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - Work in your own agent tab or window. `cua.listTabs()` marks each window's visible tab with `*`: read those only
   when the task is about them, never act on them unless asked. Pin app windows with `cua.getApp(app, { windowId })`
   (`cua.listWindows(app)`).
-- Covered or other-Space app windows hide web content: `app.getAXState({ windowPlacement: "agent_display" })`, then `"restore"`.
+- Covered or other-Space app windows hide web content: `app.getAXState({ windowPlacement: "agent_display" })`, then `"restore"`
+  as soon as you are done. Parking ends by itself after 30 s without cua calls, or at once if the user's pointer reaches it.
 - Avoid menus, popups and `<select>` in native apps (an open menu holds the keyboard); use `setValue`.
 - Never launch apps or open windows while the user is active (`cua_status` idle < 600 s).
 - Stop and ask on any `refused:`, `focus guard reverted` or `focus warning`; before sending, posting, paying,
@@ -58,5 +59,7 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - `tab.screenshot()`, `app.screenshot()`, `cua.screenshot({ app, title } | { windowId } | { tab })`; recordings:
   `var rec = await tab.record({ fps: 8 }); …; await rec.stop()` → MP4 in `~/Library/Caches/cua/recordings/` on the Mac.
 - "Browser bridge is not running": `brave-agent relaunch` (ask first: it restarts Brave).
+- Every call is logged without values or page text (`~/Library/Logs/cua` on the Mac); `cua-report --days 3` (Mac or
+  Yoga) summarizes failures.
 - "element N no longer has the identity…": state changed; read again. Long batches: `timeout_ms` (max 300000);
   a timeout resets the session, so re-bind with `getApp`/`getTab`.

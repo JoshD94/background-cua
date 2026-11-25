@@ -12,6 +12,8 @@ case "$mode" in
     rsync -a --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$release/"
     node_bin="$(command -v node || echo /opt/homebrew/bin/node)"
     printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-mcp"
+    printf '#!/bin/sh\nexec "%s" "%s/cua-report.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-report"
+    chmod 755 "$bin/cua-report"
     running="$(ps -axww -o command)"
     for old in "$share"/releases/*; do
       [ "$old" = "$release" ] || grep -qF "$old/" <<<"$running" || rm -rf "$old"
@@ -20,12 +22,26 @@ case "$mode" in
     ;;
   remote)
     host="${2:-mac}"
+    here="$(cd "$(dirname "$0")" && pwd)"
+    report="$HOME/.local/share/cua/report"
+    mkdir -p "$report"
+    cp "$here/cua-report.mjs" "$here/calllog.mjs" "$here/elements.mjs" "$here/util.mjs" "$report/"
+    node_bin="$(command -v node)"
+    cat > "$bin/cua-report" <<SH
+#!/bin/sh
+logs="\$HOME/.local/state/cua/logs"
+mkdir -p "\$logs"
+rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=10" $host:Library/Logs/cua/ "\$logs/" || echo "($host unreachable: report from the Yoga copy)" >&2
+find "\$logs" -name 'cua-*.jsonl' -mtime +30 -delete
+exec "$node_bin" "$report/cua-report.mjs" --dir "\$logs" "\$@"
+SH
+    chmod 755 "$bin/cua-report"
     cat > "$bin/cua-mcp" <<SH
 #!/bin/sh
 mkdir -p "\$HOME/.ssh/cm"
 exec ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 \\
   -o ControlMaster=auto -o ControlPath="\$HOME/.ssh/cm/cua-%C" -o ControlPersist=30m \\
-  $host .local/bin/cua-mcp
+  $host CUA_CLIENT=yoga .local/bin/cua-mcp
 SH
     ;;
   *) echo "usage: $0 mac|remote [host]" >&2; exit 2 ;;

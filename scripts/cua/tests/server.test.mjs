@@ -1,12 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
+const logDir = mkdtempSync(path.join(os.tmpdir(), "cua-srv-log-"));
+
 function start() {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../cua-mcp.mjs", import.meta.url))], {
-    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent" },
+    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent", CUA_LOG_DIR: logDir },
     stdio: ["pipe", "pipe", "inherit"] });
   const pending = new Map(); let next = 1;
   readline.createInterface({ input: child.stdout }).on("line", l => { const m = JSON.parse(l); pending.get(m.id)?.(m); });
@@ -66,5 +71,15 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
     r = await s.call("cua_status", {});
     assert.match(text(r), /apps: Open Computer Use, \d+ tools/);
     assert.match(text(r), /tabs: unavailable \(Browser bridge is not running/);
-  } finally { s.child.stdin.end(); s.child.kill(); }
+  } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
+  const lines = readdirSync(logDir).flatMap(f => readFileSync(path.join(logDir, f), "utf8").trim().split("\n")).map(l => JSON.parse(l));
+  rmSync(logDir, { recursive: true, force: true });
+  assert.equal(lines.length, 13);
+  assert.deepEqual(lines.map(l => l.outcome), ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "timeout", "ok", "error", "error", "ok", "ok"]);
+  assert.deepEqual(lines[0].methods, { "ocu:get_app_state": 1 });
+  assert.deepEqual(lines[0].targets, ["app:Fake"]);
+  assert.equal(lines[10].error, "Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension).");
+  assert.deepEqual(lines[10].events, [{ ev: "bridge_down" }]);
+  assert.ok(lines.every(l => l.session && l.client && l.tool && Number.isInteger(l.ms) && Number.isInteger(l.tokens)));
+  assert.equal(lines.at(-1).tool, "cua_status");
 });

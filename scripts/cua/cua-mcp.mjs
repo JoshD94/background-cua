@@ -4,6 +4,7 @@ import { realpathSync } from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { ObuBackend, OcuBackend, SecretsEngine, createRouter } from "./backends.mjs";
+import { callEntry, createCallLog, createCallTrace, tracedRouter } from "./calllog.mjs";
 import { CUA_DESCRIPTION, SERVER_INSTRUCTIONS } from "./cua-docs.mjs";
 import { createHostOps } from "./host-ops.mjs";
 import { ReplHost, errorResult } from "./repl.mjs";
@@ -43,7 +44,11 @@ export function runServer() {
   const ocu = new OcuBackend();
   const obu = new ObuBackend();
   const host = createHostOps({ obu, ocu, secrets: new SecretsEngine() });
-  const repl = new ReplHost({ native: createRouter({ ocu, obu, host }) });
+  const log = createCallLog();
+  const session = obu.sessionId;
+  const client = process.env.CUA_CLIENT || "mac";
+  let trace = null;
+  const repl = new ReplHost({ native: tracedRouter(createRouter({ ocu, obu, host }), () => trace) });
 
   async function status() {
     const line = async (label, probe) => { try { return `${label}: ${await probe()}`; } catch (error) { return `${label}: unavailable (${error.message})`; } };
@@ -55,7 +60,18 @@ export function runServer() {
     ].join("\n"));
   }
 
-  async function call({ name, arguments: args = {} }) {
+  async function call(params) {
+    const started = Date.now(), t0 = performance.now();
+    trace = createCallTrace();
+    let result;
+    try { result = await dispatch(params); }
+    catch (error) { result = errorResult(error?.message ?? error); }
+    log.write(callEntry({ tool: params?.name, session, client, started, ms: performance.now() - t0, result, trace }));
+    trace = null;
+    return result;
+  }
+
+  async function dispatch({ name, arguments: args = {} }) {
     if (name === "cua") {
       const timeout = Number.isInteger(args.timeout_ms) && args.timeout_ms > 0 ? Math.min(args.timeout_ms, MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
       return repl.run(args.code, timeout);
@@ -70,7 +86,7 @@ export function runServer() {
     if (method === "initialize") return { protocolVersion: params.protocolVersion ?? "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "cua", version: VERSION }, instructions: SERVER_INSTRUCTIONS };
     if (method === "ping") return {};
     if (method === "tools/list") return { tools: TOOLS };
-    if (method === "tools/call") { try { return await call(params); } catch (error) { return errorResult(error?.message ?? error); } }
+    if (method === "tools/call") return call(params);
     throw Object.assign(new Error(`Unsupported method: ${method}`), { code: -32601, id });
   }
 
@@ -88,7 +104,7 @@ export function runServer() {
   const shutdown = () => closing ??= repl.close()
     .then(() => host.close())
     .then(() => obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : null)
-    .finally(() => { ocu.close(); obu.close(); });
+    .finally(() => { log.flush(true); ocu.close(); obu.close(); });
   const exit = () => void shutdown().finally(() => process.exit(0));
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, exit);
   process.stdin.on("end", () => void queue.finally(exit));
