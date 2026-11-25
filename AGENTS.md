@@ -1,42 +1,57 @@
-# open-computer-use
+# background-cua
 
-这个仓库是一个面向 Agent 协作开发的基础模板。
+Private fork of Open Computer Use that powers `cua`, Joshua's background computer-use MCP server for his Mac.
+Agents (Claude on the Mac, or on Yoga over ssh) drive native apps and Brave tabs without taking focus,
+raising windows, moving the pointer or switching his tabs. Only Joshua's agents use it; there are no
+releases, packages or upstream PRs. Keep the GitHub repo private.
 
-`AGENTS.md` 故意保持简短，只负责做导航，不负责塞满所有规则。仓库内的 `docs/` 才是本地知识的正式来源。
+## Layout
 
-如果一次代码或流程变更会让某份文档过期，就在同一轮任务里顺手把它改掉。
+- `scripts/cua/`: the MCP server (Node, no dependencies).
+  - `cua-mcp.mjs`: stdio MCP protocol, the three tools (`cua`, `cua_status`, `cua_reset`), shutdown.
+  - `repl.mjs` + `cua-kernel.mjs`: one worker thread running a persistent REPL, started on the first call;
+    a timeout terminates and restarts it.
+  - `api.mjs`: the `cua` object (diffs, docs on first use, capture, vault, modules); `app.mjs` (accessibility
+    apps), `tab.mjs` (Brave tabs, login, read, settle), `elements.mjs` (labels, login fields, text diffs),
+    `tree-diff.mjs`, `util.mjs`, `cua-docs.mjs` (every token the model sees at session start).
+  - `backends.mjs`: Open Computer Use child (`OpenComputerUse mcp`), Open Browser Use host socket, agent-secrets.
+  - `host-ops.mjs`: credential fills with guards and tab recording, on the host side of the REPL.
+  - `modules/`: bundled `cua.use()` recipes. `bench/`: task bench and footprint. `tests/`: node tests.
+- `apps/OpenComputerUse` + `packages/OpenComputerUseKit`: the signed native app (accessibility tree, actions,
+  focus guard, window capture and recording, agent display parking). `packages/OpenComputerUseVirtualDisplayShim`
+  backs `windowPlacement: "agent_display"`.
+- `packages/agent-secrets`: the Bitwarden broker used by `login`/`fillCredential` (installed to
+  `~/.local/share/agent-secrets` on the Mac).
+- `skills/cua/SKILL.md`: copy of the agent skill; the live one is `~/.config/agent-setup/skills/cua/SKILL.md`
+  (identical on Yoga and the Mac).
+- `scripts/dev/`: `build-signed.sh`, `install-local.sh`, `focus-watch.swift`, `focus-gate.sh` (regression gate).
 
-## 每轮开始先读
+## Verify
 
-- `docs/REPO_COLLAB_GUIDE.md`：仓库级协作、提交、文档同步与测试约定。
-- `docs/ARCHITECTURE.md`：仓库整体结构和预期边界。
-- `docs/design-docs/core-beliefs.md`：Agent-first 的工作原则和这个模板的设计出发点。
+- `scripts/ci.sh`: lint (`scripts/cua/lint.mjs`: syntax, no comments, unused imports, whitespace; `bash -n`),
+  node tests, agent-secrets tests. Runs anywhere with Node 22+ and Python 3; takes seconds.
+- Swift: `scripts/dev/build-signed.sh` on the Mac through the job queue only
+  (`job submit --kind script --needs mac --no-sync --cwd <mac checkout> --cmd ./scripts/dev/build-signed.sh`).
+  `swift test` covers the pure-logic Kit tests.
+- Accuracy: `scripts/cua/bench/compare.sh` on the Mac (`BEFORE_MCP`/`AFTER_MCP` wrappers, interleaved rounds,
+  Mac load per run). `node scripts/cua/bench/footprint.mjs` for startup, memory and fixed tokens.
+- Run `.build/dev/focus-watch` during any live test and report it.
 
-## 代码改完前要读
+## Install
 
-- `docs/HISTORY_GUIDE.md`：什么时候记 history、怎么命名、怎么脱敏。
-- `docs/QUALITY_SCORE.md`：当前质量分层和主要短板。
+- JS server: `scripts/cua/install.sh mac` on the Mac; `scripts/cua/install.sh remote mac` on Yoga.
+  Registered with `claude mcp add -s user cua -- ~/.local/bin/cua-mcp`.
+- App: `scripts/dev/install-local.sh` replaces `/Applications/Open Computer Use.app` (backup in
+  `~/Library/Caches/open-computer-use/app-backup`) and runs `doctor --json`.
+- Brave extension and native host: the `background-cua-browser` repo.
 
-## 按任务需要选读
+## Landmines
 
-- `docs/PLANS_GUIDE.md`：什么时候要写 execution plan，怎么维护。
-- `docs/PRODUCT_SENSE.md`：产品价值、取舍方式和优先级判断。
-- `docs/RELIABILITY.md`：运行稳定性、观测性和上线前的基本要求。
-- `docs/SECURITY.md`：认证、数据处理、外部集成等安全默认约束。
-- `docs/SUPPLY_CHAIN_SECURITY.md`：依赖、SBOM、制品 provenance 和仓库级供应链安全默认做法。
-- `docs/CICD.md`：仓库的 CI/CD 骨架以及后续如何接入真实项目。
-- `docs/FRONTEND.md`：如果仓库包含前端界面，这里记录对应规范。
-- `CONTRIBUTING.md`：提 PR 前后的默认检查项和协作要求。
-- `docs/releases/README.md`：如何维护面向用户的发布记录。
-- `docs/releases/RELEASE_GUIDE.md`：只要任务涉及 bump 版本、打 tag、推 release，先读这份发版必读。
-- `docs/references/README.md`：沉淀到仓库里的外部参考资料。
-
-## 工作规则
-
-- 优先选择小而清晰、对仓库和 Agent 都友好的抽象。
-- 回复默认跟随用户提问所使用的语言；如果用户切换语言，回复语言也随之切换。
-- 如果用户这一轮输入是英文，则直接用英文回复。
-- 推送前先同步远端最新代码，再执行 `git push`。
-- prompt、规则、架构约束尽量都版本化落在仓库里。
-- 复杂任务不要只靠聊天上下文，应该落 execution plan。
-- 完成的代码变更要记到 `docs/histories/`。
+- Signing: identity "Agent Hands Local Signing" in `~/.config/agent-hands-signing`, bundle id
+  `com.ifuryst.opencomputeruse`. Changing either drops the Accessibility and Screen Recording grants.
+- The live `cua-mcp` processes keep old code until their Claude session restarts.
+- Screen captures use WindowServer per-window capture so the ScreenCaptureKit consent alert never appears;
+  do not switch capture to ScreenCaptureKit.
+- Mac hard rules (global.md): never take focus, act only in agent tabs and own windows, `cua.finalize()` after use,
+  no visible launches while the user is active (`cua_status` idle < 600 s).
+- Code has no comments; lint enforces it for the JS.
