@@ -286,6 +286,7 @@ test("tab.waitFor waits for text, a gone state, and times out with the page", as
   setTimeout(() => { browser.tabs.get(tab.id).page.text += "\nFallback text"; }, 100);
   assert.equal(await tab.waitFor("Fallback text", { timeout: 2000 }), true);
   assert.equal(await call(() => tab.waitFor()), "");
+  assert.equal(browser.attached.size, 0);
 });
 
 test("a closed or stale tab id gets a clear error, and finalize forgets dirty tabs", async () => {

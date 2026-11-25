@@ -164,6 +164,7 @@ export function createTabs(ctx) {
       const spec = typeof target === "string" ? { text: target } : isObject(target) ? target : {};
       const timeout = options.timeout ?? spec.timeout ?? 15_000;
       const gone = Boolean(options.gone ?? spec.gone);
+      await attach(tabId).catch(() => {});
       if (spec.text == null && spec.selector == null) {
         await settled({ settleMs: timeout });
         return true;
