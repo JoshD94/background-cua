@@ -63,14 +63,18 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 
 - A password field's value is never read or read back: AppKit answers an empty string, which once made `type_text`
   replace the whole password, and an app that answers in clear would leak it into snapshots and logs.
-- An AX error code does not prove nothing happened: AppKit answers `cannotComplete` (-25205) or
-  `attributeUnsupported` after it already acted. Never retry or resend input through another path unless the code
-  proves it was refused. `AXPress` on a disabled `NSButton` reports success and does nothing.
+- An AX error does not always mean nothing happened. For a click action, `cannotComplete`, `failure`,
+  `attributeUnsupported` or `noValue` can come after the app already acted (`clickActionRan` throws, and counts
+  `attributeUnsupported` from `AXOpen` as done). For attribute writes only the refusals listed in
+  `clickAttributeWasSet` and `accessibilityWriteProvesNothingApplied` prove nothing applied. Never retry or resend
+  input through another path unless the code proves it was refused. `AXPress` on a disabled `NSButton` reports
+  success and does nothing.
 - Binding a target: AX windows leave sheets out (a sheet is the focused window); AX geometry can be NaN or infinite
   and `Int(Double)` traps on it.
 - Threads without a run loop (stdio reader, app-agent connection) need an `autoreleasepool` per request, or every
   screenshot stays in memory for the session.
 - `DateComparison.swift` exists because debug builds on Xcode 26.6 crash in `Date`'s `Comparable` witness; keep using it.
-- Private SkyLight ABI stays in `SkyLightSPI.swift`. Its recipes come from Cua Driver and yabai
-  (`THIRD_PARTY_NOTICES.md`); the input gaps in `TimingLog.swift` were measured on macOS 27 (click scale 0 fails
-  every click), so re-measure before lowering them.
+- Private SkyLight ABI lives in `SkyLightSPI.swift` and `FocusGuard.swift`; its recipes come from Cua Driver and
+  yabai (`THIRD_PARTY_NOTICES.md`). In `TimingLog.swift`, the focus-settle and click-scale defaults were benchmarked
+  on macOS 27 (click scale 0 fails every click), so re-measure before lowering them; the typing and key-press gaps
+  are older compatibility defaults.
