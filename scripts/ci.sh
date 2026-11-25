@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+"$root/scripts/lint"
 node "$root/scripts/cua/lint.mjs"
 node --test "$root"/scripts/cua/tests/*.test.mjs
 (cd "$root/packages/agent-secrets" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q)

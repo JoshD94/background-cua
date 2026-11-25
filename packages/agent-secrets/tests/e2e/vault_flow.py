@@ -11,7 +11,6 @@ PKG = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, PKG)
 
 from agent_secrets import audit, config, store, totp
-from agent_secrets.broker import Broker
 from agent_secrets.vault import Vault
 
 RESULTS = []

@@ -48,7 +48,7 @@ final class AXSnapshotReadCache: NSObject {
     func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         let key = ElementKey(element: element)
         if prefetched.insert(key).inserted { attributes[key] = batch(element) }
-        if (name == "AXValue" || name == "AXSelectedText"),
+        if name == "AXValue" || name == "AXSelectedText",
            isSecureTextField(subrole: value(element, "AXSubrole") as? String) { return nil }
         if let cached = attributes[key]?[name] { return cached.value }
         let (error, value) = single(element, name)

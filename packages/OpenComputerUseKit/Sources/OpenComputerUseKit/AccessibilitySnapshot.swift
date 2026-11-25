@@ -1291,7 +1291,7 @@ func isSecureTextField(subrole: String?) -> Bool {
 }
 
 private func attributeValue(of element: AXUIElement, attribute: String) -> CFTypeRef? {
-    if (attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String),
+    if attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String,
        isSecureTextField(subrole: attributeValue(of: element, attribute: kAXSubroleAttribute) as? String) {
         return nil
     }
@@ -1423,11 +1423,11 @@ private func preferredDisplayTitle(
         return rowTexts.first
     }
 
-    if (role == kAXOutlineRole as String || role == kAXListRole as String), let identifier {
+    if role == kAXOutlineRole as String || role == kAXListRole as String, let identifier {
         return identifier
     }
 
-    if (role == kAXButtonRole as String || role == kAXPopUpButtonRole as String), let label, !label.isEmpty {
+    if role == kAXButtonRole as String || role == kAXPopUpButtonRole as String, let label, !label.isEmpty {
         return sanitizeText(label, textLimit: textLimit)
     }
 
@@ -1435,7 +1435,7 @@ private func preferredDisplayTitle(
         return sanitizeText(label, textLimit: textLimit)
     }
 
-    if (role == kAXGroupRole as String || role == kAXUnknownRole as String || role == "AXWebArea"),
+    if role == kAXGroupRole as String || role == kAXUnknownRole as String || role == "AXWebArea",
        let label,
        !label.isEmpty
     {
@@ -1627,7 +1627,7 @@ private func displayIdentifierSegment(for element: AXUIElement, role: String, id
         return ""
     }
 
-    if (role == kAXOutlineRole as String || role == kAXListRole as String), title == identifier {
+    if role == kAXOutlineRole as String || role == kAXListRole as String, title == identifier {
         return ""
     }
 

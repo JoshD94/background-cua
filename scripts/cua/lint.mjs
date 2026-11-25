@@ -21,10 +21,6 @@ for (const file of files) {
     continue;
   }
   try { execFileSync(process.execPath, ["--check", full], { stdio: "pipe" }); } catch (error) { report(file, 1, String(error.stderr).trim().split("\n").slice(-1)[0]); }
-  lines.forEach((line, i) => {
-    const code = line.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\/(?![*/])(?:\\.|\[(?:\\.|[^\]])*\]|[^/\n])+\/[a-z]*/g, '""');
-    if (/(^|[^:])\/\/|\/\*/.test(code) && !line.startsWith("#!")) report(file, i + 1, "comment");
-  });
   for (const match of source.matchAll(/^import\s+(?:(\w+)\s*,?\s*)?(?:\{([^}]*)\})?\s*from\s+["'][^"']+["'];?$/gm)) {
     const names = [match[1], ...(match[2] ?? "").split(",").map(n => n.trim().split(/\s+as\s+/).pop())].filter(Boolean);
     const rest = source.slice(0, match.index) + source.slice(match.index + match[0].length);

@@ -2104,7 +2104,7 @@ public final class ComputerUseService {
     }
 
     private func stringValue(of element: AXUIElement, attribute: String) -> String? {
-        if (attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String),
+        if attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String,
            isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
             return nil
         }

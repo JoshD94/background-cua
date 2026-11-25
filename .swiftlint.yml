@@ -4,6 +4,7 @@ disabled_rules:
   - comma
   - cyclomatic_complexity
   - file_length
+  - for_where
   - force_cast
   - force_try
   - function_body_length

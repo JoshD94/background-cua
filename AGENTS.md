@@ -28,8 +28,9 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 
 ## Verify
 
-- `scripts/ci.sh`: lint (`scripts/cua/lint.mjs`: syntax, no comments, unused imports, whitespace; `bash -n`),
-  node tests, agent-secrets tests. Runs anywhere with Node 22+ and Python 3; takes seconds.
+- `scripts/ci.sh`: `scripts/lint` (comment check, ruff, shellcheck, SwiftLint `--strict`; pinned tools, downloaded on first
+  use), `scripts/cua/lint.mjs` (syntax, unused imports, whitespace, `bash -n`), node tests, agent-secrets tests.
+  Runs anywhere with Node 22+ and Python 3; takes seconds.
 - Swift: `scripts/dev/build-signed.sh` on the Mac through the job queue only
   (`job submit --kind script --needs mac --no-sync --cwd <mac checkout> --cmd ./scripts/dev/build-signed.sh`).
   `swift test` covers the pure-logic Kit tests.
@@ -54,4 +55,22 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   do not switch capture to ScreenCaptureKit.
 - Mac hard rules (global.md): never take focus, act only in agent tabs and own windows, `cua.finalize()` after use,
   no visible launches while the user is active (`cua_status` idle < 600 s).
-- Code has no comments; lint enforces it for the JS.
+- No comments in code. A rare weird business decision may stay as a comment that starts with `Why:`.
+  `scripts/comment-check/` is a vendored copy of `~/.config/agent-setup/tools/comment-check`; update it with that
+  folder's `install` script. It does not read Objective-C or HTML.
+
+## Traps in the native code
+
+- A password field's value is never read or read back: AppKit answers an empty string, which once made `type_text`
+  replace the whole password, and an app that answers in clear would leak it into snapshots and logs.
+- An AX error code does not prove nothing happened: AppKit answers `cannotComplete` (-25205) or
+  `attributeUnsupported` after it already acted. Never retry or resend input through another path unless the code
+  proves it was refused. `AXPress` on a disabled `NSButton` reports success and does nothing.
+- Binding a target: AX windows leave sheets out (a sheet is the focused window); AX geometry can be NaN or infinite
+  and `Int(Double)` traps on it.
+- Threads without a run loop (stdio reader, app-agent connection) need an `autoreleasepool` per request, or every
+  screenshot stays in memory for the session.
+- `DateComparison.swift` exists because debug builds on Xcode 26.6 crash in `Date`'s `Comparable` witness; keep using it.
+- Private SkyLight ABI stays in `SkyLightSPI.swift`. Its recipes come from Cua Driver and yabai
+  (`THIRD_PARTY_NOTICES.md`); the input gaps in `TimingLog.swift` were measured on macOS 27 (click scale 0 fails
+  every click), so re-measure before lowering them.

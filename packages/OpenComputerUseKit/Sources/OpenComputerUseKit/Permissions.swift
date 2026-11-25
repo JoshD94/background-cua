@@ -209,7 +209,7 @@ public enum PermissionSupport {
         }
 
         if let mainBundleIdentifier,
-           (!includeCanonicalBundleIdentifier || mainBundleIdentifier != canonicalBundleIdentifier)
+           !includeCanonicalBundleIdentifier || mainBundleIdentifier != canonicalBundleIdentifier
         {
             append(PermissionClientRecord(identifier: mainBundleIdentifier, type: 0))
         }
