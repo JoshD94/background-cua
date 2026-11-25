@@ -30,12 +30,12 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
 
     r = await s.call("cua", { code: "await app.click(7)" });
     assert.equal(r.isError, false);
-    assert.match(text(r), /diff since last read: 2 changed/);
+    assert.match(text(r), /diff: 2 changed/);
     assert.match(text(r), /~ \t7 row \(selected\) Item 7/);
     assert.doesNotMatch(text(r), /Item 20/);
 
     r = await s.call("cua", { code: "await app.getAXState()" });
-    assert.match(text(r), /no change since last read/);
+    assert.match(text(r), /no change: /);
 
     r = await s.call("cua", { code: "1 + 1" });
     assert.equal(text(r), "2");

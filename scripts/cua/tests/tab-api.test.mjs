@@ -1,0 +1,222 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createCua } from "../cua-api.mjs";
+import { findSubmit, loginFields, pickElement, textChanges } from "../tab-helpers.mjs";
+
+const PAGES = {
+  "https://site.test/article": () => ({
+    title: "Article",
+    elements: [
+      { tag: "a", label: "Home", href: "https://site.test/" },
+      { tag: "button", label: "Show details", onClick: page => { page.text += "\nDetails shown: 42"; } },
+      { tag: "button", label: "Share" },
+      { tag: "a", label: "Sign in", href: "https://site.test/login" },
+      { tag: "button", label: "Sign in" },
+    ],
+    text: "Article\nIntro paragraph",
+  }),
+  "https://site.test/login": () => ({
+    title: "Login",
+    elements: [
+      { tag: "a", label: "Search", href: "https://site.test/search" },
+      { tag: "button", label: "Sign in with Google" },
+      { tag: "input", type: "text", label: "Email", autocomplete: "username" },
+      { tag: "input", type: "password", label: "Password" },
+      { tag: "button", type: "submit", label: "Sign in", onClick: (page, browser) => { if (page.values[2] && page.values[3]) browser.navigateLater("https://site.test/welcome", 120); } },
+    ],
+    text: "Sign in",
+  }),
+  "https://site.test/login2": () => ({
+    title: "Login 2",
+    elements: [
+      { tag: "input", type: "email", label: "Email" },
+      { tag: "button", type: "submit", label: "Next", onClick: page => { page.elements[0].visible = false; page.elements[1].visible = false; page.elements[2].visible = true; page.elements[3].visible = true; } },
+      { tag: "input", type: "password", label: "Password", visible: false },
+      { tag: "button", type: "submit", label: "Continue", visible: false, onClick: (page, browser) => browser.navigateLater("https://site.test/otp", 50) },
+    ],
+    text: "Sign in",
+  }),
+  "https://site.test/otp": () => ({
+    title: "Code",
+    elements: [{ tag: "input", type: "text", label: "Enter code", autocomplete: "one-time-code" }, { tag: "button", type: "submit", label: "Verify", onClick: (page, browser) => browser.navigateLater("https://site.test/welcome", 30) }],
+    text: "Two-step verification",
+  }),
+  "https://site.test/welcome": () => ({ title: "Welcome", elements: [{ tag: "a", label: "Sign out", href: "https://site.test/login" }], text: "Welcome back" }),
+};
+
+function fakeBrowser() {
+  const tabs = new Map();
+  const fills = [];
+  let nextId = 100;
+  const browser = {
+    navigateLater(url, ms) { const tab = browser.current; tab.status = "loading"; setTimeout(() => { load(tab, url); }, ms); },
+  };
+  function load(tab, url) {
+    const page = (PAGES[url] ?? (() => ({ title: "?", elements: [], text: "" })))();
+    page.elements.forEach((e, index) => { e.index = index; if (e.visible === undefined) e.visible = true; });
+    Object.assign(tab, { url, page: { ...page, values: {} }, status: "complete" });
+  }
+  function snapshot(tab, limit) {
+    const { page } = tab;
+    return { url: tab.url, title: page.title, visibility: "hidden", hasFocus: false, readyState: "complete", text: page.text,
+      elements: page.elements.slice(0, limit).map(({ onClick, ...e }) => ({ ...e, ...(e.tag === "input" && e.type !== "password" ? { value: page.values[e.index] ?? "" } : {}), ...(e.type === "password" ? { filled: Boolean(page.values[e.index]) } : {}) })) };
+  }
+  async function rpc(method, params = {}) {
+    const [backend, name] = method.split(/:(.*)/s);
+    if (backend === "obu") {
+      if (name === "createTab") {
+        const tab = { id: nextId++ };
+        tabs.set(tab.id, tab);
+        load(tab, params.url ?? "about:blank");
+        return { id: tab.id, url: tab.url, title: tab.page.title, active: true, ...(params.wait ? { loaded: true, status: "complete" } : {}) };
+      }
+      if (name === "navigate") { load(tabs.get(params.tabId), params.url); return { loaded: true }; }
+      if (name === "tabStatus") return { status: tabs.get(params.tabId).status };
+      if (name === "getUserTabs" || name === "getTabs") return [...tabs.values()].map(t => ({ id: t.id, url: t.url, title: t.page.title }));
+      if (name === "finalizeTabs") { tabs.clear(); return { closed: true }; }
+      if (name === "quietAction") {
+        const tab = tabs.get(params.tabId);
+        browser.current = tab;
+        if (tab.status === "loading") throw new Error("Frame was removed");
+        if (params.action === "snapshot") return snapshot(tab, params.limit ?? 300);
+        if (params.action === "read") {
+          if (params.selector && params.selector !== "body") throw new Error(`No element for ${params.selector}`);
+          return { url: tab.url, text: `${tab.page.text}\n\n\n\n${"word ".repeat(3000)}` };
+        }
+        const el = tab.page.elements[params.selector];
+        if (params.action === "click") { el.onClick?.(tab.page, browser); return { clicked: {} }; }
+        if (params.action === "fill" || params.action === "select") { tab.page.values[el.index] = params.value; return { filled: {} }; }
+        if (params.action === "check") { el.checked = params.value; return { checked: {} }; }
+      }
+      throw new Error(`No handler registered for method: ${name}`);
+    }
+    if (backend === "host") {
+      if (name === "fillTabCredential") {
+        const tab = tabs.get(params.tabId);
+        const el = tab.page.elements[params.element];
+        fills.push(params.field);
+        if (params.item === "99999999-0000-0000-0000-000000000000") return "refused: not registered for site.test";
+        if (params.field === "password" && el.type !== "password") return "refused: a password only goes into a masked password field";
+        tab.page.values[el.index] = `<${params.field}>`;
+        return "filled";
+      }
+      if (name === "credentials") return [{ id: "11111111-2222-3333-4444-555555555555", name: params.query }];
+      if (name === "isSealed") return false;
+      if (name === "unseal") return true;
+    }
+    throw new Error(`unexpected ${method}`);
+  }
+  return { rpc, tabs, fills };
+}
+
+function harness() {
+  const browser = fakeBrowser();
+  let lines = [];
+  const output = { write: value => lines.push(String(value)), emitImage: async () => lines.push("[image]") };
+  const cua = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS" });
+  const call = async fn => { lines = []; await fn(); await cua.__flushDirty(); return lines.join("\n"); };
+  return { cua, call, browser };
+}
+
+test("label targets pick one element and refuse ambiguous ones", () => {
+  const els = PAGES["https://site.test/article"]().elements.map((e, index) => ({ ...e, index, visible: true }));
+  assert.equal(pickElement(els, "show details").index, 1);
+  assert.equal(pickElement(els, "Shar").index, 2);
+  assert.throws(() => pickElement(els, "Sign in"), /matches 2 elements: 3 link "Sign in"; 4 button "Sign in"/);
+  assert.equal(pickElement(els, { text: "Sign in", role: "button" }).index, 4);
+  assert.equal(pickElement(els, { text: "Sign in", nth: 0 }).index, 3);
+  assert.throws(() => pickElement(els, "Delete"), /No element labeled "Delete"/);
+});
+
+test("login heuristics skip federated buttons and stray search fields", () => {
+  const els = PAGES["https://site.test/login"]().elements.map((e, index) => ({ ...e, index, visible: true }));
+  const fields = loginFields(els);
+  assert.equal(fields.user.index, 2);
+  assert.equal(fields.password.index, 3);
+  assert.equal(findSubmit(els, 3).index, 4);
+  assert.equal(loginFields([{ index: 0, tag: "input", type: "search", label: "Search" }, { index: 9, tag: "input", type: "password", label: "Password" }]).user, null);
+});
+
+test("text changes report new page text that element diffs miss", () => {
+  assert.deepEqual(textChanges("a\nb", "a\nb\nDetails shown: 42"), ["Text + Details shown: 42"]);
+  assert.deepEqual(textChanges("a\nb", "a"), ["Text - 1 line"]);
+  assert.deepEqual(textChanges("a", "a"), []);
+});
+
+test("open + click by label reports the revealed text in the auto re-read", async () => {
+  const { cua, call } = harness();
+  let out = await call(async () => { globalThis.tab = await cua.open("https://site.test/article"); });
+  assert.match(out, /^DOCS/);
+  assert.match(out, /1 button "Show details"/);
+  out = await call(() => globalThis.tab.click("Show details"));
+  assert.match(out, /\(elements unchanged\)/);
+  assert.match(out, /Text \+ Details shown: 42/);
+  await assert.rejects(globalThis.tab.click("Sign in"), /matches 2 elements/);
+});
+
+test("open with state:false prints one line, and the first explicit read is full", async () => {
+  const { cua, call } = harness();
+  let out = await call(async () => { globalThis.tab2 = await cua.open("https://site.test/article", { state: false }); });
+  assert.equal(out.split("\n").filter(l => l !== "DOCS").join("\n"), 'Tab 100 "Article" https://site.test/article [hidden]');
+  out = await call(() => globalThis.tab2.getAXState());
+  assert.match(out, /0 link "Home"/);
+});
+
+test("login fills username and password, skips the Google button, waits for the next page", async () => {
+  const { cua, call, browser } = harness();
+  const out = await call(async () => { const tab = await cua.open("https://site.test/login", { state: false }); await tab.login(); });
+  assert.match(out, /username filled · password filled · clicked "Sign in" → https:\/\/site\.test\/welcome/);
+  assert.match(out, /Tab 100 "Welcome" https:\/\/site\.test\/welcome \[hidden\]\nText: Welcome back\n0 link "Sign out"/);
+  assert.doesNotMatch(out, /was \d/);
+  assert.deepEqual(browser.fills, ["username", "password"]);
+});
+
+test("two-step login with a TOTP page", async () => {
+  const { cua, call, browser } = harness();
+  const out = await call(async () => { const tab = await cua.open("https://site.test/login2", { state: false }); await tab.login({ item: "site" }); });
+  assert.match(out, /username filled · clicked "Next" · password filled · clicked "Continue" · totp filled · clicked "Verify" → https:\/\/site\.test\/welcome/);
+  assert.deepEqual(browser.fills, ["username", "password", "totp"]);
+});
+
+test("login stops at the first refusal and never retries around it", async () => {
+  const { cua, call, browser } = harness();
+  const out = await call(async () => { const tab = await cua.open("https://site.test/login", { state: false }); await tab.login({ item: "99999999-0000-0000-0000-000000000000" }); });
+  assert.match(out, /username refused: not registered for site\.test → https:\/\/site\.test\/login/);
+  assert.doesNotMatch(out, /clicked/);
+  assert.deepEqual(browser.fills, ["username"]);
+});
+
+test("login with submit:false fills and does not click", async () => {
+  const { cua, call } = harness();
+  const out = await call(async () => { const tab = await cua.open("https://site.test/login", { state: false }); await tab.login({ submit: false }); });
+  assert.match(out, /username filled · password filled/);
+  assert.doesNotMatch(out, /clicked/);
+});
+
+test("read returns compact, paged text with a continuation hint", async () => {
+  const { cua, call } = harness();
+  const out = await call(async () => { const tab = await cua.open("https://site.test/article", { state: false }); await tab.read(null, { limit: 100 }); });
+  assert.doesNotMatch(out, /\n\n\n/);
+  assert.match(out, /… \d+ more chars: tab\.read\(\{ from: 100 \}\)/);
+});
+
+test("modules: save, list and use", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-mod-"));
+  process.env.CUA_MODULES_DIR = dir;
+  try {
+    const { cua } = harness();
+    cua.saveModule("hello", 'export const description = "says hi"; export default cua => ({ hi: () => "hi " + typeof cua.open });');
+    const names = cua.modules({ emit: false }).map(m => m.name);
+    assert.ok(names.includes("hello") && names.includes("forms") && names.includes("page"));
+    assert.equal((await cua.use("hello")).hi(), "hi function");
+    assert.throws(() => cua.saveModule("../x", ""), /Module names/);
+    const forms = await cua.use("forms");
+    assert.equal(typeof forms.fill, "function");
+  } finally {
+    delete process.env.CUA_MODULES_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

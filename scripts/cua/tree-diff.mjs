@@ -65,8 +65,8 @@ export function diffStates(previousText, currentText, { maxChangeRatio = 0.5, ma
 
   const lines = [];
   let added = 0, removed = 0, changed = 0;
-  const shifts = []; // runs of [oldStart, oldEnd, delta]
-  let lastEqual = null; // last unchanged entry in current, for context
+  const shifts = [];
+  let lastEqual = null;
   let contextShown = null;
   for (let i = 0; i < ops.length;) {
     if (ops[i][0] === "=") {
@@ -103,12 +103,12 @@ export function diffStates(previousText, currentText, { maxChangeRatio = 0.5, ma
   const out = [];
   if (current.header !== previous.header) out.push(current.header);
   if (touched === 0 && current.header === previous.header) {
-    out.push(`(no change since last read: ${total} elements)`);
+    out.push(`(no change: ${total} elements)`);
     return { text: out.join("\n"), full: false, stats };
   }
-  out.push(`(diff since last read: ${changed} changed, ${added} added, ${removed} removed of ${total}; unchanged omitted, "  " = context)`);
+  out.push(`(diff: ${changed} changed, ${added} added, ${removed} removed of ${total})`);
   if (shifts.length) {
-    out.push("(indexes renumbered: " + shifts.map(([a, b, d]) => `${a === b ? a : `${a}-${b}`} → ${d > 0 ? "+" : ""}${d}`).join(", ") + ")");
+    out.push("(renumbered: " + shifts.map(([a, b, d]) => `${a === b ? a : `${a}-${b}`} → ${d > 0 ? "+" : ""}${d}`).join(", ") + ")");
   }
   out.push(...lines);
   return { text: out.join("\n"), full: false, stats };

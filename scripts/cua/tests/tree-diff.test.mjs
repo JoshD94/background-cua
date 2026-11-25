@@ -38,7 +38,7 @@ test("multi-line entries parse as one", () => {
 });
 
 test("no change", () => {
-  assert.match(diffStates(base, base).text, /no change since last read: 25 elements/);
+  assert.match(diffStates(base, base).text, /no change: 25 elements/);
 });
 
 test("insert renumbers and reports shift", () => {

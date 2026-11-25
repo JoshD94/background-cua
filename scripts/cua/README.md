@@ -20,7 +20,16 @@ Claude (on the Mac, or on another host over one multiplexed ssh channel)
   target that was acted on and returns its diff, so one round trip covers act + verify.
 - Screenshots and recordings use WindowServer per-window capture (covered windows and other
   Spaces work, no activation), with ScreenCaptureKit only as a fallback.
+- Tab re-reads after a click wait for the page to settle (tab status, readyState, two equal
+  snapshots) and report new page text as `Text +` lines, which element diffs alone miss.
+- Helpers on the same model: `cua.open(url, { state, text, shot })`, label targets
+  (`tab.click("Save")`, `tab.fill("Email", x)`, `app.click("Send")`; ambiguous labels throw with
+  the candidates), `tab.login()` (vault fills through the host, two-step and TOTP pages) and
+  `tab.read()` (main content, paged).
+- Modules: `cua.use(name)` imports `~/.local/share/cua/modules/<name>.mjs` (saved with
+  `cua.saveModule`) or a bundled one from `modules/`; `cua.modules()` lists them.
 
 Install: `scripts/cua/install.sh mac` on the Mac, `scripts/cua/install.sh remote mac` elsewhere,
-then `claude mcp add -s user cua -- ~/.local/bin/cua-mcp`. Usage guidance for agents: `SKILL.md`.
-Tests: `node --test scripts/cua/tests/*.test.mjs`. Benchmark: `scripts/cua/bench/run-mac.sh`.
+then `claude mcp add -s user cua -- ~/.local/bin/cua-mcp`. Usage guidance for agents: `skills/cua/SKILL.md`.
+Tests: `node --test scripts/cua/tests/*.test.mjs`. Benchmarks: `scripts/cua/bench/compare.sh` (interleaved before/after task bench with Mac load per run;
+`BEFORE_MCP`/`AFTER_MCP` pick the servers), `bench/tasks.mjs` (one variant), `bench/run-mac.sh` (native fixture).

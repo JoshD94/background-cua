@@ -10,7 +10,7 @@ import { CUA_DESCRIPTION, RECORD_DESCRIPTION, SCREENSHOT_DESCRIPTION, SERVER_INS
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 export function idleSecondsFromIoreg(text) {
   const match = /"HIDIdleTime" = (\d+)/.exec(text);
@@ -29,32 +29,33 @@ function presence() {
 export function toolDefinitions() {
   const target = {
     app: { type: "string", description: "App name or bundle id" },
-    title: { type: "string", description: "Window title substring (default: the app's front window)" },
-    window_id: { type: "integer", description: "CGWindowID from cua.listWindows()" },
-    tab: { type: ["integer", "string"], description: "Brave tab id, or title/URL text" },
+    title: { type: "string", description: "Window title substring" },
+    window_id: { type: "integer" },
+    tab: { type: ["integer", "string"], description: "Brave tab id or title/URL text" },
   };
+  const empty = { type: "object", additionalProperties: false, properties: {} };
   return [
     { name: "cua", description: CUA_DESCRIPTION, annotations: { openWorldHint: false },
       inputSchema: { type: "object", additionalProperties: false, required: ["code"], properties: {
-        code: { type: "string", minLength: 1, description: "JavaScript to run with top-level await and the cua API" },
+        code: { type: "string", minLength: 1 },
         timeout_ms: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_MS, description: "Default 30000" },
-        title: { type: "string", maxLength: 80, description: "Short description shown to the user" } } } },
-    { name: "cua_reset", description: "Discard all REPL bindings and diff baselines; restart the backends' sessions. Apps and tabs are untouched.",
-      annotations: { readOnlyHint: true }, inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+        title: { type: "string", maxLength: 80, description: "Shown to the user" } } } },
+    { name: "cua_reset", description: "Discard REPL bindings and diff baselines and restart backend sessions. Apps and tabs are untouched.",
+      annotations: { readOnlyHint: true }, inputSchema: empty },
     { name: "screenshot", description: SCREENSHOT_DESCRIPTION, annotations: { readOnlyHint: true },
       inputSchema: { type: "object", additionalProperties: false, properties: { ...target,
-        max_edge: { type: "integer", minimum: 64, maximum: 4096, description: "Longest side in pixels (default 1280)" },
-        format: { type: "string", enum: ["jpg", "png"], description: "Default jpg" } } } },
+        max_edge: { type: "integer", minimum: 64, maximum: 4096, description: "Default 1280" },
+        format: { type: "string", enum: ["jpg", "png"] } } } },
     { name: "record", description: RECORD_DESCRIPTION,
       inputSchema: { type: "object", additionalProperties: false, required: ["action"], properties: { ...target,
         action: { type: "string", enum: ["start", "stop", "list"] },
-        id: { type: "string", description: "Recording id (stop)" },
+        id: { type: "string" },
         fps: { type: "integer", minimum: 1, maximum: 30 },
         max_seconds: { type: "integer", minimum: 1, maximum: 1800 },
         max_mb: { type: "integer", minimum: 1, maximum: 2000 },
         max_edge: { type: "integer", minimum: 160, maximum: 3840 } } } },
-    { name: "cua_status", description: "Health of the app and browser backends, the user's presence (idle seconds) and active recordings.",
-      annotations: { readOnlyHint: true }, inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+    { name: "cua_status", description: "Backend health, the user's idle seconds and active recordings.",
+      annotations: { readOnlyHint: true }, inputSchema: empty },
   ];
 }
 
