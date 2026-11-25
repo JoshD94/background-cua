@@ -11,7 +11,7 @@ let nextId = 1;
 const rpc = (method, params) => new Promise(resolve => { const id = nextId++; waiting.set(id, resolve); child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); });
 const run = async code => (await rpc("tools/call", { name: "cua", arguments: { code, timeout_ms: 60_000 } })).result.content.filter(c => c.type === "text").map(c => c.text).join("\n");
 await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bench", version: "1" } });
-await run(`var tab = await cua.createTab(${JSON.stringify(URL_UNDER_TEST)}, { initialState: false }); "ok"`);
+console.error(await run(`var tab = await cua.createTab(${JSON.stringify(URL_UNDER_TEST)}, { initialState: false, timeoutMs: 30000 }); "opened " + tab.id`));
 const variants = {
   "all elements": "await tab.getAXState({ full: true, all: true, emit: false })",
   "default (visible)": "await tab.getAXState({ full: true, emit: false })",

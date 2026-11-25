@@ -195,7 +195,9 @@ final class AgentDisplay: @unchecked Sendable {
     }
 
     private static func windowFrame(_ windowID: CGWindowID) -> CGRect? {
-        let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        var value = UnsafeRawPointer(bitPattern: UInt(windowID))
+        guard let ids = CFArrayCreate(kCFAllocatorDefault, &value, 1, nil) else { return nil }
+        let infoList = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]] ?? []
         for info in infoList {
             guard let number = info[kCGWindowNumber as String] as? NSNumber, number.uint32Value == windowID,
                   let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
@@ -265,6 +267,9 @@ final class AgentDisplay: @unchecked Sendable {
         for windowID in windowIDs {
             try? restore(windowID: windowID)
         }
+        lock.lock()
+        defer { lock.unlock() }
+        destroyDisplayIfIdle()
     }
 
     /// Restore every window parked for one application. Unlike process-exit
