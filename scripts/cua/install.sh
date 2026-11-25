@@ -6,12 +6,17 @@ mkdir -p "$bin"
 case "$mode" in
   mac)
     here="$(cd "$(dirname "$0")" && pwd)"
-    dest="$HOME/.local/share/cua/scripts/cua"
-    mkdir -p "$dest"
-    rsync -a --delete --delete-excluded --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$dest/"
-    rm -rf "$HOME/.local/share/cua/scripts/node-repl" "$HOME/.local/share/cua/runtime"
+    share="$HOME/.local/share/cua"
+    release="$share/releases/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$release"
+    rsync -a --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$release/"
     node_bin="$(command -v node || echo /opt/homebrew/bin/node)"
-    printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$dest" > "$bin/cua-mcp"
+    printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-mcp"
+    running="$(ps -axww -o command)"
+    for old in "$share"/releases/*; do
+      [ "$old" = "$release" ] || grep -qF "$old/" <<<"$running" || rm -rf "$old"
+    done
+    grep -qF "$share/scripts/" <<<"$running" || rm -rf "$share/scripts" "$share/runtime"
     ;;
   remote)
     host="${2:-mac}"
