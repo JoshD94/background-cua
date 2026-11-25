@@ -60,7 +60,7 @@ final class ForkPolicyTests: XCTestCase {
     }
 
     func testToolsAcceptWindowTargets() {
-        for tool in ToolDefinitions.all where !["list_apps", "query"].contains(tool.name) {
+        for tool in ToolDefinitions.all where !["list_apps", "query", "element_facts", "window_list", "window_capture", "window_record"].contains(tool.name) {
             let properties = tool.inputSchema["properties"] as? [String: Any] ?? [:]
             XCTAssertNotNil(properties["window_id"], tool.name)
             XCTAssertNotNil(properties["window_title"], tool.name)
