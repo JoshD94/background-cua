@@ -45,7 +45,8 @@ public final class ComputerUseToolDispatcher {
     }
 
     public func callTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
-        try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
+        AgentDisplay.shared.noteActivity()
+        return try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
     }
 
     static let inputTools: Set<String> = [

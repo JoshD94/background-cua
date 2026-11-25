@@ -9,7 +9,7 @@ extern "C" {
 
 int ocu_virtual_display_is_supported(void);
 
-uint32_t ocu_virtual_display_create(const char *name, uint32_t width, uint32_t height, double refresh_rate, void **handle_out);
+uint32_t ocu_virtual_display_create(const char *name, uint32_t width, uint32_t height, double refresh_rate, uint32_t serial, void **handle_out);
 
 void ocu_virtual_display_destroy(void *handle);
 

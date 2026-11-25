@@ -103,5 +103,5 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
 
 public func resetOpenComputerUseBackgroundWindowState() {
     WindowOcclusionKeepAlive.shared.releaseAll()
-    AgentDisplay.shared.restoreAll()
+    AgentDisplay.shared.restoreAll(reason: "session_end")
 }

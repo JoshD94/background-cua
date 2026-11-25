@@ -46,10 +46,36 @@ func agentDisplayOrigin(displaysBefore: [CGRect], displaysNow: [CGRect]) -> CGPo
     return CGPoint(x: rightmost.maxX, y: rightmost.minY)
 }
 
-func agentDisplayCornerOrigin(userDisplays: [CGRect]) -> CGPoint? {
+enum AgentDisplayCorner: String, CaseIterable {
+    case bottomLeft = "bl", topLeft = "tl", bottomRight = "br", topRight = "tr"
+
+    static func preferred(hotCorners: [String: Int]) -> AgentDisplayCorner {
+        allCases.first { (hotCorners[$0.rawValue] ?? 0) <= 1 } ?? .bottomLeft
+    }
+
+    static var current: AgentDisplayCorner {
+        let dock = UserDefaults(suiteName: "com.apple.dock")
+        let hot = Dictionary(uniqueKeysWithValues: allCases.map { ($0.rawValue, dock?.integer(forKey: "wvous-\($0.rawValue)-corner") ?? 0) })
+        return preferred(hotCorners: hot)
+    }
+}
+
+func agentDisplayCornerOrigin(userDisplays: [CGRect], size: CGSize, corner: AgentDisplayCorner = .bottomLeft) -> CGPoint? {
     let valid = userDisplays.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }
-    guard let maxX = valid.map(\.maxX).max(), let maxY = valid.map(\.maxY).max() else { return nil }
-    return CGPoint(x: maxX, y: maxY)
+    guard let minX = valid.map(\.minX).min(), let maxX = valid.map(\.maxX).max(),
+          let minY = valid.map(\.minY).min(), let maxY = valid.map(\.maxY).max() else { return nil }
+    switch corner {
+    case .bottomLeft: return CGPoint(x: minX - size.width, y: maxY)
+    case .topLeft: return CGPoint(x: minX - size.width, y: minY - size.height)
+    case .bottomRight: return CGPoint(x: maxX, y: maxY)
+    case .topRight: return CGPoint(x: maxX, y: minY - size.height)
+    }
+}
+
+func pointerDistance(_ point: CGPoint, to rect: CGRect) -> CGFloat {
+    let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+    let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+    return (dx * dx + dy * dy).squareRoot()
 }
 
 func windowsMovedOntoAgentDisplay(_ displayBounds: CGRect, userDisplays: [CGRect], before: [CGWindowID: CGRect], now: [CGWindowID: CGRect]) -> [CGWindowID: CGPoint] {
@@ -70,11 +96,16 @@ final class AgentDisplay: @unchecked Sendable {
     static let shared = AgentDisplay()
 
     static let displaySize = CGSize(width: 1920, height: 1080)
+    static let displaySerial: UInt32 = 2
     static let displaySettle: TimeInterval = 3.0
     static let moveSettle: TimeInterval = 2.0
     static let displayFallbackSettle: TimeInterval = 0.5
     static let moveFallbackSettle: TimeInterval = 1.0
-    static let linger = InputTiming.milliseconds("OPEN_COMPUTER_USE_AGENT_DISPLAY_LINGER_MS", default: 15_000)
+    static let linger = InputTiming.milliseconds("OPEN_COMPUTER_USE_AGENT_DISPLAY_LINGER_MS", default: 2_000)
+    static let idleRestore = InputTiming.milliseconds("OPEN_COMPUTER_USE_AGENT_DISPLAY_IDLE_RESTORE_MS", default: 30_000)
+    static let pointerPoll: TimeInterval = 0.01
+    static let pointerMargin: CGFloat = 250
+    static let pointerHold: TimeInterval = 5
 
     struct ParkedWindow {
         let pid: pid_t
@@ -90,6 +121,26 @@ final class AgentDisplay: @unchecked Sendable {
     private var exitHookInstalled = false
     private var destroyGeneration = 0
     private var unhiddenApps: Set<pid_t> = []
+    private var createdAt: TimeInterval = 0
+    private var guardTimer: DispatchSourceTimer?
+    private let guardQueue = DispatchQueue(label: "ocu.agent-display.guard", qos: .userInteractive)
+    private let activityLock = NSLock()
+    private var lastActivity: TimeInterval = 0
+    private var evacuating = false
+    private let handleLock = NSLock()
+    private var pointerHoldUntil: TimeInterval = 0
+
+    func noteActivity() {
+        activityLock.lock()
+        lastActivity = TimingLog.now()
+        activityLock.unlock()
+    }
+
+    private var secondsSinceActivity: TimeInterval {
+        activityLock.lock()
+        defer { activityLock.unlock() }
+        return TimingLog.now() - lastActivity
+    }
 
     func noteUnhidden(pid: pid_t) {
         lock.lock()
@@ -123,6 +174,7 @@ final class AgentDisplay: @unchecked Sendable {
         defer { lock.unlock() }
 
         destroyGeneration += 1
+        noteActivity()
         let bounds = try ensureDisplay()
         if parked[windowID] != nil {
             return bounds
@@ -139,6 +191,7 @@ final class AgentDisplay: @unchecked Sendable {
         installExitHookIfNeeded()
         waitForWindow(windowID, toLandOn: displaySpaceIDs, or: bounds)
         TimingLog.log("agent_display.park", since: start)
+        AgentEventLog.write("park", ["ms": Self.ms(since: start)])
         return bounds
     }
 
@@ -217,11 +270,13 @@ final class AgentDisplay: @unchecked Sendable {
         }
         parked.removeValue(forKey: windowID)
         TimingLog.log("agent_display.restore", since: start)
+        AgentEventLog.write("unpark", ["ms": Self.ms(since: start)])
         destroyDisplayIfIdle()
     }
 
-    func restoreAll() {
+    func restoreAll(reason: String = "session_end") {
         lock.lock()
+        detachReason = reason
         let windowIDs = Array(parked.keys)
         lock.unlock()
         for windowID in windowIDs {
@@ -257,6 +312,7 @@ final class AgentDisplay: @unchecked Sendable {
         guard isSupported else {
             throw ComputerUseError.message("window_placement 'agent_display' is unavailable: CGVirtualDisplay is not present on this macOS")
         }
+        try requirePointerClear()
         let spi = SkyLightSPI.shared
         let spacesBefore = Set((spi.managedDisplaySpaces() ?? [:]).values.flatMap { $0 })
         let mainDisplayBefore = CGMainDisplayID()
@@ -264,20 +320,28 @@ final class AgentDisplay: @unchecked Sendable {
         let windowsBefore = Self.appWindows()
         let start = TimingLog.now()
         var newHandle: UnsafeMutableRawPointer?
-        let id = ocu_virtual_display_create("Open Computer Use", UInt32(Self.displaySize.width), UInt32(Self.displaySize.height), 60, &newHandle)
+        let id = ocu_virtual_display_create("Open Computer Use", UInt32(Self.displaySize.width), UInt32(Self.displaySize.height), 60, Self.displaySerial, &newHandle)
         guard id != 0, let newHandle else {
             throw ComputerUseError.message("window_placement 'agent_display' could not create the agent display")
         }
+        handleLock.lock()
         handle = newHandle
         displayID = id
+        handleLock.unlock()
+        createdAt = start
+        detachReason = "linger"
         TimingLog.log("agent_display.create", since: start)
 
         var newSpaces: Set<UInt64> = []
         let ready = waitUntil(timeout: Self.displaySettle) {
+            guard self.displayID == id else { return true }
             guard let bounds = self.displayBounds, !bounds.isEmpty else { return false }
             guard let displays = spi.managedDisplaySpaces() else { return true }
             newSpaces = Set(displays.values.flatMap { $0 }).subtracting(spacesBefore)
             return !newSpaces.isEmpty
+        }
+        guard displayID == id else {
+            throw ComputerUseError.stateUnavailable("window_placement 'agent_display' withdrew the agent display: the user's pointer came near it. Retry in a few seconds.")
         }
         if ready == nil, displayBounds?.isEmpty != false {
             destroyDisplay()
@@ -290,7 +354,18 @@ final class AgentDisplay: @unchecked Sendable {
         placeBesideUserDisplays(id, displaysBefore: displaysBefore, mainDisplayBefore: mainDisplayBefore)
         returnRememberedWindows(windowsBefore, userDisplays: displaysBefore.map(\.bounds))
         TimingLog.log("agent_display.ready", since: start)
-        return displayBounds ?? .zero
+        let placed = displayBounds ?? .zero
+        guard CGDisplayIsActive(id) != 0, !displaysBefore.contains(where: { Self.overlaps($0.bounds, placed) }) else {
+            AgentEventLog.write("agent_display_offline", ["ms": Self.ms(since: start), "bounds": Self.describe(placed)])
+            destroyDisplay()
+            throw ComputerUseError.stateUnavailable("window_placement 'agent_display' failed: the agent display did not come online beside the user's displays")
+        }
+        AgentEventLog.write("agent_display_attach", [
+            "ms": Self.ms(since: start), "bounds": Self.describe(placed), "user_displays": displaysBefore.map { Self.describe($0.bounds) },
+            "touches_user_display": Self.touches(placed, displaysBefore.map(\.bounds)),
+        ])
+        startGuard(userDisplays: displaysBefore.map(\.bounds))
+        return placed
     }
 
     private func placeBesideUserDisplays(_ id: CGDirectDisplayID, displaysBefore: [(id: CGDirectDisplayID, bounds: CGRect, mirror: CGDirectDisplayID)], mainDisplayBefore: CGDirectDisplayID) {
@@ -298,7 +373,7 @@ final class AgentDisplay: @unchecked Sendable {
               Set(Self.activeDisplays()) == Set(displaysBefore.map(\.id) + [id]),
               displaysBefore.allSatisfy({ CGDisplayMirrorsDisplay($0.id) == $0.mirror && CGDisplayBounds($0.id).size == $0.bounds.size }) else { return }
         let theirs = displaysBefore.filter { $0.mirror == kCGNullDirectDisplay }
-        guard let origin = agentDisplayCornerOrigin(userDisplays: theirs.map(\.bounds)),
+        guard let origin = agentDisplayCornerOrigin(userDisplays: theirs.map(\.bounds), size: CGDisplayBounds(id).size, corner: AgentDisplayCorner.current),
               CGDisplayBounds(id).origin != origin || theirs.contains(where: { CGDisplayBounds($0.id) != $0.bounds }) else {
             return
         }
@@ -381,11 +456,16 @@ final class AgentDisplay: @unchecked Sendable {
     }
 
     private func destroyDisplay() {
-        if let handle {
-            ocu_virtual_display_destroy(handle)
-        }
+        stopGuard()
+        handleLock.lock()
+        let old = handle
         handle = nil
         displayID = 0
+        handleLock.unlock()
+        if let old {
+            ocu_virtual_display_destroy(old)
+            AgentEventLog.write("agent_display_detach", ["reason": detachReason, "lifetime_ms": Self.ms(since: createdAt)])
+        }
         displaySpaceIDs = []
     }
 
@@ -393,7 +473,116 @@ final class AgentDisplay: @unchecked Sendable {
         guard !exitHookInstalled else { return }
         exitHookInstalled = true
         atexit {
-            AgentDisplay.shared.restoreAll()
+            AgentDisplay.shared.restoreAll(reason: "exit")
+        }
+    }
+
+    private var detachReason = "linger"
+    private var guardTicks = 0
+
+    private func requirePointerClear() throws {
+        let held = guardQueue.sync { TimingLog.now() < pointerHoldUntil }
+        let users = Self.activeDisplays().map { CGDisplayBounds($0) }
+        let planned = agentDisplayCornerOrigin(userDisplays: users, size: Self.displaySize, corner: AgentDisplayCorner.current)
+            .map { CGRect(origin: $0, size: Self.displaySize) }
+        let near = planned.flatMap { rect in CGEvent(source: nil).map { pointerDistance($0.location, to: rect) < Self.pointerMargin } } ?? false
+        guard held || near else { return }
+        throw ComputerUseError.stateUnavailable("window_placement 'agent_display' is paused while the user's pointer is near its corner. Retry in a few seconds.")
+    }
+
+    private func startGuard(userDisplays: [CGRect]) {
+        guard guardTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: guardQueue)
+        timer.schedule(deadline: .now() + Self.pointerPoll, repeating: Self.pointerPoll, leeway: .milliseconds(2))
+        let id = displayID
+        guardTicks = 0
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.evacuating else { return }
+            self.guardTicks += 1
+            let bounds = CGDisplayBounds(id)
+            if !bounds.isEmpty, !userDisplays.contains(where: { Self.overlaps($0, bounds) }), let pointer = CGEvent(source: nil)?.location {
+                let distance = pointerDistance(pointer, to: bounds)
+                if distance < Self.pointerMargin {
+                    self.withdraw(reason: distance == 0 ? "pointer_on" : "pointer_near", pointer: pointer, bounds: bounds)
+                    return
+                }
+            }
+            if self.guardTicks % 100 == 0, Self.idleRestore > 0, self.secondsSinceActivity > Self.idleRestore {
+                self.evacuating = true
+                DispatchQueue.global(qos: .utility).async {
+                    self.lock.lock()
+                    let idle = !self.parked.isEmpty && self.secondsSinceActivity > Self.idleRestore
+                    self.lock.unlock()
+                    if idle { self.restoreAll(reason: "idle") }
+                    self.guardQueue.async { self.evacuating = false }
+                }
+            }
+        }
+        guardTimer = timer
+        timer.resume()
+    }
+
+    private func stopGuard() {
+        guardTimer?.cancel()
+        guardTimer = nil
+    }
+
+    private func withdraw(reason: String, pointer: CGPoint, bounds: CGRect) {
+        evacuating = true
+        pointerHoldUntil = TimingLog.now() + Self.pointerHold
+        let start = TimingLog.now()
+        handleLock.lock()
+        let old = handle
+        handle = nil
+        displayID = 0
+        handleLock.unlock()
+        guard let old else {
+            evacuating = false
+            return
+        }
+        ocu_virtual_display_destroy(old)
+        let pointerText = "\(Int(pointer.x)),\(Int(pointer.y))", rect = Self.describe(bounds), withdrawMs = Self.ms(since: start)
+        if reason == "pointer_on" { AgentEventLog.write("pointer_on_agent_display", ["pointer": pointerText, "bounds": rect, "withdraw_ms": withdrawMs]) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.lock.lock()
+            let entries = Array(self.parked.values)
+            let hidden = self.unhiddenApps
+            self.parked.removeAll()
+            self.unhiddenApps.removeAll()
+            self.stopGuard()
+            self.displaySpaceIDs = []
+            self.destroyGeneration += 1
+            self.lock.unlock()
+            for entry in entries { try? self.setAXPosition(entry.element, entry.originalPosition) }
+            for pid in hidden { _ = NSRunningApplication(processIdentifier: pid)?.hide() }
+            AgentEventLog.write("agent_display_detach", [
+                "reason": reason, "pointer": pointerText, "bounds": rect, "withdraw_ms": withdrawMs,
+                "parked": entries.count, "lifetime_ms": Self.ms(since: self.createdAt),
+            ])
+            self.guardQueue.async { self.evacuating = false }
+        }
+    }
+
+    static func ms(since start: TimeInterval) -> Int {
+        Int(((TimingLog.now() - start) * 1000).rounded())
+    }
+
+    static func describe(_ rect: CGRect) -> String {
+        "\(Int(rect.minX)),\(Int(rect.minY)) \(Int(rect.width))x\(Int(rect.height))"
+    }
+
+    static func overlaps(_ a: CGRect, _ b: CGRect) -> Bool {
+        let overlap = a.intersection(b)
+        return !overlap.isNull && overlap.width > 0 && overlap.height > 0
+    }
+
+    static func touches(_ rect: CGRect, _ displays: [CGRect]) -> Bool {
+        displays.contains { other in
+            let xOverlap = min(rect.maxX, other.maxX) - max(rect.minX, other.minX)
+            let yOverlap = min(rect.maxY, other.maxY) - max(rect.minY, other.minY)
+            let touchX = rect.maxX == other.minX || other.maxX == rect.minX
+            let touchY = rect.maxY == other.minY || other.maxY == rect.minY
+            return (touchX && yOverlap > 0) || (touchY && xOverlap > 0) || (touchX && touchY)
         }
     }
 
