@@ -1,10 +1,8 @@
 import { spawn } from "node:child_process";
-import { createConnection } from "node:net";
-import readline from "node:readline";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { endianness } from "node:os";
+import { createConnection } from "node:net";
 import path from "node:path";
-import { JsonLinePeer } from "../node-repl/open-computer-use-repl.mjs";
+import readline from "node:readline";
 
 const OCU_APP = "/Applications/Open Computer Use.app/Contents/MacOS/OpenComputerUse";
 
@@ -13,45 +11,105 @@ export function ocuCommand(env = process.env) {
   return { command: OCU_APP, args: ["mcp"] };
 }
 
-export class OcuBackend {
-  constructor({ command, args } = ocuCommand()) {
-    this.command = command;
-    this.args = args;
-    this.peer = null;
-    this.tools = null;
-    this.starting = null;
+function lineReader(stream, onMessage) {
+  readline.createInterface({ input: stream }).on("line", line => {
+    if (!line.trim()) return;
+    let message;
+    try { message = JSON.parse(line); } catch { return; }
+    onMessage(message);
+  });
+}
+
+class McpChild {
+  constructor({ command, args }) {
+    this.child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    this.nextId = 1;
+    this.pending = new Map();
+    this.stderr = "";
+    this.closed = false;
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", chunk => { this.stderr = (this.stderr + chunk).slice(-4096); });
+    this.child.on("error", error => this.#fail(error));
+    this.child.on("exit", (code, signal) => this.#fail(new Error(`Open Computer Use exited (${signal ?? code})${this.stderr ? `: ${this.stderr.trim()}` : ""}`)));
+    lineReader(this.child.stdout, message => {
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      this.pending.delete(message.id);
+      clearTimeout(pending.timer);
+      if (message.error) pending.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
+      else pending.resolve(message.result);
+    });
   }
 
-  async #ready() {
-    if (this.peer && !this.peer.closed) return this.peer;
-    if (!this.starting) {
-      this.starting = (async () => {
-        const env = { ...process.env, OPEN_COMPUTER_USE_ACTION_READ_BACK: "0", OPEN_COMPUTER_USE_VISUAL_CURSOR: "0" };
-        const peer = new JsonLinePeer({ command: this.command, args: this.args, env });
-        await peer.initialize();
-        const listed = await peer.request("tools/list", {});
-        this.tools = new Set((listed?.tools ?? []).map(tool => tool.name));
-        this.peer = peer;
-        return peer;
-      })().finally(() => { this.starting = null; });
-    }
+  #fail(error) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
+    this.pending.clear();
+  }
+
+  #write(message) { this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`); }
+
+  request(method, params, timeoutMs) {
+    if (this.closed) return Promise.reject(new Error("Open Computer Use session ended"));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Open Computer Use ${params?.name ?? method} timed out after ${timeoutMs} ms`));
+        this.kill();
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.#write({ id, method, params });
+    });
+  }
+
+  async initialize() {
+    await this.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "cua", version: "1" } }, 30_000);
+    this.#write({ method: "notifications/initialized", params: {} });
+  }
+
+  kill() {
+    this.#fail(new Error("Open Computer Use session ended"));
+    this.child.stdin.end();
+    this.child.kill("SIGTERM");
+    setTimeout(() => this.child.kill("SIGKILL"), 1000).unref();
+  }
+}
+
+export class OcuBackend {
+  constructor(command = ocuCommand()) {
+    this.command = command;
+    this.peer = null;
+    this.starting = null;
+    this.tools = [];
+  }
+
+  #ready() {
+    if (this.peer && !this.peer.closed) return Promise.resolve(this.peer);
+    this.starting ??= (async () => {
+      const peer = new McpChild(this.command);
+      await peer.initialize();
+      this.tools = ((await peer.request("tools/list", {}, 30_000))?.tools ?? []).map(tool => tool.name);
+      return this.peer = peer;
+    })().finally(() => { this.starting = null; });
     return this.starting;
   }
 
-  async has(tool) { await this.#ready(); return this.tools.has(tool); }
-
   async call(name, args = {}, timeoutMs = 30_000) {
-    const peer = await this.#ready();
-    return peer.request("tools/call", { name, arguments: args }, timeoutMs);
+    return (await this.#ready()).request("tools/call", { name, arguments: args }, timeoutMs);
   }
 
-  endSession() { this.peer?.endSession(); }
-  close() { this.peer?.close(); this.peer = null; }
+  async status() {
+    await this.#ready();
+    return `${this.tools.length} tools`;
+  }
+
+  endSession() { this.peer?.kill(); this.peer = null; }
+  close() { this.endSession(); }
 }
 
-function socketDir(env = process.env) {
-  return env.OPEN_BROWSER_USE_SOCKET_DIR || env.OBU_SOCKET_DIR || "/tmp/open-browser-use";
-}
+const socketDir = env => env.OPEN_BROWSER_USE_SOCKET_DIR || "/tmp/open-browser-use";
 
 export function socketCandidates(env = process.env) {
   if (env.OBU_SOCKET) return [env.OBU_SOCKET];
@@ -61,22 +119,11 @@ export function socketCandidates(env = process.env) {
     socks = readdirSync(dir).filter(f => f.endsWith(".sock")).map(f => path.join(dir, f))
       .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
   } catch {}
-  const record = readActiveSocket(env)?.socketPath;
+  const active = path.join(dir, "active.json");
+  let record = null;
+  if (existsSync(active)) { try { record = JSON.parse(readFileSync(active, "utf8")).socketPath; } catch {} }
   if (record && !socks.includes(record)) socks.push(record);
   return socks;
-}
-
-export function readActiveSocket(env = process.env) {
-  const file = path.join(socketDir(env), "active.json");
-  if (!existsSync(file)) return null;
-  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
-}
-
-function encodeFrame(value) {
-  const payload = Buffer.from(JSON.stringify(value), "utf8");
-  const header = Buffer.alloc(4);
-  if (endianness() === "LE") header.writeUInt32LE(payload.length, 0); else header.writeUInt32BE(payload.length, 0);
-  return Buffer.concat([header, payload]);
 }
 
 export class ObuBackend {
@@ -98,42 +145,36 @@ export class ObuBackend {
     return () => this.listeners.delete(listener);
   }
 
-  status() {
-    return { socket: this.socketPath ?? socketCandidates(this.env)[0] ?? null, connected: Boolean(this.socket && !this.socket.destroyed) };
-  }
-
-  async #connect() {
-    if (this.socket && !this.socket.destroyed) return this.socket;
-    if (!this.connecting) {
-      this.connecting = (async () => {
-        for (const candidate of socketCandidates(this.env)) {
-          try { return await this.#open(candidate); } catch {}
-        }
-        throw new Error("Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension; check `agent-tabs status`).");
-      })().finally(() => { this.connecting = null; });
-    }
+  #connect() {
+    if (this.socket && !this.socket.destroyed) return Promise.resolve(this.socket);
+    this.connecting ??= (async () => {
+      for (const candidate of socketCandidates(this.env)) {
+        try { return await this.#open(candidate); } catch {}
+      }
+      throw new Error("Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension).");
+    })().finally(() => { this.connecting = null; });
     return this.connecting;
   }
 
   #open(socketPath) {
     return new Promise((resolve, reject) => {
-        const socket = createConnection(socketPath);
-        const timer = setTimeout(() => { socket.destroy(); reject(new Error("connect timeout")); }, 800);
-        socket.once("connect", () => { clearTimeout(timer); this.socket = socket; this.socketPath = socketPath; resolve(socket); });
-        socket.once("error", error => { clearTimeout(timer); reject(error); });
-        socket.on("data", chunk => this.#onData(chunk));
-        socket.on("close", () => {
-          if (this.socket === socket) this.socket = null;
-          for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("Browser bridge socket closed")); }
-          this.pending.clear();
-        });
+      const socket = createConnection(socketPath);
+      const timer = setTimeout(() => { socket.destroy(); reject(new Error("connect timeout")); }, 800);
+      socket.once("connect", () => { clearTimeout(timer); this.socket = socket; this.socketPath = socketPath; resolve(socket); });
+      socket.once("error", error => { clearTimeout(timer); reject(error); });
+      socket.on("data", chunk => this.#onData(chunk));
+      socket.on("close", () => {
+        if (this.socket === socket) this.socket = null;
+        for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("Browser bridge socket closed")); }
+        this.pending.clear();
+      });
     });
   }
 
   #onData(chunk) {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 4) {
-      const length = endianness() === "LE" ? this.buffer.readUInt32LE(0) : this.buffer.readUInt32BE(0);
+      const length = this.buffer.readUInt32LE(0);
       if (this.buffer.length < 4 + length) return;
       const payload = this.buffer.subarray(4, 4 + length);
       this.buffer = this.buffer.subarray(4 + length);
@@ -154,11 +195,13 @@ export class ObuBackend {
   async request(method, params = {}, timeoutMs = 15_000) {
     const socket = await this.#connect();
     const id = String(this.nextId++);
-    const frame = encodeFrame({ jsonrpc: "2.0", id, method, params: { session_id: this.sessionId, turn_id: this.turnId, ...params } });
+    const payload = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params: { session_id: this.sessionId, turn_id: this.turnId, ...params } }), "utf8");
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(payload.length, 0);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Browser bridge ${method} timed out after ${timeoutMs} ms`)); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      socket.write(frame);
+      socket.write(Buffer.concat([header, payload]));
     });
   }
 
@@ -175,26 +218,23 @@ export class SecretsEngine {
   }
 
   #start() {
-    if (this.child && this.child.exitCode === null && !this.child.killed) return this.child;
+    if (this.child) return this.child;
     const child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "ignore"] });
-    readline.createInterface({ input: child.stdout }).on("line", line => {
-      let reply;
-      try { reply = JSON.parse(line); } catch { return; }
+    lineReader(child.stdout, reply => {
       const waiter = this.waiting.get(reply.id);
       if (!waiter) return;
       this.waiting.delete(reply.id);
       clearTimeout(waiter.timer);
       waiter.resolve(reply);
     });
-    const fail = error => {
-      for (const waiter of this.waiting.values()) { clearTimeout(waiter.timer); waiter.resolve({ ok: false, refused: `agent-secrets unavailable: ${error}` }); }
+    const fail = reason => {
+      for (const waiter of this.waiting.values()) { clearTimeout(waiter.timer); waiter.resolve({ ok: false, refused: `agent-secrets unavailable: ${reason}` }); }
       this.waiting.clear();
       if (this.child === child) this.child = null;
     };
     child.on("error", error => fail(error.code ?? error.message));
     child.on("exit", code => fail(`exited ${code}`));
-    this.child = child;
-    return child;
+    return this.child = child;
   }
 
   ask(request, timeoutMs = 60_000) {
@@ -210,24 +250,16 @@ export class SecretsEngine {
   close() { this.child?.stdin.end(); this.child = null; }
 }
 
-export class Router {
-  constructor({ ocu, obu, host = {} }) {
-    this.ocu = ocu;
-    this.obu = obu;
-    this.host = host;
-  }
-
-  async request(method, params = {}, timeoutMs) {
-    const colon = method.indexOf(":");
-    const backend = method.slice(0, colon), name = method.slice(colon + 1);
-    if (backend === "ocu") {
-      if (name === "?has") return this.ocu.has(params.tool);
-      return this.ocu.call(name, params, timeoutMs ?? 30_000);
-    }
-    if (backend === "obu") return this.obu.request(name, params, timeoutMs ?? 15_000);
-    if (backend === "host" && typeof this.host[name] === "function") return this.host[name](params);
-    throw new Error(`Unknown backend request ${method}`);
-  }
-
-  endSession() { this.ocu.endSession(); }
+export function createRouter({ ocu, obu, host }) {
+  return {
+    request(method, params = {}, timeoutMs) {
+      const colon = method.indexOf(":");
+      const backend = method.slice(0, colon), name = method.slice(colon + 1);
+      if (backend === "ocu") return ocu.call(name, params, timeoutMs ?? 30_000);
+      if (backend === "obu") return obu.request(name, params, timeoutMs ?? 15_000);
+      if (backend === "host" && Object.hasOwn(host, name)) return host[name](params);
+      throw new Error(`Unknown backend request ${method}`);
+    },
+    endSession: () => ocu.endSession(),
+  };
 }

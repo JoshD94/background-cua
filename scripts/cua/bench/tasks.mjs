@@ -102,37 +102,27 @@ async function cleanup() {
 }
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => { cleanup().finally(() => process.exit(1)); setTimeout(() => process.exit(1), 8000).unref(); });
 
-const before = {
-  open_read: [() => `var tab = await cua.createTab(${j(U.article)})`],
-  open_shot: [() => `var tab = await cua.createTab(${j(U.article)}, { initialState: false }); await tab.screenshot({ maxEdge: 800 })`],
-  click_text: [() => `var tab = await cua.createTab(${j(U.article)})`, prev => `await tab.click(${indexOf(prev, '"Show details"')})`],
-  login: [() => `var tab = await cua.createTab(${j(U.login)})`,
-    prev => `await tab.fillCredential(${indexOf(prev, '"Email"')}, { field: "username", item: ${j(item)} }); await tab.fillCredential(${indexOf(prev, '"Password"')}, { field: "password", item: ${j(item)} }); await tab.click(${indexOf(prev, 'button "Sign in"')})`,
-    prev => prev.includes("Welcome back") ? null : `await tab.getAXState()`],
-  login_2step: [() => `var tab = await cua.createTab(${j(U.login2)})`,
-    prev => `await tab.fillCredential(${indexOf(prev, '"Email"')}, { field: "username", item: ${j(item)} }); await tab.click(${indexOf(prev, '"Next"')})`,
-    prev => `await tab.fillCredential(${indexOf(prev, '(password')}, { field: "password", item: ${j(item)} }); await tab.click(${indexOf(prev, 'button "Sign in"')})`,
-    prev => prev.includes("Welcome back") ? null : `await tab.getAXState()`],
-  read_text: [() => `var tab = await cua.createTab(${j(U.wiki)}, { initialState: false }); await tab.text()`],
-  native_read: [() => `var app = await cua.getApp("Finder")`],
-  native_query: [() => `var app = await cua.getApp("Finder", { initialState: false }); await app.query({ text: "Desktop" })`],
-  noop: [() => `1`],
-};
-const after = {
-  ...before,
+const tasks = {
   open_read: [() => `var tab = await cua.open(${j(U.article)})`],
   open_shot: [() => `var tab = await cua.open(${j(U.article)}, { shot: true })`],
   click_text: [() => `var tab = await cua.open(${j(U.article)})`, () => `await tab.click("Show details")`],
   click_text_1call: [() => `var tab = await cua.open(${j(U.article)}, { state: false }); await tab.click("Show details")`],
+  click_index: [() => `var tab = await cua.open(${j(U.article)})`, prev => `await tab.click(${indexOf(prev, '"Show details"')})`],
+  fill_label: [() => `var tab = await cua.open(${j(U.article)}, { state: false }); await tab.fill("Search the article", "mouse")`],
   login: [() => `var tab = await cua.open(${j(U.login)}, { state: false }); await tab.login({ item: ${j(item)} })`],
   login_2step: [() => `var tab = await cua.open(${j(U.login2)}, { state: false }); await tab.login({ item: ${j(item)} })`],
   read_text: [() => `var tab = await cua.open(${j(U.wiki)}, { state: false }); await tab.read()`],
+  native_read: [() => `var app = await cua.getApp("Finder")`],
+  native_query: [() => `var app = await cua.getApp("Finder", { initialState: false }); await app.query({ text: "Desktop" })`],
+  noop: [() => `1`],
 };
 const CHECKS = {
   open_read: t => t.includes("cua bench article") && t.includes("Show details"),
   open_shot: t => t.includes("[image x1]"),
   click_text: t => t.includes("Details shown: 42"),
   click_text_1call: t => t.includes("Details shown: 42"),
+  click_index: t => t.includes("Details shown: 42"),
+  fill_label: t => t.includes('value="mouse"'),
   login: t => t.includes("Welcome back"),
   login_2step: t => t.includes("Welcome back"),
   read_text: t => /mouse/i.test(t) && t.length > 2000,
@@ -140,7 +130,6 @@ const CHECKS = {
   native_query: t => !/^Error/m.test(t),
   noop: t => t.includes("1"),
 };
-const tasks = VARIANT === "before" ? before : after;
 
 const median = xs => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor((s.length - 1) / 2)] : null; };
 const t0 = Date.now();
@@ -148,7 +137,7 @@ const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabiliti
 const startupMs = Date.now() - t0;
 const listed = await rpc("tools/list", {});
 const contextTax = { instructions: Math.round((init.result?.instructions ?? "").length / 4), tools: Math.round(JSON.stringify(listed.result?.tools ?? []).length / 4) };
-const docsCall = await call(`await cua.getState({ emit: false }); 0`);
+const docsCall = await call(`await cua.getApp("Finder", { initialState: false }); 0`);
 const docsTokens = docsCall.outTokens;
 
 const rows = [];

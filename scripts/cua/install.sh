@@ -5,24 +5,13 @@ bin="$HOME/.local/bin"
 mkdir -p "$bin"
 case "$mode" in
   mac)
-    here="$(cd "$(dirname "$0")/.." && pwd)"
-    dest="$HOME/.local/share/cua"
-    mkdir -p "$dest/scripts"
-    rsync -a --delete --exclude tests --exclude '*.test.mjs' "$here/cua/" "$dest/scripts/cua/"
-    rsync -a --delete --exclude '*.test.mjs' "$here/node-repl/" "$dest/scripts/node-repl/"
+    here="$(cd "$(dirname "$0")" && pwd)"
+    dest="$HOME/.local/share/cua/scripts/cua"
+    mkdir -p "$dest"
+    rsync -a --delete --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$dest/"
+    rm -rf "$HOME/.local/share/cua/scripts/node-repl" "$HOME/.local/share/cua/runtime"
     node_bin="$(command -v node || echo /opt/homebrew/bin/node)"
-    runtime_env=""
-    if [ -n "${2:-}" ]; then
-      mkdir -p "$dest/runtime"
-      rm -rf "$dest/runtime/Open Computer Use.app"
-      ditto "$2" "$dest/runtime/Open Computer Use.app"
-      runtime_env="export CUA_OCU_COMMAND=\"$dest/runtime/Open Computer Use.app/Contents/MacOS/OpenComputerUse\" OPEN_COMPUTER_USE_AGENT_SOCKET_NAMESPACE=cua"
-    fi
-    cat > "$bin/cua-mcp" <<SH
-#!/bin/sh
-$runtime_env
-exec "$node_bin" "$dest/scripts/cua/cua-mcp.mjs" "\$@"
-SH
+    printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$dest" > "$bin/cua-mcp"
     ;;
   remote)
     host="${2:-mac}"

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderTabSnapshot } from "../cua-api.mjs";
+import { renderTabSnapshot } from "../tab.mjs";
 import { diffStates } from "../tree-diff.mjs";
 
 const snap = {

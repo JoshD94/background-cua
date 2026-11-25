@@ -2,17 +2,9 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { elementKind } from "./elements.mjs";
 
-const TEXT_TYPES = new Set(["", "text", "email", "tel", "number", "search", "url"]);
 const FIELDS = /^(username|password|totp|field:.+)$/;
-
-export function elementKind(element) {
-  if (!element) return "other";
-  const tag = element.tag, type = String(element.type ?? "").toLowerCase();
-  if (tag === "input" && type === "password") return "secure";
-  if ((tag === "input" && TEXT_TYPES.has(type)) || tag === "textarea") return "text";
-  return "other";
-}
 
 function originOf(url) {
   try { return new URL(url).origin; } catch { return null; }
@@ -69,7 +61,6 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     if (typeof app !== "string" || !app) throw new Error("fillCredential needs an app");
     if (!Number.isSafeInteger(element) || element < 0) throw new Error("fillCredential needs an element index from the latest app state");
     if (!FIELDS.test(String(field))) throw new Error("field must be username, password, totp or field:<custom field name>");
-    if (!(await ocu.has("element_facts"))) return "refused: this Open Computer Use build cannot report element facts";
     const args = { app, element_index: String(element), ...(windowId !== undefined ? { window_id: windowId } : {}) };
     const factsResult = await ocu.call("element_facts", args);
     if (factsResult?.isError) throw new Error((factsResult.content ?? []).map(c => c.text).join("\n") || "element_facts failed");

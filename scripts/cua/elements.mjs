@@ -1,3 +1,5 @@
+import { clip } from "./util.mjs";
+
 const ROLE_BY_TAG = { a: "link", button: "button", select: "combobox", textarea: "textbox" };
 const ROLE_BY_TYPE = { checkbox: "checkbox", radio: "radio", submit: "button", button: "button", reset: "button", image: "button", range: "slider", file: "file", search: "searchbox" };
 const TEXTISH = new Set(["", "text", "email", "tel", "search", "url", "number"]);
@@ -6,16 +8,17 @@ const OTP_HINT = /one-time|otp|totp|2fa|mfa|verification|security code|auth\w* c
 const SUBMIT_HINT = /^(sign ?in|log ?in|login|continue|next|submit|verify|confirm|sign on|masuk|weiter|entrar|iniciar sesi[oó]n)\b/i;
 const NOT_SUBMIT = /google|apple|facebook|microsoft|github|twitter|linkedin|\bsso\b|passkey|security key|forgot|reset|create|sign ?up|register|help|cancel|back|show|hide/i;
 
-export function clip(value, n) {
-  const s = String(value ?? "").replace(/\s+/g, " ").trim();
-  return s.length > n ? s.slice(0, n - 1) + "…" : s;
-}
-
 export const norm = value => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase().replace(/[\s:*]+$/, "");
 
 export function tabRole(e) {
   if (e.tag === "input") return ROLE_BY_TYPE[String(e.type ?? "").toLowerCase()] ?? "textbox";
   return ROLE_BY_TAG[e.tag] ?? e.tag;
+}
+
+export function elementKind(e) {
+  if (!e) return "other";
+  if (isPassword(e)) return "secure";
+  return isTextInput(e) || e.tag === "textarea" ? "text" : "other";
 }
 
 const isPassword = e => e.tag === "input" && String(e.type ?? "").toLowerCase() === "password";

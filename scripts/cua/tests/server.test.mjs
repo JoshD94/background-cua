@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 function start() {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../cua-mcp.mjs", import.meta.url))], {
-    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent", OBU_SOCKET_DIR: "/nonexistent" },
+    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent" },
     stdio: ["pipe", "pipe", "inherit"] });
   const pending = new Map(); let next = 1;
   readline.createInterface({ input: child.stdout }).on("line", l => { const m = JSON.parse(l); pending.get(m.id)?.(m); });
@@ -22,7 +22,7 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
     const init = await s.rpc("initialize", { protocolVersion: "2025-06-18" });
     assert.equal(init.result.serverInfo.name, "cua");
     const tools = (await s.rpc("tools/list")).result.tools.map(t => t.name);
-    assert.deepEqual(tools, ["cua", "cua_reset", "screenshot", "record", "cua_status"]);
+    assert.deepEqual(tools, ["cua", "cua_status", "cua_reset"]);
 
     let r = await s.call("cua", { code: 'var app = await cua.getApp("Fake")' });
     assert.match(text(r), /## cua API/);
@@ -40,20 +40,31 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
     r = await s.call("cua", { code: "1 + 1" });
     assert.equal(text(r), "2");
 
-    r = await s.call("screenshot", { app: "Fake" });
+    r = await s.call("cua", { code: 'await cua.screenshot({ app: "Fake" })' });
     assert.equal(r.content[0].type, "image");
 
-    r = await s.call("record", { action: "start", app: "Fake", max_seconds: 5 });
-    assert.match(text(r), /r1/);
-    r = await s.call("record", { action: "stop", id: "r1" });
+    r = await s.call("cua", { code: 'var rec = await app.record({ maxSeconds: 5 }); nodeRepl.write(rec.id)' });
+    assert.equal(text(r), "r1");
+    r = await s.call("cua", { code: "await rec.stop()" });
     assert.match(text(r), /seconds/);
+
+    r = await s.call("cua", { code: "while (true) {}", timeout_ms: 300 });
+    assert.match(text(r), /timed out after 300 ms; session reset/);
+    r = await s.call("cua", { code: "typeof app" });
+    assert.equal(text(r), "undefined");
+
+    r = await s.call("cua", { code: "setTimeout(() => { throw new Error('late') }, 5); await cua.sleep(50)" });
+    assert.match(text(r), /Error: late/);
 
     r = await s.call("cua", { code: 'await cua.getTab("x")' });
     assert.equal(r.isError, true);
     assert.match(text(r), /Browser bridge is not running/);
 
-    r = await s.call("cua", { code: "await cua.getState()" });
+    r = await s.call("cua", { code: "await cua.listApps()" });
     assert.match(text(r), /Fake — com.example.fake/);
-    assert.match(text(r), /tabs: Browser bridge is not running/);
+
+    r = await s.call("cua_status", {});
+    assert.match(text(r), /apps: Open Computer Use, \d+ tools/);
+    assert.match(text(r), /tabs: unavailable \(Browser bridge is not running/);
   } finally { s.child.stdin.end(); s.child.kill(); }
 });

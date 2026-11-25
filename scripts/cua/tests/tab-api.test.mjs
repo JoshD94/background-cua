@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createCua } from "../cua-api.mjs";
-import { findSubmit, loginFields, pickElement, textChanges } from "../tab-helpers.mjs";
+import { createCua } from "../api.mjs";
+import { findSubmit, loginFields, pickElement, textChanges } from "../elements.mjs";
 
 const PAGES = {
   "https://site.test/article": () => ({
@@ -116,8 +116,8 @@ function harness() {
   const browser = fakeBrowser();
   let lines = [];
   const output = { write: value => lines.push(String(value)), emitImage: async () => lines.push("[image]") };
-  const cua = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS" });
-  const call = async fn => { lines = []; await fn(); await cua.__flushDirty(); return lines.join("\n"); };
+  const { api: cua, flushDirty } = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS" });
+  const call = async fn => { lines = []; await fn(); await flushDirty(); return lines.join("\n"); };
   return { cua, call, browser };
 }
 

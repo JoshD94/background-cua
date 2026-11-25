@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHostOps, elementKind } from "../host-ops.mjs";
+import { elementKind } from "../elements.mjs";
+import { createHostOps } from "../host-ops.mjs";
 
 const SECRET = "s3cr3t-value-never-shown";
 
