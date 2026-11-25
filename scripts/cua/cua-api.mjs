@@ -705,7 +705,8 @@ export function createCua({ rpc, output, documentation }) {
         for (const f of files) {
           const name = f.slice(0, -4);
           if (found.has(name) || !MODULE_NAME.test(name)) continue;
-          const description = /export const description\s*=\s*(["'`])(.*?)\1/s.exec(readFileSync(path.join(dir, f), "utf8"))?.[2] ?? "";
+          const quoted = /export const description\s*=\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1/s.exec(readFileSync(path.join(dir, f), "utf8"))?.[2] ?? "";
+          const description = quoted.replace(/\\(.)/g, "$1");
           found.set(name, description);
         }
       }

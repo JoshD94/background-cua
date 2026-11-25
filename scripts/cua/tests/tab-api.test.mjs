@@ -209,7 +209,9 @@ test("modules: save, list and use", async () => {
   try {
     const { cua } = harness();
     cua.saveModule("hello", 'export const description = "says hi"; export default cua => ({ hi: () => "hi " + typeof cua.open });');
-    const names = cua.modules({ emit: false }).map(m => m.name);
+    const listed = cua.modules({ emit: false });
+    const names = listed.map(m => m.name);
+    assert.match(listed.find(m => m.name === "forms").description, /^fill\(tab, \{ Email: "a@b\.c", Country: "Norway", "I agree": true \}\) fills/);
     assert.ok(names.includes("hello") && names.includes("forms") && names.includes("page"));
     assert.equal((await cua.use("hello")).hi(), "hi function");
     assert.throws(() => cua.saveModule("../x", ""), /Module names/);
