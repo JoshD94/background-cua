@@ -36,7 +36,7 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     if (!Number.isSafeInteger(tabId)) throw new Error("fillCredential needs a tab id");
     if (!Number.isSafeInteger(element) || element < 0) throw new Error("fillCredential needs an element index from the latest tab state");
     if (!FIELDS.test(String(field))) throw new Error("field must be username, password, totp or field:<custom field name>");
-    const snap = await quiet(tabId, "snapshot", null, null, { limit: element + 1 });
+    const snap = await quiet(tabId, "snapshot", null, null, { limit: element + 1, textLimit: 0 });
     const target = (snap?.elements ?? []).find(e => e.index === element);
     if (!target) throw new Error(`element ${element} is not in tab ${tabId}; read the tab state again`);
     const kind = elementKind(target);

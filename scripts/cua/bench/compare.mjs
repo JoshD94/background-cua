@@ -12,14 +12,14 @@ for (const dir of dirs) {
 }
 const cell = (list, f) => list ? f(list) : "–";
 const row = list => ({
-  ms: cell(list, l => median(l.map(r => r.ms))),
+  ms: cell(list, l => `${median(l.map(r => r.ms))} (min ${Math.min(...l.map(r => r.ms))})`),
   calls: cell(list, l => median(l.map(r => r.calls))),
   out: cell(list, l => median(l.map(r => r.outTokens))),
   code: cell(list, l => median(l.map(r => r.codeTokens))),
   ok: cell(list, l => `${l.filter(r => r.ok).length}/${l.length}`),
   load: cell(list, l => median(l.map(r => r.load)).toFixed(0)),
 });
-const lines = ["| task | before ms | after ms | calls b→a | out tok b→a | code tok b→a | ok b / a | load b / a |", "|---|---|---|---|---|---|---|---|"];
+const lines = ["| task | before ms median (min) | after ms median (min) | calls b→a | out tok b→a | code tok b→a | ok b / a | load b / a |", "|---|---|---|---|---|---|---|---|"];
 for (const [task, v] of Object.entries(runs)) {
   const b = row(v.before), a = row(v.after);
   lines.push(`| ${task} | ${b.ms} | ${a.ms} | ${b.calls}→${a.calls} | ${b.out}→${a.out} | ${b.code}→${a.code} | ${b.ok} / ${a.ok} | ${b.load} / ${a.load} |`);

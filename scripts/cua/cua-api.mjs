@@ -281,8 +281,8 @@ export function createCua({ rpc, output, documentation }) {
     let lastUrl = null;
     let settleNext = false;
     const quiet = (action, selector, value, extra = {}) => obu("quietAction", { tabId, action, selector, value, ...extra }, 12_000);
-    const snapshot = async (limit = 300) => {
-      try { return await quiet("snapshot", null, null, { limit }); }
+    const snapshot = async (limit = 300, textLimit) => {
+      try { return await quiet("snapshot", null, null, { limit, ...(textLimit !== undefined ? { textLimit } : {}) }); }
       catch (error) {
         if (!/error page/i.test(String(error?.message))) throw error;
         const st = await tabStatus(tabId).catch(() => null);
@@ -291,7 +291,14 @@ export function createCua({ rpc, output, documentation }) {
     };
     async function resolve(target, purpose) {
       if (Number.isSafeInteger(target) && target >= 0) return { index: target };
-      if (isTarget(target)) return pickElement((await snapshot(2000)).elements ?? [], target, purpose);
+      if (isTarget(target)) {
+        const first = (await snapshot(600, 0)).elements ?? [];
+        try { return pickElement(first, target, purpose); }
+        catch (error) {
+          if (first.length < 600 || /matches \d+ elements/.test(error.message)) throw error;
+          return pickElement((await snapshot(5000, 0)).elements ?? [], target, purpose);
+        }
+      }
       throw new Error(`Pass an element number from the latest tab state or its label text, got ${target}`);
     }
     const act = async (action, target, value, purpose = "click") => {
@@ -428,7 +435,8 @@ export function createCua({ rpc, output, documentation }) {
         const timeoutMs = options.timeoutMs ?? 15_000;
         const item = await resolveItem(options.item);
         const steps = [];
-        let snap = await snapshot(2000);
+        const look = () => snapshot(600, 0);
+        let snap = await look();
         const stop = new Error("stop");
         const done = () => {
           const message = `${steps.join(" · ")}${snap?.url ? ` → ${snap.url}` : ""}`;
@@ -452,7 +460,7 @@ export function createCua({ rpc, output, documentation }) {
           for (;;) {
             const st = await tabStatus(tabId).catch(() => null);
             if (st?.status !== "loading") {
-              const next = await snapshot(2000).catch(() => null);
+              const next = await look().catch(() => null);
               if (next && next.readyState !== "loading" && predicate(next)) return next;
             }
             if (Date.now() > deadline) return null;
@@ -479,7 +487,7 @@ export function createCua({ rpc, output, documentation }) {
             const url = snap.url;
             await press(fields.password.index);
             const next = await waitFor(s => s.url !== url || !loginFields(s.elements ?? []).password, Math.min(timeoutMs, 8000));
-            if (!next) { snap = await snapshot(2000).catch(() => snap); steps.push("password field still shown: check the page for an error"); throw stop; }
+            if (!next) { snap = await look().catch(() => snap); steps.push("password field still shown: check the page for an error"); throw stop; }
             snap = next;
             fields = loginFields(snap.elements ?? []);
           }
@@ -495,6 +503,7 @@ export function createCua({ rpc, output, documentation }) {
               snap = (await waitFor(s => s.url !== url || !loginFields(s.elements ?? []).otp, Math.min(timeoutMs, 8000))) ?? snap;
             }
           }
+          settleNext = false;
           return done();
         } catch (error) {
           if (error === stop) return done();
