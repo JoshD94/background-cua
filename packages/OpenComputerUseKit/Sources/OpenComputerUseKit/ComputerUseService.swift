@@ -3,16 +3,6 @@ import ApplicationServices
 import Foundation
 import ImageIO
 
-struct VisualCursorTarget: Equatable {
-    let point: CGPoint
-    let window: CursorTargetWindow?
-    /// The same point expressed relative to the window frame the snapshot
-    /// reported. The overlay keeps it so a window that moves before or during
-    /// the action can be re-derived instead of drawing on the display the
-    /// window just left.
-    var anchor: CursorRestingAnchor? = nil
-}
-
 public enum ClickMethod: String, CaseIterable, Sendable {
     case auto
     case accessibility
@@ -102,134 +92,6 @@ func validateSkyClickArguments(
     }
 }
 
-struct VisualCursorScreenMapping: Equatable {
-    let screenStateFrame: CGRect
-    let appKitFrame: CGRect
-}
-
-func currentVisualCursorScreenMappings() -> [VisualCursorScreenMapping] {
-    NSScreen.screens.compactMap { screen in
-        guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-            return nil
-        }
-
-        return VisualCursorScreenMapping(
-            screenStateFrame: CGDisplayBounds(CGDirectDisplayID(screenNumber.uint32Value)),
-            appKitFrame: screen.frame
-        )
-    }
-}
-
-func screenStatePointToAppKitGlobalPoint(
-    fromScreenStatePoint point: CGPoint,
-    screenMappings: [VisualCursorScreenMapping] = currentVisualCursorScreenMappings()
-) -> CGPoint {
-    guard let mapping = screenMappings.first(where: { $0.screenStateFrame.contains(point) }) else {
-        return point
-    }
-
-    let localX = point.x - mapping.screenStateFrame.minX
-    let localY = point.y - mapping.screenStateFrame.minY
-
-    return CGPoint(
-        x: mapping.appKitFrame.minX + localX,
-        y: mapping.appKitFrame.maxY - localY
-    )
-}
-
-func visualCursorAppKitPoint(
-    fromScreenStatePoint point: CGPoint,
-    screenMappings: [VisualCursorScreenMapping] = currentVisualCursorScreenMappings()
-) -> CGPoint {
-    screenStatePointToAppKitGlobalPoint(
-        fromScreenStatePoint: point,
-        screenMappings: screenMappings
-    )
-}
-
-func inputEventPoint(
-    fromScreenStatePoint point: CGPoint,
-    screenMappings: [VisualCursorScreenMapping] = currentVisualCursorScreenMappings()
-) -> CGPoint {
-    point
-}
-
-/// Anchor for a cursor target built from a window-local point.
-///
-/// The click paths derive their point from the snapshot, so they carry the
-/// window frame that point belongs to; the overlay needs both to follow the
-/// window if it moves before or during the action.
-func makeCursorWindowAnchor(snapshot: AppSnapshot, windowLocalPoint: CGPoint) -> CursorRestingAnchor? {
-    guard let windowID = snapshot.targetWindowID, let windowBounds = snapshot.windowBounds else {
-        return nil
-    }
-
-    // Registering here keeps the live-frame source next to the anchor that
-    // depends on it: the window list can lag a move by about a second, so the
-    // accessibility element is what makes the re-derivation immediate. It goes
-    // through the cursor queue so an earlier queued action that clears tracking
-    // cannot drop it.
-    nonisolated(unsafe) let element = snapshot.windowElement
-    VisualCursorSupport.performOnMain {
-        CursorWindowFrameTracker.register(windowID: windowID, element: element)
-    }
-
-    return CursorRestingAnchor(
-        windowID: windowID,
-        layer: snapshot.targetWindowLayer ?? 0,
-        windowLocalPoint: windowLocalPoint,
-        windowBounds: windowBounds
-    )
-}
-
-func makeVisualCursorTarget(
-    at point: CGPoint,
-    targetWindowID: CGWindowID?,
-    targetWindowLayer: Int?,
-    screenMappings: [VisualCursorScreenMapping] = currentVisualCursorScreenMappings(),
-    anchor: CursorRestingAnchor? = nil
-) -> VisualCursorTarget {
-    VisualCursorTarget(
-        point: screenStatePointToAppKitGlobalPoint(
-            fromScreenStatePoint: point,
-            screenMappings: screenMappings
-        ),
-        window: targetWindowID.map { CursorTargetWindow(windowID: $0, layer: targetWindowLayer ?? 0) },
-        anchor: anchor
-    )
-}
-
-func makeVisualCursorTarget(
-    localFrame: CGRect?,
-    windowBounds: CGRect?,
-    targetWindowID: CGWindowID?,
-    targetWindowLayer: Int?,
-    screenMappings: [VisualCursorScreenMapping] = currentVisualCursorScreenMappings()
-) -> VisualCursorTarget? {
-    guard let localFrame, let windowBounds else {
-        return nil
-    }
-
-    let point = CGPoint(
-        x: windowBounds.minX + localFrame.midX,
-        y: windowBounds.minY + localFrame.midY
-    )
-    return makeVisualCursorTarget(
-        at: point,
-        targetWindowID: targetWindowID,
-        targetWindowLayer: targetWindowLayer,
-        screenMappings: screenMappings,
-        anchor: targetWindowID.map { windowID in
-            CursorRestingAnchor(
-                windowID: windowID,
-                layer: targetWindowLayer ?? 0,
-                windowLocalPoint: CGPoint(x: localFrame.midX, y: localFrame.midY),
-                windowBounds: windowBounds
-            )
-        }
-    )
-}
-
 func inputFallbackDebugEnabled(environment: [String: String]) -> Bool {
     guard let rawValue = environment["OPEN_COMPUTER_USE_DEBUG_INPUT_FALLBACKS"]?
         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -250,20 +112,6 @@ func globalPointerFallbacksEnabled(environment: [String: String]) -> Bool {
     }
 
     return ["1", "true", "yes", "on"].contains(rawValue)
-}
-
-/// Whether an action's result reads the window back (settle, then a full snapshot).
-/// A program driving the tools (the `js` REPL adapter) reads state explicitly and
-/// sets `OPEN_COMPUTER_USE_ACTION_READ_BACK=0`, so its actions return a short status.
-func actionReadBackEnabled(environment: [String: String]) -> Bool {
-    guard let rawValue = environment["OPEN_COMPUTER_USE_ACTION_READ_BACK"]?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased()
-    else {
-        return true
-    }
-
-    return !["0", "false", "no", "off"].contains(rawValue)
 }
 
 /// How a `drag` is delivered. `drag` has no method argument; the path is decided
@@ -714,9 +562,6 @@ public final class ComputerUseService {
     /// 本次 click 里有写入已发出但没核实到效果时的说明；click 返回前取走附到结果上。
     private var pendingClickDeliveryNote: String?
     private var invalidatedSnapshotAliases: Set<String> = []
-    // Read per call: the app agent applies the caller's OPEN_COMPUTER_USE_* variables
-    // for the duration of each request.
-    private var actionReadBack: Bool { actionReadBackEnabled(environment: ProcessInfo.processInfo.environment) }
 
     // Targeted-lookup registry. `query` stores each match here keyed by a high,
     // monotonic element index; the existing element actions resolve that index to
@@ -757,26 +602,6 @@ public final class ComputerUseService {
 
     public init() {}
 
-    /// An action's result reads the window back, so the app gets a beat to redraw
-    /// first. Without read-back nothing is read, so there is no wait.
-    private func pauseBeforeReadBack(_ interval: TimeInterval) {
-        guard actionReadBack else {
-            return
-        }
-
-        Thread.sleep(forTimeInterval: interval)
-    }
-
-    /// The result an action returns: the after-action snapshot, or a short status
-    /// when read-back is off.
-    private func actionResult(for query: String, recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation) throws -> ToolCallResult {
-        guard actionReadBack else {
-            return .text("ok")
-        }
-
-        return snapshotResult(for: try refreshSnapshot(for: query, recoveryPolicy: recoveryPolicy), style: .actionResult)
-    }
-
     public func listApps() -> ToolCallResult {
         ToolCallResult.text(
             AppDiscovery.listCatalog()
@@ -801,9 +626,6 @@ public final class ComputerUseService {
 
         // Explicit placements never activate or raise; they only move the frame.
         let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, window: window)
-        guard snapshot.mode != .fixture else {
-            throw ComputerUseError.message("window_placement '\(windowPlacement.rawValue)' is not supported for fixture apps")
-        }
         switch windowPlacement {
         case .agentDisplay:
             guard var windowID = snapshot.targetWindowID, var windowElement = snapshot.windowElement else {
@@ -859,36 +681,6 @@ public final class ComputerUseService {
         if elementIndex == nil, !snapshot.observation.includeScreenshot {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
         }
-        if snapshot.mode == .fixture {
-            guard clickMethod == .auto else {
-                throw ComputerUseError.message(
-                    "click_method '\(clickMethod.rawValue)' is not supported for fixture apps"
-                )
-            }
-
-            let cursorTarget: VisualCursorTarget?
-            if let elementIndex {
-                let record = try lookupElement(snapshot: snapshot, index: elementIndex)
-                guard let identifier = record.identifier else {
-                    throw ComputerUseError.invalidArguments("fixture click requires an identifier-backed element")
-                }
-                cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
-                moveVisualCursor(to: cursorTarget)
-                try FixtureBridge.post(FixtureCommand(kind: "click", identifier: identifier))
-            } else if let x, let y {
-                let identifier = try fixtureIdentifier(at: CGPoint(x: x, y: y), snapshot: snapshot)
-                cursorTarget = fixtureVisualCursorTarget(identifier: identifier, snapshot: snapshot)
-                moveVisualCursor(to: cursorTarget)
-                try FixtureBridge.post(FixtureCommand(kind: "click", identifier: identifier, x: x, y: y))
-            } else {
-                throw ComputerUseError.invalidArguments("click requires either element_index or x/y")
-            }
-
-            Thread.sleep(forTimeInterval: 0.15)
-            pulseVisualCursor(at: cursorTarget, clickCount: clickCount, mouseButton: button)
-            return try actionResult(for: query)
-        }
-
         if let elementIndex {
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
             try refuseDisabledControl(record, elementIndex: elementIndex)
@@ -896,130 +688,98 @@ public final class ComputerUseService {
                 throw ComputerUseError.stateUnavailable("element \(elementIndex) has no clickable frame")
             }
             let targetPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: windowPoint)
-            let cursorTarget = makeVisualCursorTarget(
-                at: targetPoint,
-                targetWindowID: snapshot.targetWindowID,
-                targetWindowLayer: snapshot.targetWindowLayer,
-                anchor: makeCursorWindowAnchor(snapshot: snapshot, windowLocalPoint: windowPoint)
-            )
-
-            moveVisualCursor(to: cursorTarget)
-
-            do {
-                switch clickMethod {
-                case .auto:
-                    if !(try performAXClickSequence(
-                        on: record,
-                        snapshot: snapshot,
-                        button: button,
-                        clickCount: clickCount,
-                        includeNearbyHitTesting: true,
-                        allowActivationFallback: true
-                    )) {
-                        try performNonAXClickFallback(
-                            at: targetPoint,
-                            button: button,
-                            clickCount: clickCount,
-                            targetDescription: "element_index=\(elementIndex)",
-                            snapshot: snapshot
-                        )
-                    }
-                case .accessibility:
-                    guard try performAXClickSequence(
-                        on: record,
-                        snapshot: snapshot,
-                        button: button,
-                        clickCount: clickCount,
-                        includeNearbyHitTesting: true,
-                        allowActivationFallback: true
-                    ) else {
-                        throw ComputerUseError.message(
-                            "click_method 'accessibility' could not click element_index=\(elementIndex)"
-                        )
-                    }
-                case .appPost, .skyClick, .global:
-                    try performExplicitMouseClick(
-                        method: clickMethod,
+            switch clickMethod {
+            case .auto:
+                if !(try performAXClickSequence(
+                    on: record,
+                    snapshot: snapshot,
+                    button: button,
+                    clickCount: clickCount,
+                    includeNearbyHitTesting: true,
+                    allowActivationFallback: true
+                )) {
+                    try performNonAXClickFallback(
                         at: targetPoint,
-                        windowPoint: windowPoint,
                         button: button,
                         clickCount: clickCount,
                         targetDescription: "element_index=\(elementIndex)",
                         snapshot: snapshot
                     )
                 }
-            } catch {
-                settleVisualCursor(at: cursorTarget)
-                throw error
+            case .accessibility:
+                guard try performAXClickSequence(
+                    on: record,
+                    snapshot: snapshot,
+                    button: button,
+                    clickCount: clickCount,
+                    includeNearbyHitTesting: true,
+                    allowActivationFallback: true
+                ) else {
+                    throw ComputerUseError.message(
+                        "click_method 'accessibility' could not click element_index=\(elementIndex)"
+                    )
+                }
+            case .appPost, .skyClick, .global:
+                try performExplicitMouseClick(
+                    method: clickMethod,
+                    at: targetPoint,
+                    windowPoint: windowPoint,
+                    button: button,
+                    clickCount: clickCount,
+                    targetDescription: "element_index=\(elementIndex)",
+                    snapshot: snapshot
+                )
             }
-
-            pulseVisualCursor(at: cursorTarget, clickCount: clickCount, mouseButton: button)
         } else if let x, let y {
             let screenshotPoint = CGPoint(x: x, y: y)
             let point = try screenshotPixelToWindowPointInSnapshot(snapshot: snapshot, point: screenshotPoint)
             let targetPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: point)
-            let cursorTarget = makeVisualCursorTarget(
-                at: targetPoint,
-                targetWindowID: snapshot.targetWindowID,
-                targetWindowLayer: snapshot.targetWindowLayer,
-                anchor: makeCursorWindowAnchor(snapshot: snapshot, windowLocalPoint: point)
-            )
-
-            moveVisualCursor(to: cursorTarget)
-
-            do {
-                switch clickMethod {
-                case .auto:
-                    let candidates = try clickCandidates(at: point, in: snapshot)
-                    var handled = false
-                    for record in candidates {
-                        if try performAXClickSequence(
-                            on: record,
-                            snapshot: snapshot,
-                            button: button,
-                            clickCount: clickCount,
-                            includeNearbyHitTesting: false,
-                            allowActivationFallback: false,
-                            clickPoint: point
-                        ) {
-                            handled = true
-                            break
-                        }
+            switch clickMethod {
+            case .auto:
+                let candidates = try clickCandidates(at: point, in: snapshot)
+                var handled = false
+                for record in candidates {
+                    if try performAXClickSequence(
+                        on: record,
+                        snapshot: snapshot,
+                        button: button,
+                        clickCount: clickCount,
+                        includeNearbyHitTesting: false,
+                        allowActivationFallback: false,
+                        clickPoint: point
+                    ) {
+                        handled = true
+                        break
                     }
+                }
 
-                    if !handled {
-                        try performNonAXClickFallback(
-                            at: targetPoint,
-                            button: button,
-                            clickCount: clickCount,
-                            targetDescription: "x=\(Int(screenshotPoint.x)) y=\(Int(screenshotPoint.y))",
-                            snapshot: snapshot
-                        )
-                    }
-                case .accessibility:
-                    throw ComputerUseError.message("click_method 'accessibility' requires element_index")
-                case .appPost, .skyClick, .global:
-                    try performExplicitMouseClick(
-                        method: clickMethod,
+                if !handled {
+                    try performNonAXClickFallback(
                         at: targetPoint,
-                        windowPoint: point,
                         button: button,
                         clickCount: clickCount,
                         targetDescription: "x=\(Int(screenshotPoint.x)) y=\(Int(screenshotPoint.y))",
                         snapshot: snapshot
                     )
                 }
-            } catch {
-                settleVisualCursor(at: cursorTarget)
-                throw error
+            case .accessibility:
+                throw ComputerUseError.message("click_method 'accessibility' requires element_index")
+            case .appPost, .skyClick, .global:
+                try performExplicitMouseClick(
+                    method: clickMethod,
+                    at: targetPoint,
+                    windowPoint: point,
+                    button: button,
+                    clickCount: clickCount,
+                    targetDescription: "x=\(Int(screenshotPoint.x)) y=\(Int(screenshotPoint.y))",
+                    snapshot: snapshot
+                )
             }
-
-            pulseVisualCursor(at: cursorTarget, clickCount: clickCount, mouseButton: button)
         } else {
             throw ComputerUseError.invalidArguments("click requires either element_index or x/y")
         }
 
-        let result = try actionResult(for: query, recoveryPolicy: clickActionSnapshotRecoveryPolicy(for: clickMethod))
+        let result = ToolCallResult.text("ok")
         guard let note = pendingClickDeliveryNote else { return result }
         pendingClickDeliveryNote = nil
         return appendingResultNote(note, to: result)
@@ -1028,14 +788,6 @@ public final class ComputerUseService {
     public func performSecondaryAction(app query: String, elementIndex: String, action: String) throws -> ToolCallResult {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
-
-        if snapshot.mode == .fixture {
-            guard action.caseInsensitiveCompare("Raise") == .orderedSame else {
-                throw ComputerUseError.message(invalidSecondaryActionMessage(action: action, record: record))
-            }
-
-            return try actionResult(for: query)
-        }
 
         guard let rawAction = matchingAction(requested: action, record: record) else {
             throw ComputerUseError.message(invalidSecondaryActionMessage(action: action, record: record))
@@ -1052,8 +804,7 @@ public final class ComputerUseService {
             throw ComputerUseError.message("AXUIElementPerformAction failed with \(result.rawValue)")
         }
 
-        pauseBeforeReadBack(0.15)
-        return try actionResult(for: query)
+        return .text("ok")
     }
 
     public func scroll(app query: String, direction: String, elementIndex: String, pages: Double) throws -> ToolCallResult {
@@ -1067,15 +818,6 @@ public final class ComputerUseService {
 
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
-
-        if snapshot.mode == .fixture {
-            guard let identifier = record.identifier else {
-                throw ComputerUseError.invalidArguments("fixture scroll requires an identifier-backed element")
-            }
-            try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: identifier, direction: normalized, pages: pages))
-            Thread.sleep(forTimeInterval: 0.15)
-            return try actionResult(for: query)
-        }
 
         if let repeatCount = integralScrollPageCount(pages),
            let rawAction = record.rawActions.first(where: { $0.caseInsensitiveCompare("AXScroll\(normalized.capitalized)ByPage") == .orderedSame }),
@@ -1097,7 +839,7 @@ public final class ComputerUseService {
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no scrollable frame")
         }
 
-        return try actionResult(for: query)
+        return .text("ok")
     }
 
     public func drag(app query: String, fromX: Double, fromY: Double, toX: Double, toY: Double) throws -> ToolCallResult {
@@ -1105,12 +847,6 @@ public final class ComputerUseService {
         guard snapshot.observation.includeScreenshot else {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
         }
-        if snapshot.mode == .fixture {
-            try FixtureBridge.post(FixtureCommand(kind: "drag", identifier: "fixture-drag-pad", x: fromX, y: fromY, toX: toX, toY: toY))
-            Thread.sleep(forTimeInterval: 0.15)
-            return try actionResult(for: query)
-        }
-
         let start = try screenshotToGlobalPoint(snapshot: snapshot, x: fromX, y: fromY)
         let end = try screenshotToGlobalPoint(snapshot: snapshot, x: toX, y: toY)
         let path = try performDragEvent(
@@ -1120,7 +856,7 @@ public final class ComputerUseService {
             snapshot: snapshot
         )
         return appendingDragDeliveryNote(
-            to: try actionResult(for: query),
+            to: .text("ok"),
             path: path
         )
     }
@@ -1130,14 +866,7 @@ public final class ComputerUseService {
             return try typeText(app: query, text: text, intoElement: elementIndex)
         }
         let snapshot = try currentSnapshot(for: query)
-        if snapshot.mode == .fixture {
-            try requireAutoKeyMethodForFixture(keyMethod)
-            try FixtureBridge.post(FixtureCommand(kind: "type_text", identifier: "fixture-input", value: text))
-            Thread.sleep(forTimeInterval: 0.15)
-            return try actionResult(for: query)
-        }
-
-        if text.isEmpty { return try actionResult(for: query) }
+        if text.isEmpty { return .text("ok") }
 
         if keyMethod == .skyKey {
             let target = try skyKeyTarget(for: snapshot)
@@ -1155,8 +884,7 @@ public final class ComputerUseService {
         }
         try requireFocusInTargetWindow(focused, snapshot: snapshot, tool: "type_text")
         if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
-            pauseBeforeReadBack(0.1)
-            return try actionResult(for: query)
+            return .text("ok")
         }
 
         guard canTypeTextUsingKeyboardFallback(on: focused) else {
@@ -1165,24 +893,19 @@ public final class ComputerUseService {
 
         try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
         try InputSimulation.typeText(text, pid: snapshot.app.pid)
-        return try actionResult(for: query)
+        return .text("ok")
     }
 
     private func typeText(app query: String, text: String, intoElement elementIndex: String) throws -> ToolCallResult {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
-        if snapshot.mode == .fixture {
-            try FixtureBridge.post(FixtureCommand(kind: "type_text", identifier: record.identifier ?? "fixture-input", value: text))
-            Thread.sleep(forTimeInterval: 0.15)
-            return try actionResult(for: query)
-        }
         guard let element = record.element else {
             throw ComputerUseError.stateUnavailable("element \(elementIndex) is not an accessibility element")
         }
         if isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
             throw ComputerUseError.permissionDenied("type_text refuses password fields. Ask the user to enter it.")
         }
-        if text.isEmpty { return try actionResult(for: query) }
+        if text.isEmpty { return .text("ok") }
         let pid = snapshot.app.pid
         let before = stringValue(of: element, attribute: kAXValueAttribute) ?? ""
         _ = try? focusTextEntry(element, verifyTimeout: 0.1)
@@ -1206,8 +929,7 @@ public final class ComputerUseService {
         guard landed else {
             throw ComputerUseError.stateUnavailable("type_text (\(delivery)) could not confirm the text in element \(elementIndex). Read the app state before retrying.")
         }
-        pauseBeforeReadBack(0.05)
-        return try actionResult(for: query)
+        return .text("ok")
     }
 
     private func requireFocusInTargetWindow(_ focused: AXUIElement, snapshot: AppSnapshot, tool: String) throws {
@@ -1231,13 +953,6 @@ public final class ComputerUseService {
 
     public func pressKey(app query: String, key: String, keyMethod: KeyMethod = .auto) throws -> ToolCallResult {
         let snapshot = try currentSnapshot(for: query)
-        if snapshot.mode == .fixture {
-            try requireAutoKeyMethodForFixture(keyMethod)
-            try FixtureBridge.post(FixtureCommand(kind: "press_key", identifier: "fixture-key-capture", value: key))
-            Thread.sleep(forTimeInterval: 0.15)
-            return try actionResult(for: query)
-        }
-
         if keyMethod == .skyKey {
             let target = try skyKeyTarget(for: snapshot)
             try InputSimulation.pressKeyWithSkyLight(key, windowID: target.windowID, pid: target.pid)
@@ -1250,18 +965,10 @@ public final class ComputerUseService {
         if windowTargets[snapshot.app.pid] != nil, let target = snapshot.targetWindowID,
            FocusGuard.keyWindowID(of: snapshot.app.pid) != target {
             try InputSimulation.pressKeyWithSkyLight(key, windowID: target, pid: snapshot.app.pid)
-            return try actionResult(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: .skyKey))
+            return .text("ok")
         }
         try InputSimulation.pressKey(key, pid: snapshot.app.pid)
-        return try actionResult(for: query)
-    }
-
-    private func requireAutoKeyMethodForFixture(_ keyMethod: KeyMethod) throws {
-        guard keyMethod == .auto else {
-            throw ComputerUseError.message(
-                "key_method '\(keyMethod.rawValue)' is not supported for fixture apps"
-            )
-        }
+        return .text("ok")
     }
 
     private func skyKeyTarget(for snapshot: AppSnapshot) throws -> SkyKeyboardTarget {
@@ -1314,19 +1021,6 @@ public final class ComputerUseService {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
-        if snapshot.mode == .fixture {
-            guard let identifier = record.identifier else {
-                throw ComputerUseError.invalidArguments("fixture set_value requires a known element identifier")
-            }
-
-            let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
-            moveVisualCursor(to: cursorTarget)
-            try FixtureBridge.post(FixtureCommand(kind: "set_value", identifier: identifier, value: value))
-            Thread.sleep(forTimeInterval: 0.15)
-            settleVisualCursor(at: cursorTarget)
-            return try actionResult(for: query)
-        }
-
         guard let element = record.element else {
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no backing accessibility object")
         }
@@ -1335,33 +1029,23 @@ public final class ComputerUseService {
             throw ComputerUseError.message(nonSettableSetValueErrorMessage)
         }
 
-        let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
-        moveVisualCursor(to: cursorTarget)
-
-        do {
-            try requireUsableComputerUseSession()
-            let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
-            guard result == .success else {
-                throw ComputerUseError.message("AXUIElementSetAttributeValue failed with \(result.rawValue)")
-            }
-
-            try requireUsableComputerUseSession()
-            // A password field's value is never read back: AppKit answers "" whatever it holds, so the check failed a
-            // write that had worked and invited sending it again.
-            if !isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
-                try verifySetValueReadBack(requested: value, elementIndex: elementIndex, read: {
-                    // Direct AX reads: never verify against a cached snapshot value.
-                    var actual: CFTypeRef?
-                    return AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &actual) == .success ? actual : nil
-                }, validate: { try requireUsableComputerUseSession() })
-            }
-        } catch {
-            settleVisualCursor(at: cursorTarget)
-            throw error
+        try requireUsableComputerUseSession()
+        let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+        guard result == .success else {
+            throw ComputerUseError.message("AXUIElementSetAttributeValue failed with \(result.rawValue)")
         }
 
-        settleVisualCursor(at: cursorTarget)
-        return try actionResult(for: query)
+        try requireUsableComputerUseSession()
+        // A password field's value is never read back: AppKit answers "" whatever it holds, so the check failed a
+        // write that had worked and invited sending it again.
+        if !isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
+            try verifySetValueReadBack(requested: value, elementIndex: elementIndex, read: {
+                // Direct AX reads: never verify against a cached snapshot value.
+                var actual: CFTypeRef?
+                return AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &actual) == .success ? actual : nil
+            }, validate: { try requireUsableComputerUseSession() })
+        }
+        return .text("ok")
     }
 
     public func selectText(
@@ -1374,32 +1058,6 @@ public final class ComputerUseService {
     ) throws -> ToolCallResult {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
-
-        if snapshot.mode == .fixture {
-            guard let identifier = record.identifier, identifier == "fixture-input",
-                  let state = try FixtureBridge.readState(),
-                  let value = state.elements.first(where: { $0.identifier == identifier })?.value else {
-                throw ComputerUseError.invalidArguments("fixture select_text requires a readable input element")
-            }
-            let target = try resolveTextSelection(value: value, text: text, prefix: prefix, suffix: suffix,
-                                                 selection: selection, elementIndex: elementIndex)
-            let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
-            moveVisualCursor(to: cursorTarget)
-            defer { settleVisualCursor(at: cursorTarget) }
-            try FixtureBridge.post(FixtureCommand(kind: "select_text", identifier: identifier, value: text,
-                                                 selection: selection.rawValue, prefix: prefix, suffix: suffix))
-            let deadline = Date().addingTimeInterval(1)
-            while Date().isBefore(deadline) {
-                if let applied = try FixtureBridge.readState(), applied.focusedIdentifier == identifier,
-                   applied.selectedRangeLocation == target.location, applied.selectedRangeLength == target.length,
-                   let current = applied.elements.first(where: { $0.identifier == identifier })?.value,
-                   current.utf16.elementsEqual(value.utf16) {
-                    return try actionResult(for: query, recoveryPolicy: .readOnly)
-                }
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-            throw ComputerUseError.message("select_text could not verify fixture selection")
-        }
 
         try requireUsableComputerUseSession()
         guard let element = record.element else {
@@ -1415,9 +1073,6 @@ public final class ComputerUseService {
               settable.boolValue else {
             throw ComputerUseError.message("element \(elementIndex) does not support setting an accessibility text range")
         }
-        let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
-        moveVisualCursor(to: cursorTarget)
-        defer { settleVisualCursor(at: cursorTarget) }
         try applyVerifiedTextSelection(
             target: target, originalValue: value,
             validate: { try requireUsableComputerUseSession() },
@@ -1425,7 +1080,7 @@ public final class ComputerUseService {
             writeRange: { try AccessibilityTextSelection.writeRange($0, to: element) },
             readRange: { AccessibilityTextSelection.readRange(of: element) }
         )
-        return try actionResult(for: query, recoveryPolicy: .readOnly)
+        return .text("ok")
     }
 
     private func resolveTextSelection(value: String, text: String, prefix: String?, suffix: String?,
@@ -1481,7 +1136,6 @@ public final class ComputerUseService {
             targetWindowID: context.windowID,
             targetWindowLayer: context.windowLayer,
             screenshotData: nil,
-            mode: .accessibility,
             treeLines: [],
             focusedSummary: nil,
             focusedElement: context.focusedElement,
@@ -1540,13 +1194,11 @@ public final class ComputerUseService {
             if let target = windowTargets[snapshot.app.pid], target != snapshot.targetWindowID {
                 return try refreshSnapshot(for: query)
             }
-            if snapshot.mode != .fixture {
-                do {
-                    try requireUsableComputerUseSession()
-                } catch {
-                    snapshotsByApp.removeAll()
-                    throw error
-                }
+            do {
+                try requireUsableComputerUseSession()
+            } catch {
+                snapshotsByApp.removeAll()
+                throw error
             }
             return snapshot
         }
@@ -1762,7 +1414,6 @@ public final class ComputerUseService {
         guard try clickAttributeWasSet(result, attribute: kAXSelectedChildrenAttribute) else {
             return false
         }
-        pauseBeforeReadBack(0.15)
         return true
     }
 
@@ -1887,7 +1538,6 @@ public final class ComputerUseService {
         if preferContainingWebRowAXClick,
            try performContainingWebRowClick(for: record, snapshot: snapshot, button: button, clickCount: clickCount)
         {
-            pauseBeforeReadBack(0.15)
             return true
         }
 
@@ -1899,14 +1549,12 @@ public final class ComputerUseService {
         if !preferContainingWebRowAXClick && !windowIndexClick {
             if try performPreferredClick(on: record, button: button, clickCount: clickCount) {
                 debugClickDecision("handled by preferred target \(clickDebugDescription(record))")
-                pauseBeforeReadBack(0.15)
                 return true
             }
 
             for candidate in descendantClickCandidates(for: record, snapshot: snapshot) where isAtTarget(candidate) {
                 if try performPreferredClick(on: candidate, button: button, clickCount: clickCount) {
                     debugClickDecision("handled by descendant \(clickDebugDescription(candidate))")
-                    pauseBeforeReadBack(0.15)
                     return true
                 }
             }
@@ -1921,7 +1569,6 @@ public final class ComputerUseService {
                        try performPreferredClick(on: hitRecord, button: button, clickCount: clickCount)
                     {
                         debugClickDecision("handled by hit record \(clickDebugDescription(hitRecord))")
-                        pauseBeforeReadBack(0.15)
                         return true
                     }
 
@@ -1936,7 +1583,6 @@ public final class ComputerUseService {
                         ) where isAtTarget(candidate) {
                             if try performPreferredClick(on: candidate, button: button, clickCount: clickCount) {
                                 debugClickDecision("handled by hit descendant \(clickDebugDescription(candidate))")
-                                pauseBeforeReadBack(0.15)
                                 return true
                             }
                         }
@@ -1957,7 +1603,6 @@ public final class ComputerUseService {
 
         if try activateClickTarget(element: element, availableActions: record.rawActions) {
             debugClickDecision("handled by activation fallback \(clickDebugDescription(record))")
-            pauseBeforeReadBack(0.15)
             return true
         }
 
@@ -2642,82 +2287,6 @@ public final class ComputerUseService {
         return CGPoint(x: windowBounds.minX + point.x, y: windowBounds.minY + point.y)
     }
 
-    private func fixtureIdentifier(at point: CGPoint, snapshot: AppSnapshot) throws -> String {
-        let candidates = snapshot.elements.values
-            .filter { $0.identifier != nil && ($0.localFrame?.contains(point) ?? false) }
-            .sorted { lhs, rhs in
-                let lhsArea = (lhs.localFrame?.width ?? 0) * (lhs.localFrame?.height ?? 0)
-                let rhsArea = (rhs.localFrame?.width ?? 0) * (rhs.localFrame?.height ?? 0)
-                return lhsArea < rhsArea
-            }
-
-        guard let identifier = candidates.first?.identifier else {
-            throw ComputerUseError.invalidArguments("No fixture element contains coordinate (\(Int(point.x)), \(Int(point.y)))")
-        }
-
-        return identifier
-    }
-
-    private func visualCursorTarget(for record: ElementRecord, snapshot: AppSnapshot) -> VisualCursorTarget? {
-        // The accessibility element is the overlay's only immediate source of
-        // truth for the window frame: the window list can keep reporting the
-        // pre-move origin for about a second. Queued like the cursor actions, see
-        // `makeCursorWindowAnchor`.
-        let windowID = snapshot.targetWindowID
-        nonisolated(unsafe) let element = snapshot.windowElement
-        VisualCursorSupport.performOnMain {
-            CursorWindowFrameTracker.register(windowID: windowID, element: element)
-        }
-
-        return makeVisualCursorTarget(
-            localFrame: record.localFrame,
-            windowBounds: snapshot.windowBounds,
-            targetWindowID: snapshot.targetWindowID,
-            targetWindowLayer: snapshot.targetWindowLayer
-        )
-    }
-
-    private func fixtureVisualCursorTarget(identifier: String, snapshot: AppSnapshot) -> VisualCursorTarget? {
-        let record = snapshot.elements.values.first { $0.identifier == identifier }
-        return record.flatMap { visualCursorTarget(for: $0, snapshot: snapshot) }
-    }
-
-    private func moveVisualCursor(to target: VisualCursorTarget?) {
-        guard let target else {
-            return
-        }
-
-        VisualCursorSupport.performOnMain {
-            SoftwareCursorOverlay.moveCursor(to: target.point, in: target.window, anchor: target.anchor)
-        }
-    }
-
-    private func settleVisualCursor(at target: VisualCursorTarget?) {
-        guard let target else {
-            return
-        }
-
-        VisualCursorSupport.performOnMain {
-            SoftwareCursorOverlay.settle(at: target.point, in: target.window, anchor: target.anchor)
-        }
-    }
-
-    private func pulseVisualCursor(at target: VisualCursorTarget?, clickCount: Int, mouseButton: MouseButtonKind) {
-        guard let target else {
-            return
-        }
-
-        VisualCursorSupport.performOnMain {
-            SoftwareCursorOverlay.pulseClick(
-                at: target.point,
-                clickCount: clickCount,
-                mouseButton: mouseButton,
-                in: target.window,
-                anchor: target.anchor
-            )
-        }
-    }
-
     private func debugInputFallback(tool: String, targetDescription: String, snapshot: AppSnapshot) {
         guard inputFallbackDebugEnabled(environment: ProcessInfo.processInfo.environment) else {
             return
@@ -2760,7 +2329,7 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
-        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
+        let eventPoint = point
 
         if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
             debugInputFallback(
@@ -2782,8 +2351,8 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws -> DragDeliveryPath {
-        let eventStart = inputEventPoint(fromScreenStatePoint: start)
-        let eventEnd = inputEventPoint(fromScreenStatePoint: end)
+        let eventStart = start
+        let eventEnd = end
         let path = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)
 
         switch path {
@@ -2809,7 +2378,7 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
-        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
+        let eventPoint = point
 
         if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
             debugInputFallback(
@@ -2848,7 +2417,7 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
-        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
+        let eventPoint = point
 
         switch method {
         case .appPost:

@@ -45,11 +45,6 @@ final class ElementRecord {
     }
 }
 
-enum SnapshotMode {
-    case accessibility
-    case fixture
-}
-
 enum SnapshotRecoveryPolicy: Equatable {
     case allowActivation
     case readOnly
@@ -142,12 +137,11 @@ public struct AppSnapshot {
         guard let data = screenshotData, data.starts(with: [0x89, 0x50, 0x4e, 0x47]) else { return nil }
         return data
     }
-    let mode: SnapshotMode
     let treeLines: [String]
     let focusedSummary: String?
     let focusedElement: AXUIElement?
     let selectedText: String?
-    /// The AX window the tree was rendered from (nil for fixture snapshots).
+    /// The AX window the tree was rendered from.
     let windowElement: AXUIElement?
 
     let elements: [Int: ElementRecord]
@@ -166,7 +160,7 @@ public struct AppSnapshot {
 
         lines.append("App=\(appReference) (pid \(app.pid))")
         lines.append("Window: \(quoted(displayTitle)), App: \(app.name).")
-        if let targetWindowID, mode != .fixture {
+        if let targetWindowID {
             var line = "window_id=\(targetWindowID)"
             if !otherWindows.isEmpty { line += "; other windows: " + otherWindows.joined(separator: ", ") }
             lines.append(line)
@@ -203,10 +197,6 @@ enum SnapshotBuilder {
         window target: WindowTarget = .none
     ) throws -> AppSnapshot {
         try observation.validate()
-        if app.name == FixtureBridge.appName, let fixtureState = try FixtureBridge.readState() {
-            return buildFixtureSnapshot(app: app, state: fixtureState, observation: observation)
-        }
-
         try requireUsableComputerUseSession()
         let recoveryPolicy: SnapshotRecoveryPolicy = BackgroundPolicy.current.allowActivation ? recoveryPolicy : .readOnly
 
@@ -300,7 +290,7 @@ enum SnapshotBuilder {
         guard observation.includeAX else {
             return AppSnapshot(app: app, windowTitle: windowTitle, windowBounds: windowBounds,
                                targetWindowID: windowCapture.windowID, targetWindowLayer: windowCapture.layer,
-                               screenshotData: screenshotData, mode: .accessibility, treeLines: [],
+                               screenshotData: screenshotData, treeLines: [],
                                focusedSummary: nil, focusedElement: nil, selectedText: nil,
                                windowElement: rootElement, elements: [:], screenshotNote: screenshot.note,
                                observation: observation)
@@ -363,7 +353,6 @@ enum SnapshotBuilder {
             targetWindowID: windowCapture.windowID,
             targetWindowLayer: windowCapture.layer,
             screenshotData: screenshotData,
-            mode: .accessibility,
             treeLines: treeLines,
             focusedSummary: renderer.focusedSummary,
             focusedElement: focusedElement,
@@ -484,56 +473,6 @@ enum SnapshotBuilder {
 
         return copyElement(appElement, attribute: kAXFocusedUIElementAttribute)
     }
-
-    static func buildFixtureSnapshot(app: RunningAppDescriptor, state: FixtureAppState,
-                                     observation: SnapshotObservationOptions = .defaults) -> AppSnapshot {
-        var lines: [String] = []
-
-        var records: [Int: ElementRecord] = [:]
-        let focusedIdentifier = state.focusedIdentifier
-        var focusedSummary: String?
-
-        for element in (observation.includeAX ? state.elements.sorted(by: { $0.index < $1.index }) : []) {
-            let titleSegment = element.title.map { " \($0)" } ?? ""
-            let valueSegment = element.value.map { " Value: \($0)" } ?? ""
-            let actionsSegment = element.actions.isEmpty ? "" : " Secondary Actions: \(element.actions.joined(separator: ", "))"
-            let focusSegment = focusedIdentifier == element.identifier ? " (focused)" : ""
-            lines.append("\(String(repeating: "    ", count: element.index == 0 ? 0 : 1))\(element.index) \(element.role)\(titleSegment)\(focusSegment) ID: \(element.identifier)\(valueSegment)\(actionsSegment) Frame: \(element.frame.cgRect.renderedLocalFrame)")
-
-            let record = ElementRecord(
-                index: element.index,
-                identifier: element.identifier,
-                element: nil,
-                localFrame: element.frame.cgRect,
-                role: element.role,
-                rawActions: element.actions,
-                prettyActions: element.actions
-            )
-            records[element.index] = record
-
-            if focusedIdentifier == element.identifier {
-                focusedSummary = "\(element.index) \(element.role)"
-            }
-        }
-
-        return AppSnapshot(
-            app: app,
-            windowTitle: state.windowTitle,
-            windowBounds: state.windowBounds.cgRect,
-            targetWindowID: nil,
-            targetWindowLayer: nil,
-            screenshotData: nil,
-            mode: .fixture,
-            treeLines: lines,
-            focusedSummary: focusedSummary,
-            focusedElement: nil,
-            selectedText: observation.includeAX ? state.selectedText : nil,
-            windowElement: nil,
-            elements: records,
-            screenshotNote: observation.includeScreenshot ? nil : SnapshotObservationOptions.screenshotOmittedNote,
-            observation: observation
-        )
-    }
 }
 
 /// A sheet (an open/save panel, a "Leave site?" prompt) is the app's focused
@@ -648,7 +587,6 @@ private struct WindowCapture {
         WindowCaptureGeometry.capture(
             bounds: bounds, displayBounds: WindowCaptureGeometry.activeDisplayBounds(),
             hardware: {
-                guard !LockedUseActionScope.requiresScreenCaptureKit else { return nil }
                 return TimingLog.measure("snapshot.capture_hw") { SkyLightSPI.shared.hardwareCaptureWindow(windowID) }
             },
             fullWindow: {
@@ -774,7 +712,6 @@ func encodeScreenshot(for image: CGImage, config: ImageCaptureConfig) -> Screens
     func encode(_ image: CGImage) -> Data? {
         switch config.format {
         case "png": return pngData(for: image)
-        case "webp": return losslessWebPData(for: image)
         case "jpg", "jpeg": return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: config.jpegQuality])
         default: return nil
         }
@@ -2448,10 +2385,6 @@ extension SnapshotBuilder {
     /// capture, so it never redirects input or steals focus. `windowID` selects a
     /// specific window; otherwise the app's current focused window is used.
     static func resolveTargetWindow(for app: RunningAppDescriptor, windowID: CGWindowID? = nil) throws -> TargetedAX.WindowContext {
-        if app.name == FixtureBridge.appName {
-            throw ComputerUseError.message("targeted lookup is not supported for fixture apps")
-        }
-
         guard PermissionDiagnostics.current().accessibilityTrusted else {
             throw ComputerUseError.permissionDenied("Accessibility permission is required. Run `open-computer-use doctor` and grant access to Open Computer Use.")
         }

@@ -193,8 +193,6 @@ private final class MacOSAppAgentRuntime: NSObject, NSApplicationDelegate {
             object: nil,
             queue: nil
         ) { _ in
-            // Invalidate animations before waiting for main-actor cleanup.
-            resetOpenComputerUseVisualCursor()
             Task { @MainActor in
                 resetOpenComputerUseBackgroundWindowState()
             }
@@ -312,12 +310,9 @@ private final class AppAgentSocketListener: @unchecked Sendable {
 private final class AppAgentConnection: @unchecked Sendable {
     private let fileDescriptor: Int32
     private let server = StdioMCPServer()
-    private let lockedUse: LockedUseConnection
-    private var keychainProbe: LockedUseKeychainProbe?
 
     init(fileDescriptor: Int32) {
         self.fileDescriptor = fileDescriptor
-        lockedUse = LockedUseConnection(clientSocket: fileDescriptor)
     }
 
     func run() {
@@ -325,24 +320,7 @@ private final class AppAgentConnection: @unchecked Sendable {
             close(fileDescriptor)
             return
         }
-        let monitorQueue = DispatchQueue(label: "ocu.client-disconnect")
-        let monitor = DispatchSource.makeTimerSource(queue: monitorQueue)
-        // Polls only while a request runs (rescheduled below): between requests the blocking
-        // read sees the hang-up itself, and an idle client cost 10 wakeups a second.
-        monitor.schedule(deadline: .distantFuture)
-        monitor.setEventHandler { [self] in
-            var byte: UInt8 = 0
-            let count = recv(fileDescriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
-            if count == 0 || count < 0 && ![EAGAIN, EWOULDBLOCK, EINTR].contains(errno) {
-                lockedUse.end(disconnecting: true)
-                monitor.cancel()
-            }
-        }
-        monitor.resume()
         defer {
-            monitor.cancel(); monitorQueue.sync {}
-            lockedUse.end(disconnecting: true)
-            if let probe = keychainProbe { keychainProbe = nil; LockedUseDeferredCleanup.shared.retainIfNeeded(probe) }
             server.endSession()
             fclose(file)
         }
@@ -350,12 +328,7 @@ private final class AppAgentConnection: @unchecked Sendable {
         while let line = readAgentLine(file) {
             // A pool per request: this thread's own drains only when the client disconnects.
             autoreleasepool {
-                monitor.schedule(deadline: .now(), repeating: .milliseconds(100))
-                let response = handle(requestLine: line)
-                writeAgentLine(response, to: file)
-                // A slow reader can also block the response write. Keep disconnect
-                // monitoring active until the whole exchange has finished.
-                monitor.schedule(deadline: .distantFuture)
+                writeAgentLine(handle(requestLine: line), to: file)
             }
         }
     }
@@ -385,74 +358,8 @@ private final class AppAgentConnection: @unchecked Sendable {
             case "mcp":
                 let line = request["line"] as? String ?? ""
                 let environment = request["environment"] as? [String: String] ?? [:]
-                let response: String? = try AppAgentEnvironment.withOverrides(environment) {
-                    let payload = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
-                    if payload?["method"] as? String == "notifications/turn-ended" { lockedUse.end() }
-                    if let method = payload?["method"] as? String, method.hasPrefix("ocu/locked-use/keychain/") || ["ocu/locked-use/validate", "ocu/locked-use/validate-unlocked", "ocu/locked-use/validate-recovery", "ocu/locked-use/validate-unlock", "ocu/locked-use/ready", "ocu/locked-use/protection-released"].contains(method) {
-                        var passed = false
-                        switch method {
-                        case "ocu/locked-use/ready":
-                            passed = try lockedUse.observeManualUnlock()
-                        case "ocu/locked-use/protection-released":
-                            passed = try lockedUse.protectionReleased()
-                        case "ocu/locked-use/validate-recovery":
-                            passed = try lockedUse.validateRecovery()
-                        case "ocu/locked-use/validate-unlock":
-                            guard LockedUseSession.current().state == .locked else {
-                                throw ComputerUseError.stateUnavailable("Begin unlock validation in a locked session")
-                            }
-                            // acquire() returns only after Root has observed
-                            // the original session unlocked with fresh guards.
-                            // No application, input, capture or Keychain access.
-                            try lockedUse.perform {
-                                guard LockedUseSession.current().state == .unlocked else {
-                                    throw ComputerUseError.stateUnavailable("Protected session did not remain unlocked")
-                                }
-                            }
-                            passed = true
-                        case "ocu/locked-use/keychain/prepare", "ocu/locked-use/keychain/prepare-legacy":
-                            guard LockedUseSession.current().state == .unlocked, keychainProbe == nil else { throw ComputerUseError.stateUnavailable("Prepare validation items in a normally unlocked session.") }
-                            keychainProbe = try LockedUseKeychainProbe(includeDataProtection: method != "ocu/locked-use/keychain/prepare-legacy"); passed = true
-                        case "ocu/locked-use/keychain/verify":
-                            guard let probe = keychainProbe else { throw ComputerUseError.stateUnavailable("Prepare validation items first.") }
-                            try lockedUse.perform { try probe.verify() }; passed = true
-                        case "ocu/locked-use/validate-unlocked":
-                            guard LockedUseSession.current().state == .unlocked, let probe = keychainProbe else {
-                                throw ComputerUseError.stateUnavailable("Unshielded native fixture preflight requires a normally unlocked session.")
-                            }
-                            try lockedUse.perform { try LockedUseNativeValidation.run(probe: probe) }
-                            passed = true
-                        case "ocu/locked-use/validate":
-                            guard LockedUseSession.current().state == .locked, let probe = keychainProbe else {
-                                throw ComputerUseError.stateUnavailable("Begin fixed native validation from a locked session with prepared isolated Keychain items.")
-                            }
-                            try lockedUse.perform {
-                                try LockedUseNativeValidation.run(probe: probe)
-                                if probe.includesDataProtection { try lockedUse.recordValidation() }
-                            }
-                            passed = true
-                        case "ocu/locked-use/keychain/verify-manual":
-                            guard LockedUseSession.current().state == .unlocked, let probe = keychainProbe else {
-                                throw ComputerUseError.stateUnavailable("Unlock normally before the final isolated Keychain check.")
-                            }
-                            try probe.verify()
-                            if probe.includesDataProtection { try lockedUse.recordValidation(manual: true) }
-                            passed = true
-                        case "ocu/locked-use/keychain/cleanup":
-                            passed = keychainProbe?.cleanup() ?? true
-                            if passed { keychainProbe = nil }
-                        default: throw ComputerUseError.message("Unknown Keychain validation operation.")
-                        }
-                        let result: [String: Any] = ["jsonrpc": "2.0", "id": payload?["id"] ?? NSNull(), "result": ["passed": passed, "existingItemsRead": false, "dataProtectionIncluded": keychainProbe?.includesDataProtection ?? false]]
-                        return String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
-                    }
-                    let parameters = payload?["params"] as? [String: Any]
-                    if payload?["method"] as? String == "tools/call",
-                       let name = parameters?["name"] as? String,
-                       name != "list_apps", ToolDefinitions.all.contains(where: { $0.name == name }) {
-                        return try lockedUse.perform { server.handle(line: line) }
-                    }
-                    return server.handle(line: line)
+                let response: String? = AppAgentEnvironment.withOverrides(environment) {
+                    server.handle(line: line)
                 }
                 if let response {
                     return ["response": response]
@@ -461,13 +368,8 @@ private final class AppAgentConnection: @unchecked Sendable {
             case "cli":
                 let arguments = request["arguments"] as? [String] ?? []
                 let environment = request["environment"] as? [String: String] ?? [:]
-                let response = try AppAgentEnvironment.withOverrides(environment) {
-                    let command = try parseOpenComputerUseCLI(arguments: arguments)
-                    switch command {
-                    case .snapshot, .call:
-                        return try lockedUse.perform { runCLI(arguments: arguments) }
-                    default: return runCLI(arguments: arguments)
-                    }
+                let response = AppAgentEnvironment.withOverrides(environment) {
+                    runCLI(arguments: arguments)
                 }
                 return [
                     "stdout": response.stdout,
@@ -522,12 +424,8 @@ private final class AppAgentConnection: @unchecked Sendable {
                         PermissionOnboardingApp.present()
                     }
                 }
-                let text = try json ? permissions.jsonText() : permissions.summary + "\n" + LockedUseDiagnostics.current().summary
+                let text = try json ? permissions.jsonText() : permissions.summary
                 return CLIProxyResponse(stdout: text + "\n", stderr: "", exitCode: EXIT_SUCCESS)
-
-            case let .lockedUseStatus(json):
-                let diagnostics = LockedUseDiagnostics.current()
-                return CLIProxyResponse(stdout: (try json ? diagnostics.jsonText() : diagnostics.summary) + "\n", stderr: "", exitCode: EXIT_SUCCESS)
 
             case .listApps:
                 let service = ComputerUseService()

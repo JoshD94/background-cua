@@ -56,7 +56,6 @@ enum AppDiscovery {
     private static let lastUsedDateRankingAttribute = "kMDItemLastUsedDate_Ranking"
     private static let useCountAttribute = "kMDItemUseCount"
     private static let maxRecentNonRunningApps = 10
-    private static let fixtureListBundleIdentifier = "dev.opencodex.opencomputeruse.fixture"
     private static let standardApplicationSearchRoots: [URL] = [
         URL(fileURLWithPath: "/Applications", isDirectory: true),
         URL(fileURLWithPath: "/System/Applications", isDirectory: true),
@@ -276,15 +275,8 @@ enum AppDiscovery {
     }
 
     private static func listedBundleIdentifier(for descriptor: RunningAppDescriptor) -> String? {
-        if let bundleIdentifier = descriptor.bundleIdentifier, !bundleIdentifier.isEmpty {
-            return bundleIdentifier
-        }
-
-        guard descriptor.name == FixtureBridge.appName else {
-            return nil
-        }
-
-        return fixtureListBundleIdentifier
+        guard let bundleIdentifier = descriptor.bundleIdentifier, !bundleIdentifier.isEmpty else { return nil }
+        return bundleIdentifier
     }
 
     static func compareListedApps(_ lhs: ListedAppDescriptor, _ rhs: ListedAppDescriptor) -> Bool {
@@ -443,11 +435,7 @@ enum AppDiscovery {
     }
 
     private static func isUserFacingListApp(_ app: NSRunningApplication) -> Bool {
-        if appName(app) == FixtureBridge.appName {
-            return true
-        }
-
-        return app.activationPolicy == .regular
+        app.activationPolicy == .regular
     }
 
     private static func bundleDisplayName(_ bundle: Bundle?) -> String? {

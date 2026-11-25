@@ -82,11 +82,11 @@ struct ImageCaptureConfig: Equatable {
             return value
         }
         if let value = image["format"] {
-            if let value = value as? String, ["png", "jpg", "jpeg", "webp"].contains(value) { result.format = value == "jpeg" ? "jpg" : value }
+            if let value = value as? String, ["png", "jpg", "jpeg"].contains(value) { result.format = value == "jpeg" ? "jpg" : value }
             else { warning("Invalid image.format; using png") }
         }
         if let value = environment["OPEN_COMPUTER_USE_IMAGE_FORMAT"] {
-            if ["png", "jpg", "jpeg", "webp"].contains(value) { result.format = value == "jpeg" ? "jpg" : value }
+            if ["png", "jpg", "jpeg"].contains(value) { result.format = value == "jpeg" ? "jpg" : value }
             else { warning("Invalid OPEN_COMPUTER_USE_IMAGE_FORMAT; using file/default") }
         }
         result.jpegQuality = number("jpegQuality", "OPEN_COMPUTER_USE_IMAGE_JPEG_QUALITY", 0.8, min: 0, max: 1)

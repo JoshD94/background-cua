@@ -371,7 +371,7 @@ extension AgentCapture {
                 description: "Capture one window as an image without activating, raising or focusing it; works for covered windows and other Spaces.",
                 annotations: ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false],
                 inputSchema: schema([
-                    "format": ["type": "string", "enum": ["jpg", "png", "webp"], "description": "Default jpg"],
+                    "format": ["type": "string", "enum": ["jpg", "png"], "description": "Default jpg"],
                     "quality": ["type": "number", "minimum": 0.1, "maximum": 1, "description": "JPEG quality, default 0.75"],
                     "max_edge": ["type": "integer", "minimum": 64, "maximum": 8192, "description": "Longest side in pixels, default 1280"],
                 ])),

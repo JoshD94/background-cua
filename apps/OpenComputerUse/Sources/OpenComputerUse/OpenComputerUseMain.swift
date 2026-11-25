@@ -38,30 +38,15 @@ enum OpenComputerUseMain {
         }
 
         switch command {
-        case .lockedUseManagement:
-            _ = try LockedUseSettings.handle(arguments: arguments)
         case .mcp:
             let service = ComputerUseService()
-            let server = StdioMCPServer(service: service)
-            if VisualCursorSupport.isEnabled {
-                try MainActor.assumeIsolated {
-                    try MCPAppRuntime.run(server: server)
-                }
-            } else {
-                try server.run()
-            }
+            try StdioMCPServer(service: service).run()
         case let .doctor(json):
             let permissions = PermissionDiagnostics.current()
             print(try json ? permissions.jsonText() : permissions.summary)
-            if !json {
-                print(LockedUseDiagnostics.current().summary)
-            }
             if !json && !permissions.missingPermissions.isEmpty {
                 PermissionOnboardingApp.launch()
             }
-        case let .lockedUseStatus(json):
-            let diagnostics = LockedUseDiagnostics.current()
-            print(try json ? diagnostics.jsonText() : diagnostics.summary)
         case .listApps:
             let service = ComputerUseService()
             print(service.listApps().primaryText ?? "")
@@ -69,8 +54,6 @@ enum OpenComputerUseMain {
             let service = ComputerUseService()
             print(try service.getAppState(app: app, textLimit: textLimit, treeLimits: treeLimits, observation: observation).textContent)
         case let .call(invocation):
-            // No NSApplication here, so no drawn cursor: it would vanish with this
-            // process, and playing it inline held every click for its glide.
             let output = try runOpenComputerUseCall(invocation)
             print(try output.jsonText())
             if output.hasToolError {

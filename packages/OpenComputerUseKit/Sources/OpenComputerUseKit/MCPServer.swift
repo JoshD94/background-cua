@@ -135,7 +135,6 @@ public final class StdioMCPServer {
     /// instead of the stdio `run()` loop.
     public func endSession() {
         service.clearQueryIndexes()
-        VisualCursorSupport.resetOnMain()
         backgroundStateReset()
     }
 

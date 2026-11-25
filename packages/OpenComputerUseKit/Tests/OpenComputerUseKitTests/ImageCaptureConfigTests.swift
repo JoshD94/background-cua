@@ -79,7 +79,7 @@ final class ImageCaptureConfigTests: XCTestCase {
         context.setFillColor(NSColor.blue.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: 800, height: 600))
         let image = try XCTUnwrap(context.makeImage())
-        for format in ["png", "jpg", "webp"] {
+        for format in ["png", "jpg"] {
             let config = ImageCaptureConfig.resolve(image: ["format": format, "maxLongEdgePixels": 80, "maxBytes": 1, "byteBudgetMinScale": 0.01, "minScale": 0.01], environment: ["OPEN_COMPUTER_USE_IMAGE_MAX_BYTES": "1", "OPEN_COMPUTER_USE_IMAGE_MIN_SCALE": "0.01"])
             let data = try XCTUnwrap(boundedScreenshotData(for: image, config: config))
             let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))

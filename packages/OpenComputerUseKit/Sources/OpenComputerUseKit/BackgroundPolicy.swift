@@ -10,7 +10,7 @@ struct BackgroundPolicy: Equatable {
     static let allowedAppsKey = "OPEN_COMPUTER_USE_ALLOWED_APPS"
     static let environmentKeys: Set<String> = [
         allowActivationKey, allowAppLaunchKey, focusGuardKey, refuseSecurePromptsKey,
-        blockedAppsKey, allowedAppsKey, "OPEN_COMPUTER_USE_VISUAL_CURSOR",
+        blockedAppsKey, allowedAppsKey,
     ]
 
     var allowActivation = false
@@ -53,14 +53,6 @@ struct BackgroundPolicy: Equatable {
         policy.blockedApps = list(blockedAppsKey, "blocked")
         policy.allowedApps = list(allowedAppsKey, "allowed")
         return policy
-    }
-
-    static func visualCursorDefault(document: [String: Any]) -> Bool {
-        let section = document["background"] as? [String: Any] ?? [:]
-        if let number = section["visualCursor"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-            return number.boolValue
-        }
-        return false
     }
 }
 
