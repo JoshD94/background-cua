@@ -269,7 +269,7 @@ export function createCua({ rpc, output, documentation }) {
 
   async function tabStatus(tabId) {
     if (caps.status === false) return null;
-    try { const st = await obu("tabStatus", { tabId }); caps.status = true; return st; }
+    try { const st = await obu("tabStatus", { tabId }, 5000); caps.status = true; return st; }
     catch (error) { if (noHandler(error)) { caps.status = false; return null; } throw error; }
   }
 
@@ -280,8 +280,15 @@ export function createCua({ rpc, output, documentation }) {
     let lastText = null;
     let lastUrl = null;
     let settleNext = false;
-    const quiet = (action, selector, value, extra = {}) => obu("quietAction", { tabId, action, selector, value, ...extra });
-    const snapshot = (limit = 300) => quiet("snapshot", null, null, { limit });
+    const quiet = (action, selector, value, extra = {}) => obu("quietAction", { tabId, action, selector, value, ...extra }, 12_000);
+    const snapshot = async (limit = 300) => {
+      try { return await quiet("snapshot", null, null, { limit }); }
+      catch (error) {
+        if (!/error page/i.test(String(error?.message))) throw error;
+        const st = await tabStatus(tabId).catch(() => null);
+        return { url: st?.url ?? info.url ?? "", title: st?.title ?? "", visibility: "hidden", readyState: "complete", elements: [], text: "(browser error page: the site did not load)" };
+      }
+    };
     async function resolve(target, purpose) {
       if (Number.isSafeInteger(target) && target >= 0) return { index: target };
       if (isTarget(target)) return pickElement((await snapshot(2000)).elements ?? [], target, purpose);
@@ -510,7 +517,8 @@ export function createCua({ rpc, output, documentation }) {
             const timeoutMs = options.timeoutMs ?? 15_000;
             const result = await obu("navigate", { tabId, url, timeoutMs }, timeoutMs + 3000);
             caps.navigate = true;
-            return result?.loaded === false ? `still loading after ${timeoutMs} ms` : "ok";
+            if (result?.loaded === false) { write(`(tab ${tabId} still loading after ${timeoutMs} ms)`, "cua.state"); return "loading"; }
+            return "ok";
           } catch (error) {
             if (!noHandler(error)) throw error;
             caps.navigate = false;
@@ -622,7 +630,10 @@ export function createCua({ rpc, output, documentation }) {
         const created = await obu("createTab", { url, wait: true, timeoutMs }, timeoutMs + 3000);
         binding = tabBinding(created);
         if (created.loaded === undefined) { caps.createWithUrl = false; await binding.goto(url, options); }
-        else caps.createWithUrl = true;
+        else {
+          caps.createWithUrl = true;
+          if (created.loaded === false) write(`(tab ${created.id} still loading after ${timeoutMs} ms)`, "cua.state");
+        }
       } else {
         binding = tabBinding(await obu("createTab", {}));
         if (url) await binding.goto(url, options);
