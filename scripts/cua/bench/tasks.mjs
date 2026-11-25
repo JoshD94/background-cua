@@ -66,7 +66,13 @@ const mcp = spawn(CUA, [], { stdio: ["pipe", "pipe", "inherit"] });
 const waiting = new Map();
 readline.createInterface({ input: mcp.stdout }).on("line", line => { const m = JSON.parse(line); waiting.get(m.id)?.(m); waiting.delete(m.id); });
 let nextId = 1;
-const rpc = (method, params) => new Promise(resolve => { const id = nextId++; waiting.set(id, resolve); mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); });
+const rpc = (method, params) => new Promise((resolve, reject) => {
+  const id = nextId++;
+  const timer = setTimeout(() => { waiting.delete(id); reject(new Error(`${method} got no reply in 150 s`)); }, 150_000);
+  waiting.set(id, message => { clearTimeout(timer); resolve(message); });
+  mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+});
+mcp.on("exit", code => { if (!cleaned) { console.error(`cua-mcp exited (${code}) mid-bench`); for (const fn of waiting.values()) fn({ result: { isError: true, content: [{ type: "text", text: "cua-mcp exited" }] } }); waiting.clear(); } });
 async function call(code) {
   const t = Date.now();
   const reply = await rpc("tools/call", { name: "cua", arguments: { code, timeout_ms: 90_000 } });
@@ -101,11 +107,11 @@ const before = {
   open_shot: [() => `var tab = await cua.createTab(${j(U.article)}, { initialState: false }); await tab.screenshot({ maxEdge: 800 })`],
   click_text: [() => `var tab = await cua.createTab(${j(U.article)})`, prev => `await tab.click(${indexOf(prev, '"Show details"')})`],
   login: [() => `var tab = await cua.createTab(${j(U.login)})`,
-    prev => `await tab.fillCredential(${indexOf(prev, '"Email"')}, { field: "username" }); await tab.fillCredential(${indexOf(prev, '"Password"')}, { field: "password" }); await tab.click(${indexOf(prev, 'button "Sign in"')})`,
+    prev => `await tab.fillCredential(${indexOf(prev, '"Email"')}, { field: "username", item: ${j(item)} }); await tab.fillCredential(${indexOf(prev, '"Password"')}, { field: "password", item: ${j(item)} }); await tab.click(${indexOf(prev, 'button "Sign in"')})`,
     prev => prev.includes("Welcome back") ? null : `await tab.getAXState()`],
   login_2step: [() => `var tab = await cua.createTab(${j(U.login2)})`,
-    prev => `await tab.fillCredential(${indexOf(prev, '"Email"')}, { field: "username" }); await tab.click(${indexOf(prev, '"Next"')})`,
-    prev => `await tab.fillCredential(${indexOf(prev, '(password')}, { field: "password" }); await tab.click(${indexOf(prev, 'button "Sign in"')})`,
+    prev => `await tab.fillCredential(${indexOf(prev, '"Email"')}, { field: "username", item: ${j(item)} }); await tab.click(${indexOf(prev, '"Next"')})`,
+    prev => `await tab.fillCredential(${indexOf(prev, '(password')}, { field: "password", item: ${j(item)} }); await tab.click(${indexOf(prev, 'button "Sign in"')})`,
     prev => prev.includes("Welcome back") ? null : `await tab.getAXState()`],
   read_text: [() => `var tab = await cua.createTab(${j(U.wiki)}, { initialState: false }); await tab.text()`],
   native_read: [() => `var app = await cua.getApp("Finder")`],
@@ -118,8 +124,8 @@ const after = {
   open_shot: [() => `var tab = await cua.open(${j(U.article)}, { shot: true })`],
   click_text: [() => `var tab = await cua.open(${j(U.article)})`, () => `await tab.click("Show details")`],
   click_text_1call: [() => `var tab = await cua.open(${j(U.article)}, { state: false }); await tab.click("Show details")`],
-  login: [() => `var tab = await cua.open(${j(U.login)}, { state: false }); await tab.login()`],
-  login_2step: [() => `var tab = await cua.open(${j(U.login2)}, { state: false }); await tab.login()`],
+  login: [() => `var tab = await cua.open(${j(U.login)}, { state: false }); await tab.login({ item: ${j(item)} })`],
+  login_2step: [() => `var tab = await cua.open(${j(U.login2)}, { state: false }); await tab.login({ item: ${j(item)} })`],
   read_text: [() => `var tab = await cua.open(${j(U.wiki)}, { state: false }); await tab.read()`],
 };
 const CHECKS = {

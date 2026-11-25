@@ -313,7 +313,7 @@ export function createCua({ rpc, output, documentation }) {
     async function settled(options = {}) {
       const started = Date.now();
       const deadline = started + (options.settleMs ?? 8000);
-      await sleep(60);
+      await sleep(40);
       let previous = null, snap = null;
       for (;;) {
         const st = await tabStatus(tabId).catch(() => null);
@@ -324,7 +324,7 @@ export function createCua({ rpc, output, documentation }) {
         const sig = signature(snap);
         if (sig === previous || Date.now() > deadline) return snap;
         previous = sig;
-        await sleep(120);
+        await sleep(80);
       }
     }
     async function current() {
