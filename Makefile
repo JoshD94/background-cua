@@ -3,7 +3,7 @@ SLUG ?=
 AGENTS ?= claude,codex
 SCENARIO ?= list-apps
 
-.PHONY: init build app test smoke stress agent-smoke check-docs check-repo ci release-package release-assets npm-build npm-publish new-history new-plan
+.PHONY: init build app test smoke stress focus-gate agent-smoke check-docs check-repo ci release-package release-assets npm-build npm-publish new-history new-plan
 
 init:
 	@if [ -z "$(PROJECT)" ]; then echo "用法: make init PROJECT=项目名"; exit 1; fi
@@ -24,6 +24,10 @@ smoke:
 
 stress:
 	./scripts/run-tool-stress-tests.sh
+
+# Fork: background-focus regression gate (macOS). CHROME=1 targets the throwaway Chrome; LAUNCH=1 may start it when idle.
+focus-gate:
+	./scripts/dev/focus-gate.sh $(if $(CHROME),--target chrome,) $(if $(LAUNCH),--launch,)
 
 agent-smoke:
 	node ./scripts/run-agent-smoke-tests.mjs --agents=$(AGENTS) --scenario=$(SCENARIO)

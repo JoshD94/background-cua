@@ -167,6 +167,9 @@ enum AppDiscovery {
             return match
         }
 
+        guard BackgroundPolicy.current.allowAppLaunch else {
+            throw ComputerUseError.stateUnavailable("App '\(normalizedQuery)' is not running. Apps are never launched (background.allowAppLaunch is off): ask the user to open it, or check list_apps for its name.")
+        }
         try launchIfPossible(normalizedQuery)
 
         for _ in 0..<20 {
@@ -187,6 +190,9 @@ enum AppDiscovery {
     }
 
     private static func resolvedRunningApp(in descriptors: [RunningAppDescriptor], matching query: String) -> RunningAppDescriptor? {
+        if let pid = pidQuery(query) {
+            return descriptors.first { $0.pid == pid && !AppSafetyPolicy.isBlocked(bundleIdentifier: $0.bundleIdentifier) }
+        }
         if isBundleIdentifierQuery(query) {
             return descriptors.first(where: { descriptor in
                 descriptor.bundleIdentifier?.caseInsensitiveCompare(query) == .orderedSame
@@ -413,15 +419,27 @@ enum AppDiscovery {
     }
 
     private static func blockedBundleIdentifier(forQuery query: String) -> String? {
-        guard isBundleIdentifierQuery(query), AppSafetyPolicy.isBlocked(bundleIdentifier: query) else {
-            return nil
+        if let pid = pidQuery(query) {
+            let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            return AppSafetyPolicy.isBlocked(bundleIdentifier: bundle) ? bundle : nil
         }
-
-        return query
+        if isBundleIdentifierQuery(query) {
+            return AppSafetyPolicy.isBlocked(bundleIdentifier: query) ? query : nil
+        }
+        return NSWorkspace.shared.runningApplications.first { app in
+            AppSafetyPolicy.isBlocked(bundleIdentifier: app.bundleIdentifier)
+                && (appName(app).caseInsensitiveCompare(query) == .orderedSame
+                    || app.executableURL?.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(query) == .orderedSame)
+        }?.bundleIdentifier
     }
 
     private static func isBundleIdentifierQuery(_ query: String) -> Bool {
         query.contains(".")
+    }
+
+    static func pidQuery(_ query: String) -> pid_t? {
+        guard query.lowercased().hasPrefix("pid:") else { return nil }
+        return pid_t(query.dropFirst(4).trimmingCharacters(in: .whitespaces))
     }
 
     private static func isUserFacingListApp(_ app: NSRunningApplication) -> Bool {
@@ -557,12 +575,11 @@ enum AppDiscovery {
             return scopes as [CFString]
         }
 
-
     }
 }
 
 enum AppSafetyPolicy {
-    private static let blockedBundleIdentifiers: Set<String> = [
+    private static let upstreamBlockedBundleIdentifiers: Set<String> = [
         "com.1password.1password",
         "com.1password.safari",
         "com.bitwarden.desktop",
@@ -573,12 +590,29 @@ enum AppSafetyPolicy {
         "me.proton.pass.catalyst",
     ]
 
+    static let forkBlockedBundleIdentifiers: Set<String> = [
+        "com.agilebits.onepassword7", "com.agilebits.onepassword-osx", "com.1password.1password-launcher",
+        "com.apple.Passwords", "org.keepassxc.keepassxc", "com.keepassxc.keepassxc", "in.sinew.Enpass-Desktop",
+        "com.apple.keychainaccess",
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
+        "io.alacritty", "org.alacritty", "net.kovidgoyal.kitty", "com.github.wez.wezterm", "co.zeit.hyper",
+        "com.apple.systempreferences", "com.apple.Settings",
+        "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.apple.accessibility.universalAccessAuthWarn",
+        "com.apple.coreservices.uiagent", "com.apple.UserNotificationCenter", "com.apple.CoreLocationAgent",
+    ]
+
+    static var blockedBundleIdentifiers: Set<String> {
+        let policy = BackgroundPolicy.current
+        let defaults = upstreamBlockedBundleIdentifiers.union(forkBlockedBundleIdentifiers).map { $0.lowercased() }
+        return Set(defaults).subtracting(policy.allowedApps).union(policy.blockedApps)
+    }
+
     static func isBlocked(bundleIdentifier: String?) -> Bool {
         guard let bundleIdentifier else {
             return false
         }
 
-        return blockedBundleIdentifiers.contains(bundleIdentifier)
+        return blockedBundleIdentifiers.contains(bundleIdentifier.lowercased())
     }
 
     static func permissionDenied(bundleIdentifier: String) -> ComputerUseError {

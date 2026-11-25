@@ -55,6 +55,12 @@ func agentDisplayOrigin(displaysBefore: [CGRect], displaysNow: [CGRect]) -> CGPo
     return CGPoint(x: rightmost.maxX, y: rightmost.minY)
 }
 
+func agentDisplayCornerOrigin(userDisplays: [CGRect]) -> CGPoint? {
+    let valid = userDisplays.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }
+    guard let maxX = valid.map(\.maxX).max(), let maxY = valid.map(\.maxY).max() else { return nil }
+    return CGPoint(x: maxX, y: maxY)
+}
+
 /// Windows macOS moved onto a new agent display: on one of the user's displays
 /// before the agent display was created, and moved onto the agent display since.
 /// Each maps to the origin it had before. A window that reached into the agent
@@ -95,6 +101,7 @@ final class AgentDisplay: @unchecked Sendable {
     // Fallback sleeps when the observation SPIs are unavailable.
     static let displayFallbackSettle: TimeInterval = 0.5
     static let moveFallbackSettle: TimeInterval = 1.0
+    static let linger = InputTiming.milliseconds("OPEN_COMPUTER_USE_AGENT_DISPLAY_LINGER_MS", default: 15_000)
 
     struct ParkedWindow {
         let pid: pid_t
@@ -108,6 +115,14 @@ final class AgentDisplay: @unchecked Sendable {
     private(set) var displaySpaceIDs: Set<UInt64> = []
     private var parked: [CGWindowID: ParkedWindow] = [:]
     private var exitHookInstalled = false
+    private var destroyGeneration = 0
+    private var unhiddenApps: Set<pid_t> = []
+
+    func noteUnhidden(pid: pid_t) {
+        lock.lock()
+        defer { lock.unlock() }
+        unhiddenApps.insert(pid)
+    }
 
     var isSupported: Bool {
         ocu_virtual_display_is_supported() != 0
@@ -135,6 +150,7 @@ final class AgentDisplay: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        destroyGeneration += 1
         let bounds = try ensureDisplay()
         if parked[windowID] != nil {
             return bounds
@@ -174,7 +190,9 @@ final class AgentDisplay: @unchecked Sendable {
     }
 
     private static func windowFrame(_ windowID: CGWindowID) -> CGRect? {
-        let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        var value = UnsafeRawPointer(bitPattern: UInt(windowID))
+        guard let ids = CFArrayCreate(kCFAllocatorDefault, &value, 1, nil) else { return nil }
+        let infoList = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]] ?? []
         for info in infoList {
             guard let number = info[kCGWindowNumber as String] as? NSNumber, number.uint32Value == windowID,
                   let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
@@ -190,13 +208,18 @@ final class AgentDisplay: @unchecked Sendable {
     }
 
     /// Put a parked window back where it was.
-    func restore(windowID: CGWindowID) throws {
+    func restore(windowID: CGWindowID, lingering: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = parked[windowID] else {
             return
         }
+        let destroyDisplayIfIdle = { self.destroyDisplayIfIdle(lingering: lingering) }
         let start = TimingLog.now()
+        if unhiddenApps.remove(entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
+            _ = app.hide()
+            _ = waitUntil(timeout: 0.5) { app.isHidden }
+        }
         do {
             try setAXPosition(entry.element, entry.originalPosition)
         } catch {
@@ -239,6 +262,9 @@ final class AgentDisplay: @unchecked Sendable {
         for windowID in windowIDs {
             try? restore(windowID: windowID)
         }
+        lock.lock()
+        defer { lock.unlock() }
+        destroyDisplayIfIdle()
     }
 
     /// Restore every window parked for one application. Unlike process-exit
@@ -249,7 +275,7 @@ final class AgentDisplay: @unchecked Sendable {
         var firstError: Error?
         for windowID in windowIDs {
             do {
-                try restore(windowID: windowID)
+                try restore(windowID: windowID, lingering: true)
             } catch {
                 firstError = firstError ?? error
             }
@@ -318,7 +344,8 @@ final class AgentDisplay: @unchecked Sendable {
               Set(Self.activeDisplays()) == Set(displaysBefore.map(\.id) + [id]),
               displaysBefore.allSatisfy({ CGDisplayMirrorsDisplay($0.id) == $0.mirror && CGDisplayBounds($0.id).size == $0.bounds.size }) else { return }
         let theirs = displaysBefore.filter { $0.mirror == kCGNullDirectDisplay }
-        guard let origin = agentDisplayOrigin(displaysBefore: theirs.map(\.bounds), displaysNow: theirs.map { CGDisplayBounds($0.id) }) else {
+        guard let origin = agentDisplayCornerOrigin(userDisplays: theirs.map(\.bounds)),
+              CGDisplayBounds(id).origin != origin || theirs.contains(where: { CGDisplayBounds($0.id) != $0.bounds }) else {
             return
         }
         var config: CGDisplayConfigRef?
@@ -393,9 +420,19 @@ final class AgentDisplay: @unchecked Sendable {
         return windows
     }
 
-    private func destroyDisplayIfIdle() {
-        if parked.isEmpty {
+    private func destroyDisplayIfIdle(lingering: Bool = false) {
+        guard parked.isEmpty else { return }
+        destroyGeneration += 1
+        guard lingering, Self.linger > 0, displayID != 0 else {
             destroyDisplay()
+            return
+        }
+        let generation = destroyGeneration
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.linger) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.destroyGeneration == generation, self.parked.isEmpty { self.destroyDisplay() }
         }
     }
 

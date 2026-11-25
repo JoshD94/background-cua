@@ -153,6 +153,7 @@ public struct AppSnapshot {
     let elements: [Int: ElementRecord]
     var screenshotNote: String? = nil
     var observation: SnapshotObservationOptions = .defaults
+    var otherWindows: [String] = []
 
     public var renderedText: String {
         renderedText(style: .fullState)
@@ -165,6 +166,11 @@ public struct AppSnapshot {
 
         lines.append("App=\(appReference) (pid \(app.pid))")
         lines.append("Window: \(quoted(displayTitle)), App: \(app.name).")
+        if let targetWindowID, mode != .fixture {
+            var line = "window_id=\(targetWindowID)"
+            if !otherWindows.isEmpty { line += "; other windows: " + otherWindows.joined(separator: ", ") }
+            lines.append(line)
+        }
         lines.append(contentsOf: treeLines)
         if !observation.includeAX {
             lines.append(SnapshotObservationOptions.accessibilityOmittedNote)
@@ -193,7 +199,8 @@ enum SnapshotBuilder {
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
         recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation,
-        observation: SnapshotObservationOptions = .defaults
+        observation: SnapshotObservationOptions = .defaults,
+        window target: WindowTarget = .none
     ) throws -> AppSnapshot {
         try observation.validate()
         if app.name == FixtureBridge.appName, let fixtureState = try FixtureBridge.readState() {
@@ -201,6 +208,7 @@ enum SnapshotBuilder {
         }
 
         try requireUsableComputerUseSession()
+        let recoveryPolicy: SnapshotRecoveryPolicy = BackgroundPolicy.current.allowActivation ? recoveryPolicy : .readOnly
 
         let permissions = PermissionDiagnostics.current()
         guard permissions.accessibilityTrusted else {
@@ -212,8 +220,10 @@ enum SnapshotBuilder {
             || appHasLazyWebAccessibility(bundleURL: app.runningApplication.bundleURL))
         let systemWide = AXUIElementCreateSystemWide()
         var focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
-        var focusedWindow = preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
-        if focusedWindow == nil,
+        var focusedWindow = target.isEmpty
+            ? preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
+            : try WindowTargeting.resolve(target, appElement: appElement, pid: app.pid)
+        if focusedWindow == nil, target.isEmpty,
            recoveryPolicy == .allowActivation,
            recoverVisibleWindow(for: app, appElement: appElement, preferredWindow: nil) {
             focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
@@ -232,9 +242,9 @@ enum SnapshotBuilder {
         // the title/area heuristics remain the fallback.
         var windowCapture = TimingLog.measure("snapshot.window_capture") {
             WindowCapture.resolve(for: app.pid, exactWindowID: SkyLightSPI.shared.windowID(for: rootWindow), capture: observation.includeScreenshot)
-                ?? WindowCapture.resolve(for: app.pid, titleHint: windowTitle, capture: observation.includeScreenshot)
+                ?? (target.isEmpty ? WindowCapture.resolve(for: app.pid, titleHint: windowTitle, capture: observation.includeScreenshot) : nil)
         }
-        if windowCapture == nil,
+        if windowCapture == nil, target.isEmpty,
            recoveryPolicy == .allowActivation,
            recoverVisibleWindow(for: app, appElement: appElement, preferredWindow: rootWindow) {
             focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
@@ -247,10 +257,13 @@ enum SnapshotBuilder {
         }
 
         guard let windowCapture else {
+            if !target.isEmpty {
+                throw ComputerUseError.stateUnavailable("The targeted window has no WindowServer window to read (closed, minimized or not yet shown). \(WindowTargeting.listing(appElement: appElement))")
+            }
             throw ComputerUseError.stateUnavailable(computerUseNoWindowFoundMessage)
         }
 
-        return buildAccessibilitySnapshot(
+        var snapshot = buildAccessibilitySnapshot(
             app: app,
             appElement: appElement,
             rootElement: rootWindow,
@@ -263,6 +276,8 @@ enum SnapshotBuilder {
             lazyWebAccessibility: lazyWebAccessibility,
             observation: observation
         )
+        snapshot.otherWindows = WindowTargeting.otherWindows(appElement: appElement, excluding: windowCapture.windowID)
+        return snapshot
     }
 
     private static func buildAccessibilitySnapshot(
@@ -2678,7 +2693,6 @@ extension SnapshotBuilder {
             prettyActions: scan.role.map { meaningfulActions(rawActions, role: $0) } ?? rawActions
         )
     }
-
 
 }
 

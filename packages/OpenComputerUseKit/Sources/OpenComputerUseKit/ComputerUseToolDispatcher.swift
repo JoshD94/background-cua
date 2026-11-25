@@ -51,7 +51,40 @@ public final class ComputerUseToolDispatcher {
         try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
     }
 
+    static let inputTools: Set<String> = [
+        "click", "drag", "perform_secondary_action", "press_key", "scroll", "set_value", "select_text", "type_text",
+    ]
+
     private func dispatchTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
+        guard name != "list_apps", name != "query", let app = arguments["app"] as? String, !app.isEmpty else {
+            return try dispatchUnguarded(name: name, arguments: arguments)
+        }
+        let window = try windowTarget(in: arguments)
+        if Self.inputTools.contains(name) {
+            try SecurePromptGuard.check()
+            try service.targetWindow(app: app, window)
+        }
+        let start = TimingLog.now()
+        let targetPID = (try? AppDiscovery.resolveRunning(app))?.pid
+        let (result, report) = try FocusGuard.run(targetPID: targetPID) {
+            try dispatchUnguarded(name: name, arguments: arguments)
+        }
+        TimingLog.log("tool.\(name)", since: start)
+        guard let note = report.note else { return result }
+        return appendingResultNote(note, to: result)
+    }
+
+    private func windowTarget(in arguments: [String: Any]) throws -> WindowTarget {
+        let windowID = try validatedQueryWindowID(arguments["window_id"])
+        var title: String?
+        if let raw = arguments["window_title"] {
+            guard let string = raw as? String else { throw ComputerUseError.invalidArguments("window_title must be a string") }
+            title = string
+        }
+        return WindowTarget(windowID: windowID, title: title)
+    }
+
+    private func dispatchUnguarded(name: String, arguments: [String: Any]) throws -> ToolCallResult {
         switch name {
         case "list_apps":
             return service.listApps()
@@ -78,7 +111,8 @@ public final class ComputerUseToolDispatcher {
                 observation: SnapshotObservationOptions(
                     includeAX: try strictObservationBool("include_ax", in: arguments),
                     includeScreenshot: try strictObservationBool("include_screenshot", in: arguments)
-                )
+                ),
+                window: try windowTarget(in: arguments)
             )
         case "click":
             return try service.click(
@@ -115,7 +149,8 @@ public final class ComputerUseToolDispatcher {
             return try service.typeText(
                 app: requireString("app", in: arguments),
                 text: requireString("text", in: arguments),
-                keyMethod: try parseKeyMethod(optionalString("key_method", in: arguments))
+                keyMethod: try parseKeyMethod(optionalString("key_method", in: arguments)),
+                elementIndex: optionalElementIndex(in: arguments)
             )
         case "press_key":
             return try service.pressKey(
@@ -372,10 +407,12 @@ public func runOpenComputerUseCall(
         var hasToolError = false
 
         for (index, call) in calls.enumerated() {
+            let started = ProcessInfo.processInfo.systemUptime
             let result = dispatcher.callToolAsResult(name: call.tool, arguments: call.arguments)
             outputs.append([
                 "tool": call.tool,
                 "result": result.asDictionary,
+                "elapsed_ms": Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded()),
             ])
 
             if result.isError {

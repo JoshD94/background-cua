@@ -4,6 +4,9 @@ import XCTest
 
 @MainActor
 final class CursorCancellationTests: XCTestCase {
+    override func setUp() { setenv("OPEN_COMPUTER_USE_VISUAL_CURSOR", "1", 1) }
+    override func tearDown() { unsetenv("OPEN_COMPUTER_USE_VISUAL_CURSOR") }
+
     func testResetDropsQueuedVisualWorkButAllowsNewWork() {
         _ = NSApplication.shared
         @MainActor final class Recording { var played: [Int] = [] }
