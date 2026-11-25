@@ -2,7 +2,7 @@
 // Benchmark the cua MCP server (and raw Open Computer Use for comparison) against the invisible
 // fixture. Usage:
 //   node bench.mjs --label mac --cmd "$HOME/.local/bin/cua-mcp" [--raw "/Applications/Open Computer Use.app/Contents/MacOS/OpenComputerUse mcp"]
-//   node bench.mjs --label yoga --cmd "ssh mac .local/bin/cua-mcp"
+//   node bench.mjs --label remote --cmd "ssh mac .local/bin/cua-mcp"
 // Tokens are estimated: text chars / 4; images (w*h)/750 per Anthropic's image token formula.
 import { spawn } from "node:child_process";
 import readline from "node:readline";

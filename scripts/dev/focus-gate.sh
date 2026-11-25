@@ -7,7 +7,7 @@
 #     display until OCU parks it. Needs no idle time.
 #   chrome: reuse a running throwaway Chrome (exit 3 when there is none); --launch starts one hidden
 #     only when the user has been idle >= --min-idle seconds (exit 4 otherwise).
-# Exit 0 pass, 1 fail. Evidence: ~/Library/Caches/AgentHands/gate/<timestamp>/evidence.json
+# Exit 0 pass, 1 fail. Evidence: ~/Library/Caches/open-computer-use/gate/<timestamp>/evidence.json
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p .build/dev

@@ -3,7 +3,7 @@
 // Usage: focus-watch [seconds] [--pointer] [--once] [--windows PID]
 //   Prints one line at start and one line whenever WindowServer's front process or the number
 //   of active displays changes. With --pointer it also reports pointer moves (off by default:
-//   Joshua uses the Mac while the gate runs). --once prints the current state and exits.
+//   the user keeps using the Mac while the gate runs). --once prints the current state and exits.
 //
 // The front process is read from WindowServer (_SLPSGetFrontProcess) every 10 ms, not from
 // NSWorkspace, whose frontmostApplication only updates once this process's run loop handles

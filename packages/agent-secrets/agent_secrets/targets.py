@@ -100,8 +100,9 @@ class HandsBackend:
     lossy_urls = True  # scheme and "www." are not visible in Agent Hands trees
 
     def __init__(self, cfg):
-        self.sock = os.path.expanduser(cfg.get("hands_socket") or
-                                       "~/Library/Application Support/AgentHands/hands.sock")
+        if not cfg.get("hands_socket"):
+            raise TargetError("the hands engine needs hands_socket in the agent-secrets config")
+        self.sock = os.path.expanduser(cfg["hands_socket"])
 
     def _call(self, method, params):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

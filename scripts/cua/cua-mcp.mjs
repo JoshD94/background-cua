@@ -15,9 +15,17 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
 const VERSION = "0.1.0";
 
+export function idleSecondsFromIoreg(text) {
+  const match = /"HIDIdleTime" = (\d+)/.exec(text);
+  return match ? Math.floor(Number(match[1]) / 1e9) : null;
+}
+
 function presence() {
   return new Promise(resolve => {
-    execFile(`${process.env.HOME}/.local/bin/mac-presence`, ["status"], { timeout: 3000 }, (error, stdout) => resolve(error ? `unavailable (${error.message})` : stdout.split("\n")[0].trim()));
+    execFile("/usr/sbin/ioreg", ["-c", "IOHIDSystem", "-d", "4"], { timeout: 3000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+      const idle = error ? null : idleSecondsFromIoreg(stdout);
+      resolve(idle === null ? "unavailable" : `idle=${idle}s${idle < 600 ? " (user active: no visible launches)" : ""}`);
+    });
   });
 }
 
@@ -48,7 +56,7 @@ export function toolDefinitions() {
         max_seconds: { type: "integer", minimum: 1, maximum: 1800 },
         max_mb: { type: "integer", minimum: 1, maximum: 2000 },
         max_edge: { type: "integer", minimum: 160, maximum: 3840 } } } },
-    { name: "cua_status", description: "Health of the app and browser backends, Joshua's presence (idle seconds) and active recordings.",
+    { name: "cua_status", description: "Health of the app and browser backends, the user's presence (idle seconds) and active recordings.",
       annotations: { readOnlyHint: true }, inputSchema: { type: "object", additionalProperties: false, properties: {} } },
   ];
 }

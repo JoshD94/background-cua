@@ -31,7 +31,6 @@ export class OcuBackend {
     if (!this.starting) {
       this.starting = (async () => {
         // Actions return a short status; state is read explicitly (and diffed) by the adapter.
-        // The visual cursor overlay is drawn on Joshua's screen, so it stays off.
         const env = { ...process.env, OPEN_COMPUTER_USE_ACTION_READ_BACK: "0", OPEN_COMPUTER_USE_VISUAL_CURSOR: "0" };
         const peer = new JsonLinePeer({ command: this.command, args: this.args, env });
         await peer.initialize();

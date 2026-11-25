@@ -7,7 +7,7 @@ guard had to revert anything, or when the page result / event log is wrong.
 
 Launching rules (the user works on this Mac at the same time):
   * Without --launch the gate only reuses a running throwaway Chrome.
-  * --launch refuses unless `mac-presence status` shows idle >= --min-idle seconds.
+  * --launch refuses unless the HID idle time is >= --min-idle seconds.
   * Chrome starts hidden (`open -g -j`) with no startup window; the test window is made
     through DevTools as a background target, parked on the agent display while the app
     is still hidden, and only then unhidden by OCU. Nothing is meant to show on the
@@ -19,9 +19,10 @@ HOME = os.path.expanduser("~")
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OCU = os.environ.get("OCU_BIN", "/Applications/Open Computer Use.app/Contents/MacOS/OpenComputerUse")
 WATCH = os.path.join(REPO, ".build/dev/focus-watch")
-CACHE = os.path.join(HOME, "Library/Caches/AgentHands")
+CACHE = os.path.join(HOME, "Library/Caches/open-computer-use")
 PROFILE = os.path.join(CACHE, "chrome-test-profile")
-PAGE = "file://" + os.path.join(CACHE, "test.html")
+FIXTURE = os.path.join(REPO, "scripts/dev/fixtures/gate.html")
+PAGE = "file://" + os.path.join(CACHE, "gate.html")
 PROFILE_FLAG = "--user-data-dir=" + PROFILE
 DEVTOOLS_PORT = 9333
 HOST_APP = os.path.join(REPO, ".build/dev/GateHost.app")
@@ -61,9 +62,15 @@ def chrome_pids():
 
 
 def idle_seconds():
-    out = sh([os.path.join(HOME, ".local/bin/mac-presence"), "status"]).stdout
-    m = re.search(r"idle=(\d+)s", out)
-    return int(m.group(1)) if m else 0
+    out = sh(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"]).stdout
+    m = re.search(r'"HIDIdleTime" = (\d+)', out)
+    return int(m.group(1)) // 1_000_000_000 if m else 0
+
+
+def stage_fixture():
+    os.makedirs(CACHE, exist_ok=True)
+    with open(FIXTURE, "rb") as src, open(os.path.join(CACHE, "gate.html"), "wb") as dst:
+        dst.write(src.read())
 
 
 def ocu(calls, timeout=120):
@@ -286,6 +293,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(CACHE, "gate", time.strftime("%Y%m%d-%H%M%S")))
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    stage_fixture()
     failures, evidence = [], {"out": args.out}
 
     pids = chrome_pids() if args.target == "chrome" else []
@@ -295,7 +303,7 @@ def main():
             return 3
         idle = idle_seconds()
         if idle < args.min_idle:
-            log(f"SKIP: Joshua active (idle {idle}s < {args.min_idle}s); not launching")
+            log(f"SKIP: user active (idle {idle}s < {args.min_idle}s); not launching")
             return 4
     watch_log = os.path.join(args.out, "focus-watch.log")
     watcher = subprocess.Popen([WATCH, "900"], stdout=open(watch_log, "w"), stderr=subprocess.STDOUT)

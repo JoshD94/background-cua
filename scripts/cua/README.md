@@ -4,7 +4,7 @@
 over two backends, plus plain `screenshot`, `record`, `cua_status` and `cua_reset` tools:
 
 ```
-Claude (Mac, or Yoga over one multiplexed ssh channel)
+Claude (on the Mac, or on another host over one multiplexed ssh channel)
   └─ cua-mcp.mjs  (persistent; one worker REPL, top-level await, bindings persist)
        ├─ apps → Open Computer Use native MCP (stdio child → LaunchServices app agent with the
        │         Accessibility + Screen Recording grants; visual cursor off, action read-back off)

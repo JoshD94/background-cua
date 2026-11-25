@@ -118,7 +118,7 @@ print(json.dumps({"username": data["u"] == login["username"], "password": data["
   check("background-tab recording", recBytes > 0 && recResult.frames > 5, `${recResult.frames} frames, ${recResult.seconds}s, ${recBytes} bytes`);
 
   const after = await cua("after", `nodeRepl.write("ACTIVE " + (await cua.listTabs({ emit: false })).filter(t => t.active).map(t => t.id).sort().join(","))`);
-  check("Joshua's visible tabs unchanged", after.text.match(/ACTIVE (.*)/)?.[1] === activeBefore, activeBefore);
+  check("the user's visible tabs unchanged", after.text.match(/ACTIVE (.*)/)?.[1] === activeBefore, activeBefore);
 
   const fin = await cua("finalize", `await cua.finalize(); nodeRepl.write("OPEN " + (await cua.listTabs({ emit: false })).filter(t => t.id === tab.id).length)`);
   check("agent tab closed", /OPEN 0/.test(fin.text));

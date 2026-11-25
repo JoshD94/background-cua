@@ -1,5 +1,5 @@
 // Invisible benchmark target for the cua server. An accessory app (no Dock icon, never
-// activates) with one window ordered BELOW the desktop picture, so Joshua cannot see it while
+// activates) with one window ordered BELOW the desktop picture, so the user cannot see it while
 // accessibility and WindowServer capture still work. Quits by itself after --ttl seconds.
 // Build: swiftc -O fixture.swift -o cua-bench-fixture
 import AppKit

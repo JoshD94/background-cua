@@ -77,7 +77,7 @@ const wall = Date.now() - t0;
 for (const { who, r, parsed } of done) check(`${who} filled and submitted its own background tab`, parsed.out === `Submitted: ${who} / Pro / agree=true`, `${parsed.ms} ms; actions ${parsed.acted} ms; read ${parsed.read} ms${r.isError ? `; ${r.text.slice(0, 200)}` : ""}`);
 check("a reader listed tabs concurrently", readSamples.length === 5, `listTabs ms ${readSamples.join("/")}`);
 const activeAfter = (await reader.run(`nodeRepl.write((await cua.listTabs({ emit: false })).filter(t => t.active).map(t => t.id).sort().join(","))`)).text;
-check("Joshua's visible tabs unchanged", activeBefore === activeAfter, activeBefore);
+check("the user's visible tabs unchanged", activeBefore === activeAfter, activeBefore);
 await Promise.all(agents.map(a => a.run(`await cua.finalize()`)));
 const tabIds = done.map(d => d.parsed.tab);
 const left = (await reader.run(`nodeRepl.write(String((await cua.listTabs({ emit: false })).filter(t => ${JSON.stringify(tabIds)}.includes(t.id)).length))`)).text;

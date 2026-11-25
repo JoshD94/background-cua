@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build, start or stop the invisible benchmark fixture (CUA Bench Fixture.app, LSUIElement,
-# window below the desktop layer). Start only when Joshua is idle; the start is checked with
+# window below the desktop layer). Start only when the user is idle; the start is checked with
 # focus-watch and fails if the front app changes.
 #   fixture.sh build | start [ttl-seconds] | stop
 set -euo pipefail
@@ -26,8 +26,8 @@ PLIST
     codesign -s - --force "$app" >/dev/null 2>&1 || true
     echo "built $app" ;;
   start)
-    idle=$("$HOME/.local/bin/mac-presence" status | sed -n 's/^idle=\([0-9]*\)s.*/\1/p')
-    if [ "${idle:-0}" -lt "${CUA_MIN_IDLE:-600}" ]; then echo "REFUSED: Joshua active (idle ${idle}s)"; exit 4; fi
+    idle=$(( $(/usr/sbin/ioreg -c IOHIDSystem -d 4 | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1) / 1000000000 ))
+    if [ "${idle:-0}" -lt "${CUA_MIN_IDLE:-600}" ]; then echo "REFUSED: user active (idle ${idle}s)"; exit 4; fi
     log="$out/focus-watch.log"
     "$watch" 20 > "$log" 2>&1 & wpid=$!
     sleep 1

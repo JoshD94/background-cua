@@ -21,7 +21,16 @@ while IFS= read -r file; do
   node --check "$file"
 done < <(find "${repo_root}/scripts" -type f -name '*.mjs' | sort)
 
-node --test "${repo_root}"/scripts/node-repl/*.test.mjs "${repo_root}"/scripts/tests/*.test.mjs
+node --test "${repo_root}"/scripts/node-repl/*.test.mjs "${repo_root}"/scripts/tests/*.test.mjs "${repo_root}"/scripts/cua/tests/*.test.mjs
+
+(
+  cd "${repo_root}/packages/agent-secrets"
+  python3 -m unittest discover -s tests
+)
+
+while IFS= read -r file; do
+  python3 -m py_compile "$file"
+done < <(find "${repo_root}/packages/agent-secrets" "${repo_root}/scripts/dev" -type f -name '*.py' | sort)
 
 (
   cd "${repo_root}/apps/OpenComputerUseLinux"
