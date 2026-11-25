@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import QuartzCore
 
-/// Discovers only container structure; app rows and cells are never traversed.
 enum PermissionListAnchorSearch {
     struct Match<Node> {
         let container: Node
@@ -33,8 +32,6 @@ enum PermissionListAnchorSearch {
             let buttons = zip(descendants, roles).compactMap { $1 == kAXButtonRole ? $0 : nil }
             let hasList = roles.contains { [kAXScrollAreaRole, kAXListRole, kAXTableRole].contains($0 ?? "") }
             if nodeRole == kAXGroupRole, hasList, buttons.count == 2 {
-                // Keep document order: the first list is screen recording, even
-                // when its controls have scrolled out of the visible viewport.
                 return Match(container: node, buttons: buttons, viewport: viewport)
             }
             let childViewport = nodeRole == kAXScrollAreaRole ? node : viewport
@@ -52,9 +49,6 @@ enum PermissionListAnchorSearch {
               abs(buttons[0].midX - buttons[1].midX) > 10,
               buttons.allSatisfy({ $0.width < 45 && $0.height < 45 }) else { return nil }
         let controls = buttons[0].union(buttons[1])
-        // SwiftUI can expose the full offscreen list height while pinning its
-        // controls to the viewport's bottom. Use the visible edge only when the
-        // actual buttons are at that edge, never a lower list's buttons.
         let bottom = min(container.maxY, viewport.maxY)
         let top = max(container.minY, viewport.minY)
         guard bottom > top, controls.minY >= viewport.minY - 2, controls.maxY <= viewport.maxY + 2,
@@ -67,7 +61,6 @@ enum PermissionListAnchorSearch {
     }
 }
 
-/// Keeps Accessibility IPC off the AppKit thread and reuses the controls themselves.
 actor PermissionSettingsAXReader {
     struct Observation: Sendable {
         let frame: CGRect?
@@ -200,7 +193,6 @@ final class PermissionSettingsWindowReader {
                 }
             }
         }
-        // Window movement does not require another AX scan or wait for its IPC.
         return .init(bounds: bounds, windowNumber: number,
                      permissionListFrame: relativeListFrame?.offsetBy(dx: bounds.minX, dy: bounds.minY))
     }

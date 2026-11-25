@@ -756,7 +756,6 @@ final class PermissionAccessoryPanelController {
             return
         }
 
-        // A hidden panel may retain an interrupted animation's smaller frame.
         let targetFrame = NSRect(origin: origin, size: panelSize(for: windowContext))
         if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: true)
@@ -939,7 +938,6 @@ final class PermissionAccessoryPanelController {
     }
 
     private func systemSettingsContentTrackRect(in windowBounds: CGRect) -> CGRect {
-        // Fallback when Accessibility cannot provide the list controls.
         let sidebarWidth = clamp(
             windowBounds.width * Layout.sidebarWidthRatio,
             lower: Layout.sidebarWidthMin,

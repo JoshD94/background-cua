@@ -45,9 +45,6 @@ public final class ComputerUseToolDispatcher {
     }
 
     public func callTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
-        // Calls run on threads whose autorelease pool never drains (the stdio read loop, an
-        // app-agent connection), so without one per call every screenshot's bitmap and
-        // encoded data stayed alive for the whole session.
         try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
     }
 
@@ -220,7 +217,6 @@ public final class ComputerUseToolDispatcher {
         }
     }
 
-    /// Machine-readable matches with explicit completeness metadata.
     private func renderedQueryMatches(_ matches: [String: Any]) throws -> String {
         let data = try JSONSerialization.data(withJSONObject: matches, options: [.sortedKeys])
         guard let text = String(data: data, encoding: .utf8) else {

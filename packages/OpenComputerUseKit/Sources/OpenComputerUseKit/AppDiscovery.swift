@@ -50,8 +50,6 @@ private struct ResolvedAppInfo {
 
 enum AppDiscovery {
     private static let recentUsageDays = 13
-    // Filter usage dates from the item's current attributes. Query value caches can
-    // be stale even when a direct MDItem read for the same result is up to date.
     private static let listAppsQuery = #"kMDItemContentType == "com.apple.application-bundle""#
     private static let lastUsedDateRankingAttribute = "kMDItemLastUsedDate_Ranking"
     private static let useCountAttribute = "kMDItemUseCount"
@@ -466,8 +464,6 @@ enum AppDiscovery {
                 lastUsedDateRankingAttribute as CFString,
                 useCountAttribute as CFString,
             ] as CFArray
-            // One item-attribute read replaces multiple per-field IPC calls. Include
-            // the path here; defer opening Info.plist until after the date filter.
             let valueListAttributes = [
                 kMDItemPath,
                 kMDItemCFBundleIdentifier,
@@ -531,8 +527,6 @@ enum AppDiscovery {
                     ?? (attributes[kMDItemDisplayName as String] as? String).map(stripAppSuffix(from:))
                     ?? stripAppSuffix(from: appURL.lastPathComponent)
 
-                // Query filtering can change the order of duplicate bundle IDs.
-                // Choose the newest usable copy rather than trusting result order.
                 if let old = records[key], let oldDate = old.lastUsed,
                    lastUsed.isBefore(oldDate) || (oldDate == lastUsed && (old.uses ?? -1) >= (uses ?? -1)) {
                     continue

@@ -3,8 +3,6 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
-// Method surfaces of the private classes, declared as protocols so messaging
-// is typed for ARC without creating link-time class references.
 @protocol OCUVirtualDisplayMode <NSObject>
 - (instancetype)initWithWidth:(NSUInteger)width height:(NSUInteger)height refreshRate:(double)refreshRate;
 @end
@@ -34,8 +32,6 @@ uint32_t ocu_virtual_display_create(const char *name, uint32_t width, uint32_t h
             Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
             Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
 
-            // Scalars go through KVC so the runtime boxes them with the property's
-            // real type encoding instead of a guessed C type.
             NSObject *descriptor = [[descriptorClass alloc] init];
             [descriptor setValue:[NSString stringWithUTF8String:name ?: "Open Computer Use"] forKey:@"name"];
             [descriptor setValue:@(width) forKey:@"maxPixelsWide"];
@@ -67,8 +63,6 @@ uint32_t ocu_virtual_display_create(const char *name, uint32_t width, uint32_t h
             return displayID;
         }
     } @catch (NSException *exception) {
-        // Private KVC keys and selector signatures can change between macOS
-        // releases. Treat that as an unavailable capability, not a crash.
         (void)exception;
         return 0;
     }
@@ -84,8 +78,6 @@ void ocu_virtual_display_destroy(void *handle) {
             display = nil;
         }
     } @catch (NSException *exception) {
-        // Destruction is best-effort; there is no safe recovery operation for
-        // an opaque private object after its teardown throws.
         (void)exception;
     }
 }

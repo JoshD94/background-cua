@@ -42,7 +42,6 @@ final class VirtualDisplayConfigTests: XCTestCase {
         XCTAssertThrowsError(try dispatcher.callTool(name: "get_app_state", arguments: ["app": "does-not-exist", "window_placement": "agent_display"])) { error in
             XCTAssertTrue(error.localizedDescription.contains("disabled by virtualDisplay.enabled"))
         }
-        // Exercise the lower-level entry without creating a display or touching a real window.
         XCTAssertThrowsError(try AgentDisplay.shared.park(windowID: 0, pid: getpid(), window: AXUIElementCreateApplication(getpid()))) { error in
             XCTAssertTrue(error.localizedDescription.contains("disabled by virtualDisplay.enabled"))
         }

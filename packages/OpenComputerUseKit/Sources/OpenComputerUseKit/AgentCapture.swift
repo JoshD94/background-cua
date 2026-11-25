@@ -312,7 +312,7 @@ final class WindowRecorder: @unchecked Sendable {
     func stop() -> [String: Any] {
         queue.sync { finish(reason: stopReason ?? "stopped") }
         _ = finished.wait(timeout: .now() + 30)
-        finished.signal() // later stop/status calls must not block
+        finished.signal()
         return summary()
     }
 

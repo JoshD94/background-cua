@@ -48,11 +48,6 @@ func skyLightActivationRecord(windowID: CGWindowID, focused: Bool) -> [UInt8] {
     return record
 }
 
-/// yabai's `window_manager_make_key_window` record pair. Posted to the target
-/// PSN after the app-activation record, it makes AppKit inside the target treat
-/// `windowID` as its key window without a front-process switch or raise. This
-/// is what Chromium's page focus keys off (`OnWindowIsKeyChanged`), so it is
-/// the difference between key events being received and text being inserted.
 func skyLightKeyWindowRecords(windowID: CGWindowID) -> [[UInt8]] {
     var record = [UInt8](repeating: 0, count: 0xF8)
     record[0x04] = 0xF8
@@ -95,13 +90,6 @@ protocol WindowOcclusionControlling: AnyObject {
     func setWindowOcclusionNotificationsEnabled(_ enabled: Bool, windowID: CGWindowID) throws -> Bool
 }
 
-/// Runtime-only bridge for the private SkyLight functions used by `sky_click`
-/// and `sky_key`.
-///
-/// The declarations, event-field recipe and key-window records are derived
-/// from the MIT-licensed Cua Driver and yabai implementations. Keep all
-/// undocumented ABI in this file so a future macOS compatibility change has
-/// one review boundary.
 final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     static let shared = SkyLightSPI()
 
@@ -113,29 +101,19 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private static let getProcessForPIDSymbol = "GetProcessForPID"
     private static let mainConnectionSymbol = "SLSMainConnectionID"
     private static let enableWindowOcclusionNotificationsSymbol = "SLSPackagesEnableWindowOcclusionNotifications"
-    // Read-only observation symbols used to replace fixed sleeps with polls.
     private static let copySpacesForWindowsSymbol = "SLSCopySpacesForWindows"
     private static let copyManagedDisplaySpacesSymbol = "SLSCopyManagedDisplaySpaces"
     private static let axElementGetWindowSymbol = "_AXUIElementGetWindow"
-    // WindowServer reads the window's backing store on the GPU: works for
-    // covered windows and for windows on inactive (fullscreen) Spaces where
-    // ScreenCaptureKit fails, in ~10-40ms. The wrapper is the 4-argument form
-    // (cid, windowIDs, count, options); 0x800 ignores the global clip shape.
     private static let hardwareCaptureWindowListSymbol = "SLSHWCaptureWindowList"
     private static let hardwareCaptureOptions: UInt32 = 0x800
     private static let applicationServicesPath = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
 
     private typealias PostToPidFunction = @convention(c) (pid_t, UnsafeMutableRawPointer?) -> Void
     private typealias SetIntegerFieldFunction = @convention(c) (UnsafeMutableRawPointer?, UInt32, Int64) -> Void
-    // Cua's current Rust bridge models this private ABI as
-    // (CGEventRef, double x, double y). Keeping the scalar form here avoids
-    // relying on Swift's aggregate CGPoint calling convention.
     private typealias SetWindowLocationFunction = @convention(c) (UnsafeMutableRawPointer?, Double, Double) -> Void
     private typealias PostEventRecordFunction = @convention(c) (UnsafeRawPointer?, UnsafePointer<UInt8>?) -> Int32
     private typealias GetProcessForPIDFunction = @convention(c) (pid_t, UnsafeMutableRawPointer?) -> Int32
     private typealias MainConnectionFunction = @convention(c) () -> UInt32
-    // (cid, wid, enable, previousStateOut) — the out pointer is optional; the
-    // ABI was read from the function prologue on macOS 27 (strb w21 / cbz x19).
     private typealias EnableWindowOcclusionNotificationsFunction = @convention(c) (UInt32, CGWindowID, UInt8, UnsafeMutablePointer<UInt8>?) -> Int32
     private typealias CopySpacesForWindowsFunction = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
     private typealias CopyManagedDisplaySpacesFunction = @convention(c) (UInt32) -> Unmanaged<CFArray>?
@@ -157,8 +135,6 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private let hardwareCaptureWindowListFunction: HardwareCaptureWindowListFunction?
 
     let capability: SkyLightSPICapability
-    /// Occlusion keep-alive (`WindowOcclusionKeepAlive`) is a separate optional
-    /// capability so a missing symbol never disables `sky_click` / `sky_key`.
     let occlusionCapability: SkyLightSPICapability
 
     private init() {
@@ -208,14 +184,12 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
 
     // MARK: - Observation (read-only; nil when the symbol is absent)
 
-    /// Space ids the window currently belongs to.
     func spaces(forWindow windowID: CGWindowID) -> [UInt64]? {
         guard let mainConnectionFunction, let copySpacesForWindowsFunction else { return nil }
         let result = copySpacesForWindowsFunction(mainConnectionFunction(), 0x7, [NSNumber(value: windowID)] as CFArray)?.takeRetainedValue()
         return (result as? [NSNumber])?.map(\.uint64Value)
     }
 
-    /// User (type 0) Space ids per display, keyed by display identifier.
     func managedDisplaySpaces() -> [String: [UInt64]]? {
         guard let mainConnectionFunction, let copyManagedDisplaySpacesFunction else { return nil }
         guard let displays = copyManagedDisplaySpacesFunction(mainConnectionFunction())?.takeRetainedValue() as? [[String: Any]] else { return nil }
@@ -230,8 +204,6 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         return result
     }
 
-    /// Capture one window's backing store (retina scale). nil when the symbol is
-    /// absent or WindowServer returned nothing; callers fall back to SCK.
     func hardwareCaptureWindow(_ windowID: CGWindowID) -> CGImage? {
         guard let mainConnectionFunction, let hardwareCaptureWindowListFunction else { return nil }
         var id = windowID
@@ -242,7 +214,6 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         return image.width > 0 && image.height > 0 ? image : nil
     }
 
-    /// CGWindowID behind an AX window element.
     func windowID(for element: AXUIElement) -> CGWindowID? {
         guard let axElementGetWindowFunction else { return nil }
         var windowID: CGWindowID = 0
@@ -250,9 +221,6 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         return windowID
     }
 
-    /// Enable or disable WindowServer occlusion notifications for one window of
-    /// another process. Returns the previous state. Disabling pins the target's
-    /// AppKit `occlusionState` at its current value.
     @discardableResult
     func setWindowOcclusionNotificationsEnabled(_ enabled: Bool, windowID: CGWindowID) throws -> Bool {
         guard let mainConnectionFunction, let enableWindowOcclusionNotificationsFunction else {
@@ -324,10 +292,6 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         )
     }
 
-    /// Make the target window key inside the target app while it is in the
-    /// synthetic-active state. Must follow `beginSyntheticTargetFocus`; posted
-    /// the other way round the records are ignored. `endSyntheticTargetFocus`
-    /// releases the key state again (the target sees resignKey/blur).
     func makeSyntheticTargetWindowKey(_ context: SkyLightSyntheticFocusContext) throws {
         guard let postEventRecordFunction else {
             throw unavailableError()

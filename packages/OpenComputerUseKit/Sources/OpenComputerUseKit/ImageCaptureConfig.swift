@@ -2,7 +2,6 @@ import Foundation
 import CoreGraphics
 import Darwin
 
-/// Shared path resolution for native calls and app-agent request forwarding.
 public enum OCUConfiguration {
     public static let environmentKeys: Set<String> = ([
         "OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED",
@@ -60,7 +59,6 @@ struct ImageCaptureConfig: Equatable {
 
     static func resolve(image: [String: Any], environment: [String: String], warning: (String) -> Void = { _ in }) -> ImageCaptureConfig {
         var image = image
-        // Compatibility for settings persisted by the first configuration implementation.
         if image["maxLongEdgePixels"] == nil { image["maxLongEdgePixels"] = image["maxDimension"] }
         var result = defaults
         func number(_ name: String, _ envKey: String, _ fallback: Double, min: Double, max: Double, integer: Bool = false) -> Double {

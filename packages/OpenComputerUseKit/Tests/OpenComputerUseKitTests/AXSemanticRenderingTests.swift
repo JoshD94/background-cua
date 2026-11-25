@@ -2,8 +2,6 @@ import ApplicationServices
 import XCTest
 @testable import OpenComputerUseKit
 
-/// Synthetic AX data, not expected renderer strings. Logical IDs below are the
-/// independent oracle for controls and metadata that an agent must still reach.
 final class AXSemanticRenderingTests: XCTestCase {
     private final class Node {
         let id: Int

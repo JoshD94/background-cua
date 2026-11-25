@@ -25,9 +25,6 @@ func parseWindowPlacement(_ rawValue: String?) throws -> WindowPlacement {
     return placement
 }
 
-/// Where a parked window goes on the agent display: inset from the top-left
-/// corner, clamped so at least the top-left `minVisible` points stay inside the
-/// display when the window is larger than it.
 func agentDisplayPlacement(windowSize: CGSize, displayBounds: CGRect, inset: CGFloat = 40, minVisible: CGFloat = 200) -> CGPoint {
     let maxX = max(displayBounds.minX, displayBounds.maxX - max(windowSize.width, minVisible))
     let maxY = max(displayBounds.minY, displayBounds.maxY - max(windowSize.height, minVisible))
@@ -37,12 +34,6 @@ func agentDisplayPlacement(windowSize: CGSize, displayBounds: CGRect, inset: CGF
     )
 }
 
-/// Where the agent display goes once macOS has added it, or nil to leave the
-/// arrangement alone. macOS puts a new display beside the main one and can push
-/// the user's other displays aside, leaving the invisible display between two
-/// of theirs where the pointer crosses it. When any of theirs moved, they go
-/// back to `displaysBefore` and the agent display goes past the right edge of
-/// the rightmost of them. A single display never moves.
 func agentDisplayOrigin(displaysBefore: [CGRect], displaysNow: [CGRect]) -> CGPoint? {
     guard displaysBefore.count == displaysNow.count,
           zip(displaysBefore, displaysNow).allSatisfy({ old, new in
@@ -61,14 +52,6 @@ func agentDisplayCornerOrigin(userDisplays: [CGRect]) -> CGPoint? {
     return CGPoint(x: maxX, y: maxY)
 }
 
-/// Windows macOS moved onto a new agent display: on one of the user's displays
-/// before the agent display was created, and moved onto the agent display since.
-/// Each maps to the origin it had before. A window that reached into the agent
-/// display's area is pulled onto its own display instead (macOS leaves a window
-/// it took off the last agent display hanging past the main display's edge, so
-/// back at its origin most of it would still be on the agent display). A frame
-/// on none of the user's displays is not a place to return to (frames read while
-/// Spaces switch are shifted off them).
 func windowsMovedOntoAgentDisplay(_ displayBounds: CGRect, userDisplays: [CGRect], before: [CGWindowID: CGRect], now: [CGWindowID: CGRect]) -> [CGWindowID: CGPoint] {
     before.reduce(into: [:]) { moved, window in
         let old = window.value
@@ -83,22 +66,12 @@ func windowsMovedOntoAgentDisplay(_ displayBounds: CGRect, userDisplays: [CGRect
     }
 }
 
-/// The agent's own display: a virtual display (the mechanism behind Screen
-/// Sharing's headless sessions) that the user never sees. A window parked on it
-/// is genuinely on screen for WindowServer, so its app renders it, exposes its
-/// full accessibility tree and accepts input, while the user's Space, foreground
-/// app and pointer are untouched. Parking moves the window's frame (AX
-/// position, no activation); the original position is restored on `restore`
-/// and at process exit, and the display is removed once nothing is parked.
 final class AgentDisplay: @unchecked Sendable {
     static let shared = AgentDisplay()
 
     static let displaySize = CGSize(width: 1920, height: 1080)
-    // Upper bounds for the polls; the observed values are far lower and are
-    // logged with OPEN_COMPUTER_USE_DEBUG_TIMING=1.
     static let displaySettle: TimeInterval = 3.0
     static let moveSettle: TimeInterval = 2.0
-    // Fallback sleeps when the observation SPIs are unavailable.
     static let displayFallbackSettle: TimeInterval = 0.5
     static let moveFallbackSettle: TimeInterval = 1.0
     static let linger = InputTiming.milliseconds("OPEN_COMPUTER_USE_AGENT_DISPLAY_LINGER_MS", default: 15_000)
@@ -144,7 +117,6 @@ final class AgentDisplay: @unchecked Sendable {
         return parked.filter { $0.value.pid == pid }.map(\.key)
     }
 
-    /// Move `window` onto the agent display. Returns the display bounds.
     @discardableResult
     func park(windowID: CGWindowID, pid: pid_t, window: AXUIElement) throws -> CGRect {
         lock.lock()
@@ -170,9 +142,6 @@ final class AgentDisplay: @unchecked Sendable {
         return bounds
     }
 
-    /// Wait until the window's frame sits inside the display and, when the
-    /// Space SPI is available, WindowServer also reports it on one of the
-    /// display's Spaces. Space membership alone precedes the frame update.
     private func waitForWindow(_ windowID: CGWindowID, toLandOn spaceIDs: Set<UInt64>, or bounds: CGRect) {
         let spi = SkyLightSPI.shared
         let landed = waitUntil(timeout: Self.moveSettle) {
@@ -207,7 +176,6 @@ final class AgentDisplay: @unchecked Sendable {
             && abs(frame.minY - originalPosition.y) < tolerance
     }
 
-    /// Put a parked window back where it was.
     func restore(windowID: CGWindowID, lingering: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -223,9 +191,6 @@ final class AgentDisplay: @unchecked Sendable {
         do {
             try setAXPosition(entry.element, entry.originalPosition)
         } catch {
-            // A closed target no longer needs restoration. Forget it so the
-            // virtual display can still be removed. Keep live failures for a
-            // later retry instead of losing the original position.
             if Self.windowFrame(windowID) == nil {
                 parked.removeValue(forKey: windowID)
                 destroyDisplayIfIdle()
@@ -267,9 +232,6 @@ final class AgentDisplay: @unchecked Sendable {
         destroyDisplayIfIdle()
     }
 
-    /// Restore every window parked for one application. Unlike process-exit
-    /// cleanup, an explicit restore reports a live failure to the caller after
-    /// attempting the remaining windows.
     func restoreAll(pid: pid_t) throws {
         let windowIDs = parkedWindowIDs(pid: pid)
         var firstError: Error?
@@ -310,8 +272,6 @@ final class AgentDisplay: @unchecked Sendable {
         displayID = id
         TimingLog.log("agent_display.create", since: start)
 
-        // Ready means WindowServer reports the display's bounds and has given
-        // it a Space; without the Space SPI, fall back to a fixed settle.
         var newSpaces: Set<UInt64> = []
         let ready = waitUntil(timeout: Self.displaySettle) {
             guard let bounds = self.displayBounds, !bounds.isEmpty else { return false }
@@ -333,13 +293,7 @@ final class AgentDisplay: @unchecked Sendable {
         return displayBounds ?? .zero
     }
 
-    /// Put the user's displays back where they were when macOS pushed them
-    /// aside for the agent display, and the agent display past the rightmost
-    /// (see `agentDisplayOrigin`). A display mirroring another is left alone:
-    /// setting its origin would take it out of the mirror set.
     private func placeBesideUserDisplays(_ id: CGDirectDisplayID, displaysBefore: [(id: CGDirectDisplayID, bounds: CGRect, mirror: CGDirectDisplayID)], mainDisplayBefore: CGDirectDisplayID) {
-        // A hotplug, mode change, mirror change or main-display switch is not the
-        // automatic origin shift we intend to undo.
         guard CGMainDisplayID() == mainDisplayBefore,
               Set(Self.activeDisplays()) == Set(displaysBefore.map(\.id) + [id]),
               displaysBefore.allSatisfy({ CGDisplayMirrorsDisplay($0.id) == $0.mirror && CGDisplayBounds($0.id).size == $0.bounds.size }) else { return }
@@ -359,15 +313,9 @@ final class AgentDisplay: @unchecked Sendable {
         guard let x = Int32(exactly: origin.x), let y = Int32(exactly: origin.y),
               CGConfigureDisplayOrigin(config, id, x, y) == .success else { return }
         completed = true
-        // Best effort: on failure the arrangement stays as macOS made it. The
-        // configuration is invalid on return either way.
         _ = CGCompleteDisplayConfiguration(config, .forSession)
     }
 
-    /// macOS remembers windows on a display it has seen before, and the agent
-    /// display has the same identity every time: a window still on an earlier
-    /// one when it went away (the process was killed before restoring) is moved
-    /// onto every new one, off the user's screen. Each goes back where it was.
     private func returnRememberedWindows(_ before: [CGWindowID: (pid: pid_t, frame: CGRect)], userDisplays: [CGRect]) {
         guard let bounds = displayBounds else { return }
         let current = Self.appWindows()
@@ -388,7 +336,6 @@ final class AgentDisplay: @unchecked Sendable {
             guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
                   let element = (windows as? [AXUIElement])?.first(where: { SkyLightSPI.shared.windowID(for: $0) == windowID })
             else { continue }
-            // Do not undo a later user/app move while AX enumeration was pending.
             guard Self.windowFrame(windowID) == current[windowID]?.frame else { continue }
             AXUIElementSetMessagingTimeout(element, 0.1)
             try? setAXPosition(element, origin)
@@ -403,9 +350,6 @@ final class AgentDisplay: @unchecked Sendable {
         return Array(ids.prefix(Int(count)))
     }
 
-    /// App windows and their frames, keyed by window ID, on every Space: macOS
-    /// also moves a window on a Space the user is not looking at (behind a
-    /// full-screen app) onto the agent display.
     private static func appWindows() -> [CGWindowID: (pid: pid_t, frame: CGRect)] {
         let infoList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var windows: [CGWindowID: (pid: pid_t, frame: CGRect)] = [:]

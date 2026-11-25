@@ -1,10 +1,6 @@
 import ApplicationServices
 import Foundation
 
-/// Which control a snapshot showed at an index: its role, subrole, name (title, else description) and identifier,
-/// and its value only where the value is what names it (static text, a pop-up's shown choice). A field's value is
-/// what was typed into it and a checkbox's is its state; they change every time the control is used, so they are
-/// left out.
 struct ElementIdentity: Equatable {
     let role: String?
     let subrole: String?
@@ -37,8 +33,6 @@ struct ElementIdentity: Equatable {
         }
     }
 
-    /// Read identity without walking or rebinding to a different, same-named control.
-    /// Read the current role/subrole before requesting any value, preserving password protection.
     static func read(_ element: AXUIElement) throws -> ElementIdentity? {
         let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute] as [String]
         var values: CFArray?

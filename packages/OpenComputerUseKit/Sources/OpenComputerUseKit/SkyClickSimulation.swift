@@ -77,9 +77,6 @@ func skyClickEventRecipe(clickCount: Int) throws -> [SkyClickEventStep] {
     return steps
 }
 
-/// The window must still exist and belong to the snapshot's process. It does
-/// not need to be on-screen: SkyLight routes by window id, so a covered window
-/// or one on another Space is a valid target (verified live on macOS 27).
 func skyClickWindowMatchesTarget(
     windowInfo: [[String: Any]],
     windowID: CGWindowID,
@@ -93,7 +90,6 @@ enum SkyClickDispatcher {
     private static let primerWindowPoint = CGPoint(x: -1, y: -1)
     private static let dispatchLock = NSLock()
 
-    // Raw private event fields used by the Chromium-compatible Cua Driver path.
     private enum EventField {
         static let gesturePhase: UInt32 = 0
         static let clickState: UInt32 = 1
@@ -131,9 +127,6 @@ enum SkyClickDispatcher {
             throw ComputerUseError.message("Failed to create SkyLight HID event source.")
         }
 
-        // Cua uses the nanosecond component of wall-clock time here, which is
-        // always below one billion. Keep the same narrow raw-field range;
-        // WindowServer does not publish field 58's accepted width.
         let clickGroupID = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
 
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -173,10 +166,6 @@ enum SkyClickDispatcher {
                     spi: spi
                 )
 
-                // The current Cua Driver Chromium recipe deliberately posts through
-                // both channels: SkyLight reaches Chromium/Catalyst while the public
-                // path preserves AppKit compatibility. This is one dispatch policy,
-                // not a retry after an observed failure.
                 try spi.postToPid(event, pid: target.pid)
                 event.postToPid(target.pid)
 
@@ -193,9 +182,6 @@ enum SkyClickDispatcher {
         }
 
         if let focusContext {
-            // SkyLight delivery is asynchronous. Keep the target's AppKit
-            // synthetic active state long enough for Chromium's renderer hop
-            // to consume the final mouse-up before deactivating only the target.
             let rendererSettle = 0.100 * InputTiming.skyClickDelayScale
             if rendererSettle > 0 {
                 Thread.sleep(forTimeInterval: rendererSettle)

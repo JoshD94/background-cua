@@ -36,7 +36,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
         scroll.documentView = stack
         stack.frame = NSRect(x: 0, y: 0, width: 500, height: 30 * 26 + 120)
         window.contentView = scroll
-        window.orderFront(nil) // no makeKey, no activate: the accessory app never becomes frontmost
+        window.orderFront(nil)
         let ttl = Double(CommandLine.arguments.dropFirst().first(where: { Double($0) != nil }) ?? "900") ?? 900
         DispatchQueue.main.asyncAfter(deadline: .now() + ttl) { NSApp.terminate(nil) }
     }

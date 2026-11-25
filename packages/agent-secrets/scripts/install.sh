@@ -5,7 +5,7 @@ dest=${AGENT_SECRETS_PREFIX:-$HOME/.local/share/agent-secrets}
 umask 077
 mkdir -p "$dest" "$HOME/.local/bin" "$HOME/.config/agent-secrets/secrets" "$HOME/.local/state/agent-secrets"
 chmod 700 "$HOME/.config/agent-secrets" "$HOME/.config/agent-secrets/secrets" "$HOME/.local/state/agent-secrets"
-rm -rf "$dest/agent_secrets" "$dest/bin"
+rm -rf "${dest:?}/agent_secrets" "${dest:?}/bin"
 cp -R "$src/agent_secrets" "$src/bin" "$dest/"
 find "$dest" -name __pycache__ -type d -prune -exec rm -rf {} +
 chmod 755 "$dest/bin/agent-secrets" "$dest/bin/agent-secrets-askpass"

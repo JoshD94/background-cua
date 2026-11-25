@@ -37,8 +37,6 @@ public final class StdioMCPServer {
         defer { endSession() }
         let requests = MCPStdinRequests()
         while let request = requests.next() {
-            // This thread's autorelease pool never drains on its own: each response's encoded
-            // bytes (a screenshot's base64 among them) stayed alive for the whole session.
             autoreleasepool {
                 let response = handle(line: request.line)
                 if requests.finish(), let response {
@@ -55,7 +53,6 @@ public final class StdioMCPServer {
             }
 
             let method = payload["method"] as? String
-            // A message without an id is a notification, which JSON-RPC never answers.
             guard let id = payload["id"] else {
                 if method == "notifications/turn-ended" {
                     endSession()
@@ -130,9 +127,6 @@ public final class StdioMCPServer {
         }
     }
 
-    /// Release state that is scoped to one MCP client session. App-hosted MCP
-    /// connections call this explicitly because they use `handle(line:)`
-    /// instead of the stdio `run()` loop.
     public func endSession() {
         service.clearQueryIndexes()
         backgroundStateReset()
@@ -167,10 +161,6 @@ public final class StdioMCPServer {
     }
 }
 
-/// The requests of a stdio MCP session. Lines are read on their own thread, so a `notifications/cancelled` is seen while
-/// a request runs; the caller still handles requests one at a time, in order. A cancelled request that hasn't started
-/// never runs. One that is running finishes (an action can't be stopped halfway), but its answer is dropped, as MCP
-/// asks of a server.
 public final class MCPStdinRequests: @unchecked Sendable {
     public struct Request {
         public let line: String
@@ -186,7 +176,6 @@ public final class MCPStdinRequests: @unchecked Sendable {
     public init(readLine: @escaping @Sendable () -> String? = { Swift.readLine(strippingNewline: true) }) {
         Thread { [self] in
             while let line = readLine() {
-                // No run loop drains this thread's autorelease pool either.
                 if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { autoreleasepool { add(line) } }
             }
             condition.lock()
@@ -196,7 +185,6 @@ public final class MCPStdinRequests: @unchecked Sendable {
         }.start()
     }
 
-    /// The next request in order, waiting for one; nil once the input has ended and every request was handled.
     public func next() -> Request? {
         condition.lock()
         defer { condition.unlock() }
@@ -208,7 +196,6 @@ public final class MCPStdinRequests: @unchecked Sendable {
         return request
     }
 
-    /// Ends the request from `next`; false when it was cancelled while it ran, so its answer is dropped.
     public func finish() -> Bool {
         condition.lock()
         defer { condition.unlock() }
@@ -235,7 +222,6 @@ public final class MCPStdinRequests: @unchecked Sendable {
         condition.signal()
     }
 
-    /// A JSON-RPC id as a key: 7 and "7" are different ids.
     private static func key(_ id: Any?) -> String? {
         switch id {
         case let text as String: "s:" + text

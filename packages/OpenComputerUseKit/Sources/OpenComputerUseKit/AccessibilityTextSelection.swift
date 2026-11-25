@@ -1,7 +1,6 @@
 import ApplicationServices
 import Foundation
 
-/// AX range access shared by the service and isolated real-widget tests.
 enum AccessibilityTextSelection {
     static func readRange(of element: AXUIElement) -> CFRange? {
         var value: CFTypeRef?
@@ -24,8 +23,6 @@ enum AccessibilityTextSelection {
     }
 }
 
-/// Verify the requested effect even when full action read-back is disabled.
-/// Closures allow race/refusal tests without modifying a real application's state.
 func applyVerifiedTextSelection(
     target: TextSelectionTarget,
     originalValue: String,

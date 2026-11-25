@@ -3,15 +3,12 @@ import XCTest
 @testable import OpenComputerUseKit
 
 final class AppDiscoveryTests: XCTestCase {
-    /// Batched current item attributes must agree with the independent full scan
-    /// that reads each attribute separately; cached query values can be stale.
     func testRecentAppsMatchAFullSpotlightScan() throws {
         let cutoff = AppDiscovery.recentUsageCutoff()
         let listed = AppDiscovery.SpotlightAppIndex.recentApps(cutoffDate: cutoff).map {
             "\($0.bundleIdentifier) \($0.lastUsed.map { "\($0)" } ?? "-") \($0.uses ?? -1)"
         }
         let expected = try fullScan(cutoff: cutoff)
-        // Spotlight does not define tie order; listCatalog applies its own final ordering.
         XCTAssertTrue(listed.sorted() == expected.sorted(), "Recent Spotlight record values differ: optimized=\(listed.count), reference=\(expected.count)")
     }
 
@@ -47,8 +44,6 @@ final class AppDiscoveryTests: XCTestCase {
                   lastUsed >= cutoff else { return nil }
             return (id, lastUsed, (MDItemCopyAttribute(item, uses) as? NSNumber)?.intValue ?? -1)
         }
-        // Independently normalize duplicate installations after the full scan.
-        // MDQuery's iteration order is not a reliable deduplication policy.
         var seen: Set<String> = []
         return records.sorted {
             $0.date != $1.date ? $0.date > $1.date : $0.count > $1.count
