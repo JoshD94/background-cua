@@ -50,7 +50,10 @@ const PAGES = {
 function fakeBrowser() {
   const tabs = new Map();
   const fills = [];
+  const calls = {};
+  const attached = new Set();
   let nextId = 100;
+  let findSupported = true;
   const browser = {
     navigateLater(url, ms) { const tab = browser.current; tab.status = "loading"; setTimeout(() => { load(tab, url); }, ms); },
   };
@@ -61,12 +64,22 @@ function fakeBrowser() {
   }
   function snapshot(tab, limit) {
     const { page } = tab;
-    return { url: tab.url, title: page.title, visibility: "hidden", hasFocus: false, readyState: "complete", text: page.text,
+    return { url: tab.url, title: page.title, visibility: page.hasFocus ? "visible" : "hidden", hasFocus: Boolean(page.hasFocus), readyState: "complete", text: page.text,
       elements: page.elements.slice(0, limit).map(({ onClick, ...e }) => ({ ...e, ...(e.tag === "input" && e.type !== "password" ? { value: page.values[e.index] ?? "" } : {}), ...(e.type === "password" ? { filled: Boolean(page.values[e.index]) } : {}) })) };
   }
   async function rpc(method, params = {}) {
     const [backend, name] = method.split(/:(.*)/s);
+    calls[name] = (calls[name] ?? 0) + 1;
     if (backend === "obu") {
+      const known = id => { if (!tabs.has(id)) throw new Error(`Tab ${id} is not part of browser session cua-1`); };
+      if (name === "attach") { known(params.tabId); attached.add(params.tabId); return {}; }
+      if (name === "detach") { attached.delete(params.tabId); return {}; }
+      if (name === "executeCdp") {
+        if (!attached.has(params.target.tabId)) throw new Error("Debugger unattached");
+        if (params.method === "Runtime.evaluate") return { result: { value: `eval:${params.commandParams.expression}` } };
+        return {};
+      }
+      if (name === "claimUserTab") { if (!tabs.has(params.tabId)) throw new Error(`No tab with id: ${params.tabId}.`); return {}; }
       if (name === "createTab") {
         const tab = { id: nextId++ };
         tabs.set(tab.id, tab);
@@ -74,13 +87,19 @@ function fakeBrowser() {
         return { id: tab.id, url: tab.url, title: tab.page.title, active: true, ...(params.wait ? { loaded: true, status: "complete" } : {}) };
       }
       if (name === "navigate") { load(tabs.get(params.tabId), params.url); return { loaded: true }; }
-      if (name === "tabStatus") return { status: tabs.get(params.tabId).status };
+      if (name === "tabStatus") return { status: tabs.get(params.tabId).status, active: false };
       if (name === "getUserTabs" || name === "getTabs") return [...tabs.values()].map(t => ({ id: t.id, url: t.url, title: t.page.title }));
-      if (name === "finalizeTabs") { tabs.clear(); return { closed: true }; }
+      if (name === "finalizeTabs") { tabs.clear(); attached.clear(); return {}; }
       if (name === "quietAction") {
         const tab = tabs.get(params.tabId);
         browser.current = tab;
+        if (!tab) throw new Error(`Tab ${params.tabId} is not part of browser session cua-1`);
         if (tab.status === "loading") throw new Error("Frame was removed");
+        if (params.action === "find") {
+          if (!findSupported) throw new Error(`No element for ${params.selector}`);
+          if (params.selector === "!!") throw new Error("Failed to execute 'querySelector' on 'Document': '!!' is not a valid selector.");
+          return { found: params.value == null || tab.page.text.toLowerCase().includes(String(params.value).toLowerCase()) };
+        }
         if (params.action === "snapshot") return snapshot(tab, params.limit ?? 300);
         if (params.action === "read") {
           if (params.selector && params.selector !== "body") throw new Error(`No element for ${params.selector}`);
@@ -109,15 +128,20 @@ function fakeBrowser() {
     }
     throw new Error(`unexpected ${method}`);
   }
-  return { rpc, tabs, fills };
+  return { rpc, tabs, fills, calls, attached, load, set findSupported(v) { findSupported = v; } };
 }
 
 function harness() {
   const browser = fakeBrowser();
   let lines = [];
   const output = { write: value => lines.push(String(value)), emitImage: async () => lines.push("[image]") };
-  const { api: cua, flushDirty } = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS" });
-  const call = async fn => { lines = []; await fn(); await flushDirty(); return lines.join("\n"); };
+  const { api: cua, flushDirty, beginCall, endCall } = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS" });
+  const call = async fn => {
+    lines = [];
+    beginCall();
+    try { await fn(); await flushDirty(); } finally { await endCall(); }
+    return lines.join("\n");
+  };
   return { cua, call, browser };
 }
 
@@ -221,4 +245,57 @@ test("modules: save, list and use", async () => {
     delete process.env.CUA_MODULES_DIR;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("evaluate attaches the debugger once per call and detaches at the end", async () => {
+  const { cua, call, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  const before = { ...browser.calls };
+  const values = [];
+  await call(async () => { for (let i = 0; i < 50; i++) values.push(await tab.evaluate(`1 + ${i}`)); });
+  assert.equal(values[49], "eval:1 + 49");
+  assert.equal(browser.calls.attach - (before.attach ?? 0), 1);
+  assert.equal(browser.calls.detach - (before.detach ?? 0), 1);
+  assert.equal(browser.calls.executeCdp - (before.executeCdp ?? 0), 52);
+  assert.equal(browser.attached.size, 0);
+  const header = await call(async () => { await tab.evaluate("1"); browser.tabs.get(tab.id).page.hasFocus = true; await tab.getAXState({ full: true }); });
+  assert.match(header, /\[hidden\]/);
+  await call(async () => { browser.attached.clear(); values.push(await tab.evaluate("2")); });
+  assert.equal(values.at(-1), "eval:2");
+});
+
+test("evaluate re-attaches when the debugger dropped mid-call", async () => {
+  const { cua, call, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  let value;
+  await call(async () => { await tab.evaluate("1"); browser.attached.clear(); value = await tab.evaluate("3"); });
+  assert.equal(value, "eval:3");
+});
+
+test("tab.waitFor waits for text, a gone state, and times out with the page", async () => {
+  const { cua, call, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  setTimeout(() => { browser.tabs.get(tab.id).page.text += "\nLoaded later"; }, 150);
+  const started = Date.now();
+  assert.equal(await tab.waitFor("loaded later"), true);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(await tab.waitFor({ text: "nothing here", gone: true }), true);
+  await assert.rejects(tab.waitFor("never", { timeout: 200 }), /tab\.waitFor\("never"\) timed out after 200 ms/);
+  await assert.rejects(tab.waitFor({ selector: "!!" }), /not a valid selector/);
+  browser.findSupported = false;
+  setTimeout(() => { browser.tabs.get(tab.id).page.text += "\nFallback text"; }, 100);
+  assert.equal(await tab.waitFor("Fallback text", { timeout: 2000 }), true);
+  assert.equal(await call(() => tab.waitFor()), "");
+});
+
+test("a closed or stale tab id gets a clear error, and finalize forgets dirty tabs", async () => {
+  const { cua, call } = harness();
+  await assert.rejects(cua.getTab(454176403), /Tab 454176403 is closed or no longer in this cua session/);
+  const tab = await cua.open("https://site.test/article", { state: false });
+  await assert.rejects(call(async () => { await tab.click("Share"); throw new Error("stop"); }), /stop/);
+  const started = Date.now();
+  const out = await call(() => cua.finalize());
+  assert.ok(Date.now() - started < 500);
+  assert.doesNotMatch(out, /unavailable/);
+  await assert.rejects(tab.read(), /Tab 100 is closed or no longer in this cua session/);
 });

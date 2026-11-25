@@ -23,9 +23,11 @@ export function createCua({ rpc, output, documentation }) {
   const lastState = new Map();
   const seen = new Set();
   const dirty = new Set();
+  const attached = new Set();
   let docsShown = false;
 
   const write = (value, id) => output().write(value, id);
+  const echo = value => { output().echoed?.add(value); return value; };
 
   function present(key, text, options = {}) {
     const previous = lastState.get(key);
@@ -41,7 +43,7 @@ export function createCua({ rpc, output, documentation }) {
     }
     if (options.emit !== false) write(shown, "cua.state");
     if (!options.baseline) seen.add(key);
-    return shown;
+    return options.emit !== false ? echo(shown) : shown;
   }
 
   async function ocu(tool, args, timeoutMs) {
@@ -54,12 +56,14 @@ export function createCua({ rpc, output, documentation }) {
     const image = imagesOf(result)[0];
     if (!image) throw new Error(textOf(result) || "No screenshot returned");
     const bytes = Buffer.from(image.data, "base64");
-    if (options.emit !== false) await output().emitImage({ bytes, mimeType: image.mimeType });
-    return { bytes, mimeType: image.mimeType, note: textOf(result) };
+    const shot = { bytes, mimeType: image.mimeType, note: textOf(result) };
+    if (options.emit === false) return shot;
+    await output().emitImage({ bytes, mimeType: image.mimeType });
+    return echo(shot);
   }
 
   const ctx = {
-    rpc, write, present, dirty, ocu, emitScreenshot,
+    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => rpc(`obu:${method}`, params, timeoutMs),
     host: (name, params, timeoutMs) => rpc(`host:${name}`, params, timeoutMs),
@@ -109,8 +113,9 @@ export function createCua({ rpc, output, documentation }) {
     },
     async credentials(query, options = {}) {
       const items = await rpc("host:credentials", { query: query ?? null, url: options.url ?? null });
-      if (options.emit !== false) write(items.map(i => `${i.id} ${i.name}${i.uris?.length ? ` — ${i.uris.slice(0, 3).join(", ")}` : ""}${i.has_totp ? " [totp]" : ""}`).join("\n") || "(no matching vault items)", "cua.credentials");
-      return items;
+      if (options.emit === false) return items;
+      write(items.map(i => `${i.id} ${i.name}${i.uris?.length ? ` — ${i.uris.slice(0, 3).join(", ")}` : ""}${i.has_totp ? " [totp]" : ""}`).join("\n") || "(no matching vault items)", "cua.credentials");
+      return echo(items);
     },
     async use(name) {
       checkModuleName(name);
@@ -132,8 +137,9 @@ export function createCua({ rpc, output, documentation }) {
         }
       }
       const list = [...found].map(([name, description]) => ({ name, description }));
-      if (options.emit !== false) write(list.map(m => `${m.name}: ${m.description}`).join("\n") || "(no modules)", "cua.modules");
-      return list;
+      if (options.emit === false) return list;
+      write(list.map(m => `${m.name}: ${m.description}`).join("\n") || "(no modules)", "cua.modules");
+      return echo(list);
     },
     saveModule(name, source) {
       checkModuleName(name);
@@ -163,5 +169,16 @@ export function createCua({ rpc, output, documentation }) {
     }
   }
 
-  return { api, flushDirty };
+  function beginCall() {
+    attached.clear();
+    dirty.clear();
+  }
+
+  async function endCall() {
+    const tabIds = [...attached];
+    attached.clear();
+    await Promise.all(tabIds.map(tabId => ctx.obu("detach", { tabId }, 5000).catch(() => {})));
+  }
+
+  return { api, flushDirty, beginCall, endCall };
 }

@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { isLabel, isObject, pick, textOf } from "./util.mjs";
 
 const matchLine = m => `${m.element_index ?? m.index} ${m.role ?? ""} ${JSON.stringify(m.title ?? m.text ?? m.value ?? m.description ?? "")}`.trim();
@@ -38,6 +39,7 @@ export function createApps(ctx) {
     binding = Object.freeze({
       kind: "app",
       name: app,
+      [inspect.custom]: () => `[app ${app}]`,
       async getAXState(options = {}) {
         if (!isObject(options)) throw new Error("getAXState expects an options object");
         const args = { ...pinned, include_screenshot: Boolean(options.screenshot),
@@ -51,8 +53,9 @@ export function createApps(ctx) {
       async query(options = {}) {
         const spec = typeof options === "string" ? { text: options } : options;
         const matches = await query(spec, spec.exact);
-        if (spec.emit !== false) ctx.write(matches.map(matchLine).join("\n") || "(no matches)", "cua.query");
-        return matches;
+        if (spec.emit === false) return matches;
+        ctx.write(matches.map(matchLine).join("\n") || "(no matches)", "cua.query");
+        return ctx.echo(matches);
       },
       async click(targetOrIndex, options = {}) {
         const args = Array.isArray(targetOrIndex) ? { x: targetOrIndex[0], y: targetOrIndex[1] }
@@ -89,13 +92,15 @@ export function createApps(ctx) {
     },
     async listApps(options = {}) {
       const lines = textOf(await ctx.ocu("list_apps", {})).split("\n").filter(Boolean);
-      if (options.emit !== false) ctx.write(lines.join("\n"), "cua.state");
-      return lines;
+      if (options.emit === false) return lines;
+      ctx.write(lines.join("\n"), "cua.state");
+      return ctx.echo(lines);
     },
     async listWindows(app, options = {}) {
       const text = textOf(await ctx.ocu("window_list", app ? { app } : {}));
-      if (options.emit !== false) ctx.write(text, "cua.state");
-      return text;
+      if (options.emit === false) return text;
+      ctx.write(text, "cua.state");
+      return ctx.echo(text);
     },
   };
 }

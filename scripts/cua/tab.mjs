@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { compactText, findSubmit, imageSize, loginFields, pickElement, tabRole, textChanges } from "./elements.mjs";
 import { clip, isLabel, isObject, sleep } from "./util.mjs";
 
@@ -50,17 +51,36 @@ function resizeJpeg(bytes, maxEdge) {
   }));
 }
 
+const CLOSED = /is not part of browser session|No tab with id/;
+const closedTab = (error, tabId) => CLOSED.test(String(error?.message)) ? new Error(`Tab ${tabId} is closed or no longer in this cua session (agent tabs close when their session ends); cua.listTabs() shows open tabs, cua.open(url) starts a new one`) : error;
+const UNATTACHED = /Debugger unattached|not attached|Detached while handling/i;
+
 const signature = snap => JSON.stringify([snap.url, snap.title, (snap.elements ?? []).map(e => [e.index, e.label, e.value, e.checked, e.filled, e.visible]), snap.text]);
 
 export function createTabs(ctx) {
   const userTabs = async () => (await ctx.obu("getUserTabs", {})) ?? [];
-  const cdp = (tabId, method, commandParams = {}) => ctx.obu("executeCdp", { target: { tabId }, method, commandParams }, 17_000);
+  const onTab = (method, params, timeoutMs) => ctx.obu(method, params, timeoutMs).catch(error => { throw closedTab(error, params.tabId ?? params.target?.tabId); });
+  const cdp = (tabId, method, commandParams = {}) => onTab("executeCdp", { target: { tabId }, method, commandParams }, 17_000);
+
+  async function attach(tabId) {
+    if (ctx.attached.has(tabId)) return;
+    await onTab("attach", { tabId });
+    ctx.attached.add(tabId);
+    await Promise.all([
+      cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {}),
+      cdp(tabId, "Page.setWebLifecycleState", { state: "active" }).catch(() => {}),
+    ]);
+  }
 
   async function withDebugger(tabId, fn) {
-    await ctx.obu("attach", { tabId });
-    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
-    await cdp(tabId, "Page.setWebLifecycleState", { state: "active" }).catch(() => {});
-    try { return await fn(); } finally { await ctx.obu("detach", { tabId }).catch(() => {}); }
+    await attach(tabId);
+    try { return await fn(); }
+    catch (error) {
+      if (!UNATTACHED.test(String(error?.message))) throw error;
+      ctx.attached.delete(tabId);
+      await attach(tabId);
+      return fn();
+    }
   }
 
   function bind(info) {
@@ -71,7 +91,7 @@ export function createTabs(ctx) {
     let lastUrl = null;
     let settleNext = false;
     const status = () => ctx.obu("tabStatus", { tabId }, 5000).catch(() => null);
-    const quiet = (action, selector, value, extra = {}) => ctx.obu("quietAction", { tabId, action, selector, value, ...extra }, 12_000);
+    const quiet = (action, selector, value, extra = {}) => onTab("quietAction", { tabId, action, selector, value, ...extra }, 12_000);
     async function snapshot(limit = 300, textLimit) {
       try { return await quiet("snapshot", null, null, { limit, ...(textLimit !== undefined ? { textLimit } : {}) }); }
       catch (error) {
@@ -107,7 +127,7 @@ export function createTabs(ctx) {
         if ((await status())?.status === "loading" && Date.now() < deadline) { await sleep(100); continue; }
         let snap;
         try { snap = await snapshot(options.maxNodes ?? 300); }
-        catch (error) { if (Date.now() > deadline) throw error; await sleep(150); continue; }
+        catch (error) { if (Date.now() > deadline || /is closed or no longer/.test(error.message)) throw error; await sleep(150); continue; }
         if (snap.readyState && snap.readyState !== "complete" && Date.now() < Math.min(deadline, started + 2500)) { await sleep(100); continue; }
         const sig = signature(snap);
         if (sig === previous || Date.now() > deadline) return snap;
@@ -115,7 +135,7 @@ export function createTabs(ctx) {
         await sleep(80);
       }
     }
-    async function waitFor(predicate, ms) {
+    async function waitUntil(predicate, ms) {
       const deadline = Date.now() + ms;
       await sleep(60);
       for (;;) {
@@ -127,8 +147,47 @@ export function createTabs(ctx) {
         await sleep(150);
       }
     }
+    let findMissing = false;
+    async function present(spec) {
+      if (!findMissing) {
+        try { return (await quiet("find", spec.selector ?? null, spec.text ?? null))?.found === true; }
+        catch (error) { if (!/Unknown quietAction|No element for/.test(error.message)) throw error; findMissing = true; }
+      }
+      if (spec.selector != null) {
+        try { await quiet("read", spec.selector, null); } catch (error) { if (/No element for/.test(error.message)) return false; throw error; }
+        if (spec.text == null) return true;
+      }
+      return String((await quiet("read", spec.selector ?? null, null))?.text ?? "").toLowerCase().includes(String(spec.text).toLowerCase());
+    }
+    async function waitFor(target, options = {}) {
+      if (isObject(target) && target.text === undefined && target.selector === undefined) { options = target; target = undefined; }
+      const spec = typeof target === "string" ? { text: target } : isObject(target) ? target : {};
+      const timeout = options.timeout ?? spec.timeout ?? 15_000;
+      const gone = Boolean(options.gone ?? spec.gone);
+      if (spec.text == null && spec.selector == null) {
+        await settled({ settleMs: timeout });
+        return true;
+      }
+      const deadline = Date.now() + timeout;
+      let last = null;
+      for (let delay = 50; ; delay = Math.min(delay * 1.5, 250)) {
+        try {
+          if (await present(spec) !== gone) return true;
+          last = null;
+        } catch (error) {
+          if (/is closed or no longer|not a valid selector/.test(error.message)) throw error;
+          last = error;
+        }
+        if (Date.now() + delay > deadline) break;
+        await sleep(delay);
+      }
+      const what = spec.selector != null ? `selector ${JSON.stringify(spec.selector)}` : JSON.stringify(spec.text);
+      const page = (await status())?.url;
+      throw new Error(`tab.waitFor(${what}${gone ? ", gone" : ""}) timed out after ${timeout} ms${page ? ` on ${page}` : ""}${last ? ` (last error: ${last.message})` : ""}`);
+    }
     async function pageState(options = {}) {
-      const snap = options.settle ? await settled(options) : await snapshot(options.maxNodes ?? 300);
+      let snap = options.settle ? await settled(options) : await snapshot(options.maxNodes ?? 300);
+      if (ctx.attached.has(tabId)) snap = { ...snap, visibility: (await status())?.active ? "visible" : "hidden", hasFocus: false };
       ctx.dirty.delete(binding);
       const parts = renderTabParts(tabId, snap, options);
       const previousText = lastText;
@@ -153,8 +212,9 @@ export function createTabs(ctx) {
         const size = imageSize(bytes);
         if (size && Math.max(size.width, size.height) > maxEdge * 1.05 && params.format === "jpeg") bytes = await resizeJpeg(bytes, maxEdge);
         const mimeType = params.format === "png" ? "image/png" : "image/jpeg";
-        if (options.emit !== false) await ctx.emitImage({ bytes, mimeType });
-        return { bytes, mimeType };
+        if (options.emit === false) return { bytes, mimeType };
+        await ctx.emitImage({ bytes, mimeType });
+        return ctx.echo({ bytes, mimeType });
       });
     }
     async function visibleWindow() {
@@ -172,7 +232,7 @@ export function createTabs(ctx) {
       const done = () => {
         const message = `${steps.join(" · ")}${snap?.url ? ` → ${snap.url}` : ""}`;
         ctx.write(message, "cua.login");
-        return message;
+        return ctx.echo(message);
       };
       const fill = async (element, field) => {
         const reply = await ctx.host("fillTabCredential", { tabId, element: element.index, field, item });
@@ -189,7 +249,7 @@ export function createTabs(ctx) {
       const advance = async (field, gone) => {
         const url = snap.url;
         await press(field.index);
-        return waitFor(s => s.url !== url || !fieldsOf(s)[gone], Math.min(timeoutMs, 8000));
+        return waitUntil(s => s.url !== url || !fieldsOf(s)[gone], Math.min(timeoutMs, 8000));
       };
       ctx.dirty.add(binding);
       settleNext = true;
@@ -200,7 +260,7 @@ export function createTabs(ctx) {
         if (fields.user && !fields.password && !fields.otp) {
           if (!submit) return done();
           await press(fields.user.index);
-          const next = await waitFor(s => { const f = fieldsOf(s); return f.password || f.otp; }, timeoutMs);
+          const next = await waitUntil(s => { const f = fieldsOf(s); return f.password || f.otp; }, timeoutMs);
           if (!next) { steps.push("no password field appeared"); throw stop; }
           fields = fieldsOf(snap = next);
         }
@@ -212,7 +272,7 @@ export function createTabs(ctx) {
           fields = fieldsOf(snap = next);
         }
         if (options.totp === true && !fields.otp) {
-          const next = await waitFor(s => fieldsOf(s).otp, timeoutMs);
+          const next = await waitUntil(s => fieldsOf(s).otp, timeoutMs);
           if (next) fields = fieldsOf(snap = next);
         }
         if (options.totp !== false && fields.otp && !fields.password) {
@@ -229,6 +289,7 @@ export function createTabs(ctx) {
     binding = Object.freeze({
       kind: "tab",
       id: tabId,
+      [inspect.custom]: () => `[tab ${tabId}]`,
       async getAXState(options = {}) {
         const settle = options.settle ?? (options.auto && settleNext);
         settleNext = false;
@@ -240,8 +301,9 @@ export function createTabs(ctx) {
         const needle = String(options.text ?? "").toLowerCase();
         const lines = renderTabParts(tabId, { ...snap, text: "" }, { all: true }).state.split("\n").slice(1);
         const matches = lines.filter(line => /^\d+ /.test(line) && (!needle || line.toLowerCase().includes(needle)) && (!options.role || line.split(" ")[1] === options.role)).slice(0, options.limit ?? 20);
-        if (options.emit !== false) ctx.write(matches.join("\n") || "(no matches)", "cua.query");
-        return matches;
+        if (options.emit === false) return matches;
+        ctx.write(matches.join("\n") || "(no matches)", "cua.query");
+        return ctx.echo(matches);
       },
       async read(selector = null, options = {}) {
         if (isObject(selector)) { options = selector; selector = null; }
@@ -259,8 +321,9 @@ export function createTabs(ctx) {
         if (main && from === 0) lines.push('(main content; tab.read("body") for the whole page)');
         lines.push(slice);
         if (rest > 0) lines.push(`… ${rest} more chars: tab.read(${selector == null ? "" : `${JSON.stringify(selector)}, `}{ from: ${from + slice.length} })`);
-        if (options.emit !== false) ctx.write(lines.join("\n"), "cua.text");
-        return slice;
+        if (options.emit === false) return slice;
+        ctx.write(lines.join("\n"), "cua.text");
+        return ctx.echo(slice);
       },
       click: target => act("click", target),
       fill: (target, value) => act("fill", target, String(value), "fill"),
@@ -272,6 +335,7 @@ export function createTabs(ctx) {
         return ctx.host("fillTabCredential", { tabId, element: element.index, field: options.field ?? "password", item: await ctx.resolveItem(options.item) });
       },
       login,
+      waitFor,
       async evaluate(expression) {
         if (await ctx.host("isSealed", { tabId })) throw new Error("evaluate is off for this tab after a credential fill; navigate with tab.goto() first");
         return withDebugger(tabId, async () => {
@@ -305,7 +369,11 @@ export function createTabs(ctx) {
 
   async function findTab(reference) {
     const tabs = await userTabs();
-    if (Number.isSafeInteger(reference)) return tabs.find(t => t.id === reference) ?? { id: reference };
+    if (Number.isSafeInteger(reference)) {
+      const tab = tabs.find(t => t.id === reference);
+      if (!tab) throw closedTab(new Error("No tab with id"), reference);
+      return tab;
+    }
     if (isObject(reference) && reference.url) {
       const matches = tabs.filter(t => t.url === reference.url);
       if (matches.length !== 1) throw new Error(`${matches.length} tabs have URL ${reference.url}`);
@@ -334,7 +402,7 @@ export function createTabs(ctx) {
       ctx.showDocs();
       const info = await findTab(reference);
       const own = new Set(((await ctx.obu("getTabs", {})) ?? []).map(t => t.id));
-      if (!own.has(info.id)) await ctx.obu("claimUserTab", { tabId: info.id });
+      if (!own.has(info.id)) await onTab("claimUserTab", { tabId: info.id });
       const { binding } = bind(info);
       if (options.initialState !== false) await binding.getAXState({ full: true, ...options });
       return binding;
@@ -354,14 +422,17 @@ export function createTabs(ctx) {
     },
     async listTabs(options = {}) {
       const tabs = await userTabs();
-      if (options.emit !== false) ctx.write(tabs.map(formatTab).join("\n") || "(no tabs)", "cua.state");
-      return tabs;
+      if (options.emit === false) return tabs;
+      ctx.write(tabs.map(formatTab).join("\n") || "(no tabs)", "cua.state");
+      return ctx.echo(tabs);
     },
     async finalize(options = {}) {
       const keep = (options.keep ?? []).map(entry => isObject(entry) ? { tabId: entry.tabId ?? entry.id, status: entry.status ?? "handoff" } : { tabId: entry, status: "handoff" });
-      const result = await ctx.obu("finalizeTabs", { keep });
+      await ctx.obu("finalizeTabs", { keep });
       ctx.forget("tab:");
-      return result;
+      for (const binding of [...ctx.dirty]) if (binding.kind === "tab") ctx.dirty.delete(binding);
+      ctx.attached.clear();
+      return "ok";
     },
   };
 }

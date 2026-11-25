@@ -1,18 +1,28 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import repl from "node:repl";
 import { PassThrough } from "node:stream";
-import { inspect } from "node:util";
+import { formatWithOptions, inspect } from "node:util";
 import { parentPort } from "node:worker_threads";
 import { createCua } from "./api.mjs";
 import { API_DOCS } from "./cua-docs.mjs";
+import { RETURN_SLOT, awaitHint, rewriteTopLevel } from "./rewrite.mjs";
 
 const owner = new AsyncLocalStorage();
 const pending = new Map();
 let nextId = 1;
 let active = null;
 
-const message = error => typeof error?.message === "string" ? error.message : String(error);
-const format = value => typeof value === "string" ? value : inspect(value, { depth: 6, breakLength: 100 });
+const INSPECT = { depth: 6, breakLength: 100 };
+const NO_RETURN = Symbol("no return");
+const format = value => typeof value === "string" ? value : inspect(value, INSPECT);
+
+function message(error) {
+  const text = typeof error?.message === "string" ? error.message : String(error);
+  if (!/\n\s*\^/.test(text)) return text;
+  const lines = text.split("\n").map(l => l.trimEnd()).filter(l => l.trim());
+  const source = lines.find(l => !/^\s*\^+$/.test(l) && l !== lines.at(-1));
+  return source ? `${lines.at(-1)} (at: ${source.trim().slice(0, 120)})` : lines.at(-1);
+}
 
 function rpc(method, params, timeoutMs = active?.timeoutMs) {
   const id = nextId++;
@@ -60,7 +70,7 @@ function owned(callback) {
   };
 }
 
-const { api, flushDirty } = createCua({ rpc, output, documentation: API_DOCS });
+const { api, flushDirty, beginCall, endCall } = createCua({ rpc, output, documentation: API_DOCS });
 const sink = new PassThrough();
 sink.resume();
 const server = repl.start({
@@ -76,29 +86,59 @@ Object.assign(server.context, {
   queueMicrotask: callback => queueMicrotask(owned(callback)),
 });
 const nodeRepl = Object.freeze({ write: (value, id) => output().write(value, id), emitImage: async value => output().emitImage(value) });
+const print = (...args) => {
+  const run = owner.getStore();
+  if (run && run === active) run.write(formatWithOptions(INSPECT, ...args), "console");
+};
+const consoleShim = Object.freeze(Object.fromEntries(["log", "info", "warn", "error", "debug", "trace", "dir"].map(name => [name, print])));
 Object.defineProperty(server.context, "nodeRepl", { value: nodeRepl });
 Object.defineProperty(server.context, "cua", { value: api });
+Object.defineProperty(server.context, "print", { value: print });
+Object.defineProperty(server.context, "console", { value: consoleShim, writable: true, configurable: true });
+Object.defineProperty(server.context, RETURN_SLOT, { value: NO_RETURN, writable: true });
 
 async function execute(code, timeoutMs) {
   const content = [];
+  const echoed = new Set();
   const run = {
     timeoutMs,
-    write(value, id) { content.push({ type: "text", text: format(value), ...(id ? { _meta: { id } } : {}) }); },
+    echoed,
+    write(value, id) {
+      const text = format(value);
+      const last = content.at(-1);
+      if (id === "console" && last?._meta?.id === "console") { last.text += `\n${text}`; return; }
+      content.push({ type: "text", text, ...(id ? { _meta: { id } } : {}) });
+    },
     async emitImage(value) { content.push({ type: "image", ...toImage(await value) }); },
   };
   active = run;
+  beginCall();
+  server.context[RETURN_SLOT] = NO_RETURN;
+  const source = rewriteTopLevel(code);
   try {
-    const value = await new Promise((resolve, reject) => {
-      run.reject = reject;
-      owner.run(run, () => server.eval(code, server.context, "cua", (error, result) => error ? reject(error) : resolve(result)));
-    });
+    let value;
+    try {
+      value = await new Promise((resolve, reject) => {
+        run.reject = reject;
+        owner.run(run, () => server.eval(source, server.context, "cua", (error, result) => error ? reject(error) : resolve(result)));
+      });
+    } catch (error) {
+      if (server.context[RETURN_SLOT] === NO_RETURN || error !== server.context[RETURN_SLOT]) throw error;
+      value = error;
+    }
+    if (typeof value?.then === "function") value = await owner.run(run, () => value);
     await owner.run(run, flushDirty);
-    if (!content.length) content.push({ type: "text", text: value === undefined ? "(no output)" : format(value) });
+    if (value !== undefined && !echoed.has(value)) content.push({ type: "text", text: format(value) });
+    if (!content.length) content.push({ type: "text", text: "(no output)" });
     return { content, isError: false };
   } catch (error) {
     content.push({ type: "text", text: `Error: ${message(error)}` });
+    const hint = awaitHint(code, error);
+    if (hint) content.push({ type: "text", text: hint });
     return { content, isError: true };
   } finally {
+    await endCall().catch(() => {});
+    server.context[RETURN_SLOT] = NO_RETURN;
     active = null;
   }
 }

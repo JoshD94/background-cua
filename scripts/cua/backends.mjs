@@ -251,15 +251,22 @@ export class SecretsEngine {
 }
 
 export function createRouter({ ocu, obu, host }) {
-  return {
-    request(method, params = {}, timeoutMs) {
+  const attached = new Set();
+  const router = {
+    async request(method, params = {}, timeoutMs) {
       const colon = method.indexOf(":");
       const backend = method.slice(0, colon), name = method.slice(colon + 1);
       if (backend === "ocu") return ocu.call(name, params, timeoutMs ?? 30_000);
-      if (backend === "obu") return obu.request(name, params, timeoutMs ?? 15_000);
       if (backend === "host" && Object.hasOwn(host, name)) return host[name](params);
-      throw new Error(`Unknown backend request ${method}`);
+      if (backend !== "obu") throw new Error(`Unknown backend request ${method}`);
+      if (name === "detach") attached.delete(params.tabId);
+      const result = await obu.request(name, params, timeoutMs ?? 15_000);
+      if (name === "attach") attached.add(params.tabId);
+      if (name === "finalizeTabs") attached.clear();
+      return result;
     },
+    detachAll: (send = router.request) => Promise.all([...attached].map(tabId => send("obu:detach", { tabId }, 5000).catch(() => {}))),
     endSession: () => ocu.endSession(),
   };
+  return router;
 }

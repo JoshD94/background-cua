@@ -17,13 +17,19 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
    A label must match one element; otherwise the error lists the candidates with their numbers.
 3. Targets you act on are re-read at the end of the call (after the page settles) and come back as a diff:
    `~` changed, `+` added, `-` removed, `Text +` new page text. Re-read after navigation before using numbers.
-4. Clean up: `await cua.finalize()` as soon as you're done closes every tab you spawned (`{ keep: [id] }` hands one
+4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
+   `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
+5. Clean up: `await cua.finalize()` as soon as you're done closes every tab you spawned (`{ keep: [id] }` hands one
    to the user; say so). Only your own tabs: never close, reload or regroup his tabs or another agent's.
 
 ## Cheap and fast
 
 - Brave pages: always tabs, never `getApp("Brave")` (tab state ~50 ms and ~1–2k tokens; Brave AX ~8k).
 - When you know what to do: `cua.open(url, { state: false })` prints one line, then act by label.
+- Never `cua.sleep` for a page: `cua.open`/`tab.goto` wait for load; for content that renders later,
+  `await tab.waitFor("Inbox")` (text), `tab.waitFor({ selector: "tr.zA" })`, `tab.waitFor({ text: "Saving", gone: true })`,
+  `{ timeout }` in ms (default 15000; a timeout throws with the URL).
+- Many `tab.evaluate` calls in one cua call are cheap (one debugger attach per call); batch them.
 - `tab.read()` gives main-content text, 6000 chars per page (`{ from }` for more); `tab.query("text")` and
   `app.query("Send")` return single matches. Large native apps: `getApp(name, { initialState: false })` + `query`.
 - Screenshots cost ~0.5–1.5k tokens: only when visuals matter (`cua.open(url, { shot: true })` = 800 px).

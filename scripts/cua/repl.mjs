@@ -52,7 +52,10 @@ export class ReplHost {
       const timer = setTimeout(() => this.#drop(worker, `cua code timed out after ${timeoutMs} ms; session reset`), timeoutMs);
       this.pending.set(id, { resolve, timer });
       worker.postMessage({ type: "exec", id, code, timeoutMs });
-    }));
+    })).then(async result => {
+      await this.native.detachAll?.().catch(() => {});
+      return result;
+    });
     this.queue = run.catch(() => {});
     return run;
   }

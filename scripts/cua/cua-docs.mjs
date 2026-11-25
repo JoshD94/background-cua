@@ -2,7 +2,7 @@ export const SERVER_INSTRUCTIONS = `Background computer use on the user's Mac: n
 Use the cua tool (JavaScript) and batch steps in one call. Stop and ask before sending, posting, paying or deleting. Secrets only through login/fillCredential; CAPTCHAs are the user's.`;
 
 export const CUA_DESCRIPTION = `Run JavaScript (top-level await; bindings persist) with the cua API on Mac apps and Brave tabs in the background. Targets you act on are re-read at the end and returned as a diff.
-var tab = await cua.open("https://…"); await tab.click("Sign in")  |  var app = await cua.getApp("Notes")  |  await cua.screenshot({ app: "Notes" }). First use prints the API; nodeRepl.write(x) prints.`;
+var tab = await cua.open("https://…"); await tab.click("Sign in")  |  var app = await cua.getApp("Notes")  |  await cua.screenshot({ app: "Notes" }). First use prints the API; return x, console.log or print show values.`;
 
 export const API_DOCS = `## cua API: numbered elements; re-reads are diffs (~ changed, + added, - removed, "Text +" new page text)
 Tabs (Brave, background):
@@ -10,6 +10,7 @@ Tabs (Brave, background):
   tab.click(t) · tab.fill(t, text) · tab.select(t, option) · tab.check(t, bool)   t = number or "label"
   tab.login({ item?, submit? }) vault username + password (+ totp), submits, reports what it did
   tab.read(selector?, { from? }) main text, paged · tab.query("text") · tab.getAXState({ viewport?, all? }) · tab.goto(url) · tab.evaluate(js)
+  await tab.waitFor("text" | { selector } | { text, gone: true }, { timeout? }) instead of cua.sleep after loads
   await cua.finalize() closes your agent tabs ({ keep: [id] } hands one to the user)
 Apps (accessibility, never activates; Brave pages: use tabs):
   app = await cua.getApp("Notes", { windowId?, initialState? }) · app.query("Send") · app.getAXState({ windowPlacement?: "agent_display" | "restore" })

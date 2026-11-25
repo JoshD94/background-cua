@@ -83,8 +83,9 @@ export function createCallTrace() {
 }
 
 export function tracedRouter(router, current) {
-  return {
+  const traced = {
     ...router,
+    detachAll: () => router.detachAll?.((method, params, timeoutMs) => traced.request(method, params, timeoutMs)),
     async request(method, params = {}, timeoutMs) {
       const trace = current();
       if (!trace) return router.request(method, params, timeoutMs);
@@ -111,6 +112,7 @@ export function tracedRouter(router, current) {
       }
     },
   };
+  return traced;
 }
 
 const errorText = result => (result?.content ?? []).filter(c => c?.type === "text").map(c => c.text).reverse().find(t => /^Error: /.test(t)) ?? "";
