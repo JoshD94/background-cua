@@ -8,7 +8,7 @@ case "$mode" in
     here="$(cd "$(dirname "$0")" && pwd)"
     dest="$HOME/.local/share/cua/scripts/cua"
     mkdir -p "$dest"
-    rsync -a --delete --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$dest/"
+    rsync -a --delete --delete-excluded --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$dest/"
     rm -rf "$HOME/.local/share/cua/scripts/node-repl" "$HOME/.local/share/cua/runtime"
     node_bin="$(command -v node || echo /opt/homebrew/bin/node)"
     printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$dest" > "$bin/cua-mcp"
