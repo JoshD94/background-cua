@@ -18,7 +18,6 @@ struct TargetedAppIdentity: Equatable {
     }
 }
 
-/// Session-local handles. A cleared/evicted handle is never assigned again.
 final class TargetedElementRegistry<Value> {
     static var indexBase: Int { 1_000_000 }
     private var nextIndex = indexBase
@@ -74,8 +73,6 @@ struct TargetedWalkResult<Node> {
     var truncated: Bool { stopReason != nil }
 }
 
-/// A bounded queue and child page keep wide AX containers within the node budget.
-/// Dependencies are injectable so budget/timeout/cycle behavior can be tested without a desktop.
 func boundedTargetedWalk<Node: Hashable>(
     root: Node, maxNodes: Int, limit: Int,
     expired: () -> Bool,

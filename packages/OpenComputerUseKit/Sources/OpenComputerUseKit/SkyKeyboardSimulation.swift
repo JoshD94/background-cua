@@ -8,20 +8,11 @@ struct SkyKeyboardTarget {
     let pid: pid_t
 }
 
-/// A `cmd`-chord expressed the way AppKit menus advertise their key
-/// equivalents: `AXMenuItemCmdChar` plus the `AXMenuItemCmdModifiers` bitmask
-/// (1 = shift, 2 = option, 4 = control; 8 marks a non-command equivalent).
 struct SkyMenuKeyEquivalent: Equatable, Sendable {
     let character: String
     let modifiers: Int
 }
 
-/// Menu-bar key equivalents (`cmd+a`, `cmd+c`, `cmd+t`, ...) are dispatched by
-/// AppKit through `NSMenu`, which only fires for the active app. A background
-/// target instead needs the menu item invoked directly, which is exactly what
-/// the user's keypress would have triggered. Only single-character keys with
-/// a command modifier map to a menu equivalent; everything else (arrows,
-/// return, plain characters, non-command chords) is delivered as key events.
 func skyMenuKeyEquivalent(for parsed: ParsedKeyPress) -> SkyMenuKeyEquivalent? {
     guard parsed.modifiers.contains(where: { $0.flag == .maskCommand }),
           parsed.displayValue.count == 1
@@ -52,10 +43,6 @@ func skyMenuItemMatches(cmdChar: String?, cmdModifiers: Int?, enabled: Bool?, eq
     return cmdChar.uppercased() == equivalent.character && (cmdModifiers ?? 0) == equivalent.modifiers
 }
 
-/// Owner check for keyboard targets. Unlike `sky_click`, the window does not
-/// need to be on-screen: keyboard delivery is process-addressed, so a window on
-/// another Space or hidden app is a valid target as long as it still exists
-/// and belongs to the snapshot's process.
 func skyKeyWindowMatchesTarget(
     windowInfo: [[String: Any]],
     windowID: CGWindowID,
@@ -74,26 +61,10 @@ func skyKeyWindowMatchesTarget(
     }
 }
 
-/// `sky_key`: deliver keyboard input to a background window without changing
-/// the real foreground app.
-///
-/// Keyboard events posted to a pid reach any AppKit window, but Chromium and
-/// Electron only insert text while their NSWindow is key (page focus is driven
-/// by `OnWindowIsKeyChanged`). The recipe therefore reuses the `sky_click`
-/// target-only synthetic-active state, then posts yabai's key-window record
-/// pair so the target app makes the window key internally, waits for it to
-/// take effect, delivers the ordinary `CGEvent.postToPid` keyboard events (or
-/// presses the matching menu item for command chords), and releases the
-/// synthetic state again. The real frontmost app keeps its active, key and
-/// first-responder state throughout; the target is never raised and the
-/// pointer never moves.
 enum SkyKeyboardDispatcher {
     private static let dispatchLock = NSLock()
     static let keyWindowFallbackSettleDefaultMilliseconds = 10.0
     static let releaseSettleDefaultMilliseconds = 10.0
-    /// The records and key events are ordered, but target applications can
-    /// process them asynchronously. macOS 26 live testing dropped occasional
-    /// keys with zero delay, so retain a small cross-version safety margin.
     static let keyWindowFallbackSettle = InputTiming.milliseconds(
         "OPEN_COMPUTER_USE_SKY_KEY_SETTLE_MS",
         default: keyWindowFallbackSettleDefaultMilliseconds
@@ -118,7 +89,6 @@ enum SkyKeyboardDispatcher {
         key: String,
         spi: SkyLightSPI = .shared
     ) throws {
-        // Reject bad key specs before touching the target's focus state.
         let parsed = try KeyPressParser.parse(key)
         try deliver(to: target, spi: spi) {
             if let equivalent = skyMenuKeyEquivalent(for: parsed),
@@ -194,16 +164,12 @@ enum SkyKeyboardDispatcher {
     }
 
     private static func validate(target: SkyKeyboardTarget) throws {
-        // A hidden app (cmd+h) never makes its windows key, so keys would be
-        // silently dropped. Fail closed instead of unhiding on the user's behalf.
         if NSRunningApplication(processIdentifier: target.pid)?.isHidden == true {
             throw ComputerUseError.stateUnavailable(
                 "sky_key target app is hidden. Unhide it first; sky_key does not change window visibility."
             )
         }
 
-        // `.optionAll`, not `.optionIncludingWindow`: the latter omits windows
-        // that are off-screen (hidden app, minimized, or on another Space).
         let windowInfo = CGWindowListCopyWindowInfo(
             [.optionAll],
             kCGNullWindowID

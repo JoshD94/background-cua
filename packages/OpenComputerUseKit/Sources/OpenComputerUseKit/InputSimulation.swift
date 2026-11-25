@@ -139,8 +139,6 @@ enum InputSimulation {
         Thread.sleep(forTimeInterval: 0.1)
     }
 
-    // The release is allocated before pressing and is only posted after our own
-    // press succeeds. Cleanup must not require a still-valid action lease.
     static func withPressedMouseButton(press: () throws -> Void, release: () -> Void, body: () throws -> Void) throws {
         try press()
         defer { release() }
@@ -157,7 +155,6 @@ enum InputSimulation {
     }
 
     private static func postPreparedRelease(_ event: CGEvent, pid: pid_t? = nil) {
-        // Creation preceded the press; delivery must carry the current time.
         event.timestamp = DispatchTime.now().uptimeNanoseconds
         if let pid { event.postToPid(pid) } else { event.post(tap: .cghidEventTap) }
         Thread.sleep(forTimeInterval: 0.03)
@@ -302,10 +299,6 @@ enum InputSimulation {
         Thread.sleep(forTimeInterval: 0.03)
     }
 
-    /// A synthetic macOS drag registers only when each dragged event carries the
-    /// per-step movement delta: macOS reads kCGMouseEventDeltaX/Y (both the integer
-    /// and double fields), not the absolute position, to decide the pointer moved.
-    /// Applied only to drag events (delta != nil); clicks are unchanged.
     private static func applyDragMotionFields(to event: CGEvent, delta: CGSize?, eventNumber: Int64? = nil) {
         if eventNumber != nil || delta != nil {
             event.flags = []
@@ -322,12 +315,8 @@ enum InputSimulation {
         event.setDoubleValueField(.mouseEventDeltaY, value: Double(dy))
     }
 
-    /// Whether synthetic drag events need a matching gesture event number. Older
-    /// macOS ignores it; recent releases require it (codex#43047 reports 26/27).
     static func needsDragEventNumber(majorVersion: Int) -> Bool { majorVersion >= 26 }
 
-    /// A gesture identity shared by the down/dragged/up sequence, seeded above the
-    /// system's last event number so recent macOS treats the sequence as one drag.
     private static func dragGestureEventNumber() -> Int64? {
         guard needsDragEventNumber(majorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion) else { return nil }
         let hid = CGEventSourceStateID.hidSystemState
@@ -337,8 +326,6 @@ enum InputSimulation {
         return base + 1
     }
 
-    /// Coarse interpolation makes large per-event jumps that macOS drag recognition
-    /// can miss, so scale step count with distance (~4px/step) within a sane range.
     static func dragStepCount(from start: CGPoint, to end: CGPoint) -> Int {
         let distance = hypot(end.x - start.x, end.y - start.y)
         return min(max(Int((distance / 4).rounded(.up)), 10), 60)

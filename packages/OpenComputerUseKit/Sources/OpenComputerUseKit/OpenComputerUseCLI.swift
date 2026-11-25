@@ -39,9 +39,6 @@ public func shouldUseMacOSAppAgentProxy(
     }
 }
 
-/// The app agent is launched through LaunchServices and does not share the
-/// caller's working directory, so relative `--args-file` / `--calls-file`
-/// paths are resolved here before the arguments are proxied.
 public func resolvingOpenComputerUseCallFilePaths(
     _ arguments: [String],
     currentDirectory: String = FileManager.default.currentDirectoryPath
@@ -59,7 +56,6 @@ public func resolvingOpenComputerUseCallFilePaths(
                     relativeTo: URL(fileURLWithPath: currentDirectory, isDirectory: true)
                 ).path
             }
-            // Values are opaque, even when they happen to look like another option.
             index += 2
         } else {
             index += 1

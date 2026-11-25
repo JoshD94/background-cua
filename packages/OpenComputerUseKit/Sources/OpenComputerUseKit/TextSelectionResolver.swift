@@ -1,16 +1,11 @@
 import Foundation
 
-/// How `select_text` maps a matched text range onto the accessibility selection range.
 public enum TextSelectionMode: String, CaseIterable, Sendable {
     case text
     case cursorBefore = "cursor_before"
     case cursorAfter = "cursor_after"
 }
 
-/// A resolved accessibility selection target.
-///
-/// Offsets are UTF-16 code units because `kAXSelectedTextRangeAttribute` carries a `CFRange`
-/// whose units follow the backing `CFString`, not Swift `Character` counts.
 public struct TextSelectionTarget: Equatable, Sendable {
     public let location: Int
     public let length: Int
@@ -26,11 +21,6 @@ public enum TextSelectionResolverError: Error, Equatable {
 }
 
 public enum TextSelectionResolver {
-    /// Resolves `text` inside `value`, optionally disambiguated by the text immediately before
-    /// (`prefix`) and after (`suffix`) it, into the range `select_text` should select.
-    ///
-    /// Every possible placement counts as an occurrence, including overlapping ones, so an
-    /// ambiguous target fails closed instead of silently selecting the first match.
     public static func resolve(
         value: String,
         text: String,
@@ -102,8 +92,6 @@ public enum TextSelectionResolver {
         var searchLocation = 0
         while searchLocation < haystack.length {
             let searchRange = NSRange(location: searchLocation, length: haystack.length - searchLocation)
-            // Exact code units keep prefix and target lengths aligned with AX.
-            // Canonically equivalent spellings can have different UTF-16 lengths.
             let found = haystack.range(of: needle, options: .literal, range: searchRange)
             guard found.location != NSNotFound else { break }
             if first == nil { first = found }

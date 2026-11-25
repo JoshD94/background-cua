@@ -18,8 +18,6 @@ final class ElementIdentityTests: XCTestCase {
         XCTAssertThrowsError(try ElementIdentity.validate(index: "4", recorded: unknown, now: unknown))
     }
 
-    /// A field's value is what was typed and a checkbox's its state: filling a field or toggling a checkbox doesn't
-    /// make it another control. Static text's value is its name, so changed text is another element.
     func testOnlyAValueThatNamesTheControlCounts() {
         func field(_ value: String) -> ElementIdentity {
             ElementIdentity(role: "AXTextField", subrole: nil, title: nil, description: "Email", identifier: "email", value: value)

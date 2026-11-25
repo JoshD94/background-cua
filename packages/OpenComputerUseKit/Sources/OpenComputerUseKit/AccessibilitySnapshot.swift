@@ -15,7 +15,6 @@ final class ElementRecord {
     let rawActions: [String]
     let prettyActions: [String]
     let isSyntheticText: Bool
-    /// What the snapshot showed at this index, checked before any action on it; nil where no check applies.
     let identity: ElementIdentity?
 
     init(
@@ -99,12 +98,9 @@ let accessibilityTreeMaxDepth = AccessibilityTreeLimits.defaultMaxDepth
 let screenshotResultMaxDimension: CGFloat = 1280
 private let windowVisibilityRecoveryDelay: TimeInterval = 0.7
 private let axWebAreaRole = "AXWebArea"
-// A lazy web engine can need up to ~2 s after the accessibility flags before its tree exists.
 private let webAreaRewalkAttempts = 30
 private let webAreaRewalkInterval: TimeInterval = 0.1
 
-/// Layer-0 windows ordered above `windowID` on screen, excluding this process
-/// (the visual cursor overlay must not count as cover).
 func coveringWindowBounds(above windowID: CGWindowID) -> [CGRect] {
     let infoList = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], windowID) as? [[String: Any]] ?? []
     let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -141,7 +137,6 @@ public struct AppSnapshot {
     let focusedSummary: String?
     let focusedElement: AXUIElement?
     let selectedText: String?
-    /// The AX window the tree was rendered from.
     let windowElement: AXUIElement?
 
     let elements: [Int: ElementRecord]
@@ -227,9 +222,6 @@ enum SnapshotBuilder {
         rootWindow = resolvedFocusedWindow
 
         var windowTitle = stringValue(of: rootWindow, attribute: kAXTitleAttribute)
-        // Bind the AX window to its CGWindowID directly when the SPI allows it, so
-        // the tree, the capture and every element frame refer to the same window;
-        // the title/area heuristics remain the fallback.
         var windowCapture = TimingLog.measure("snapshot.window_capture") {
             WindowCapture.resolve(for: app.pid, exactWindowID: SkyLightSPI.shared.windowID(for: rootWindow), capture: observation.includeScreenshot)
                 ?? (target.isEmpty ? WindowCapture.resolve(for: app.pid, titleHint: windowTitle, capture: observation.includeScreenshot) : nil)
@@ -307,14 +299,8 @@ enum SnapshotBuilder {
         var renderer = TreeRenderer(context: context)
         TimingLog.measure("snapshot.tree_walk") { AXSnapshotReadCache.withSnapshot { renderer.render(rootElement) } }
 
-        // Pin the window's visible state (WindowServer occlusion notifications
-        // off) so covering it or moving it to another Space later does not hide
-        // its content. Only possible while it is currently unoccluded.
         let pinned = WindowOcclusionKeepAlive.shared.keepVisible(windowID: windowCapture.windowID, bounds: windowBounds)
 
-        // Engines that accept AXManualAccessibility build their web tree lazily
-        // and drop it while hidden. Re-walk briefly while the window is visible;
-        // when it is hidden, say so instead of waiting.
         var occlusionNote: String?
         if lazyWebAccessibility, !renderer.hasWebArea {
             if pinned {
@@ -475,28 +461,14 @@ enum SnapshotBuilder {
     }
 }
 
-/// A sheet (an open/save panel, a "Leave site?" prompt) is the app's focused
-/// window while it blocks the window under it, so it roots the snapshot itself:
-/// the tree, the screenshot and the input target then all come from the sheet,
-/// also in apps whose own window tree leaves the sheet out (Firefox).
 func isSnapshotRootRole(_ role: String?) -> Bool {
     role == kAXWindowRole as String || role == kAXSheetRole as String
 }
 
-/// Returns `true` when the app accepts `AXManualAccessibility`, i.e. it builds
-/// its (web) accessibility tree lazily on request. Native AppKit apps report
-/// the attribute as unsupported, which is the app-agnostic signal used instead
-/// of bundle-identifier lists.
 @discardableResult
 private func enableBestEffortAccessibilityModes(_ appElement: AXUIElement) -> Bool {
-    // Chromium/Electron apps may withhold parts of their AX tree until manual
-    // accessibility is enabled. These private attributes are best-effort and
-    // harmlessly fail on apps that do not support them.
     let manual = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-    // Chrome builds a fresh page's tree as soon as the app element's role is read right after the flags; otherwise
-    // the page shows about 2 s later, whatever else is read first. Chrome rejects AXManualAccessibility, so the read
-    // can't depend on that write succeeding.
     _ = stringValue(of: appElement, attribute: kAXRoleAttribute)
     return manual == .success
 }
@@ -508,7 +480,6 @@ private struct WindowCapture {
     let image: CGImage?
     var imageConfig = ImageCaptureConfig.defaults
 
-    /// Exact binding: the window the AX tree was walked from.
     static func resolve(for pid: pid_t, exactWindowID: CGWindowID?, capture: Bool = true) -> WindowCapture? {
         guard let exactWindowID,
               let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]
@@ -532,9 +503,6 @@ private struct WindowCapture {
     }
 
     static func resolve(for pid: pid_t, titleHint: String?, capture: Bool = true) -> WindowCapture? {
-        // On-screen windows first (front-to-back order is meaningful there);
-        // fall back to every window of the pid so a window on another Space
-        // still resolves instead of triggering the activate-and-raise recovery.
         resolve(for: pid, titleHint: titleHint, options: [.optionOnScreenOnly], capture: capture)
             ?? resolve(for: pid, titleHint: titleHint, options: [.optionAll], capture: capture)
     }
@@ -579,10 +547,6 @@ private struct WindowCapture {
         return WindowCapture(windowID: best.windowID, layer: best.layer, bounds: best.bounds, image: image, imageConfig: config)
     }
 
-    /// WindowServer's hardware window capture first (any Space, covered or not,
-    /// ~10-40ms), ScreenCaptureKit when it is unavailable or when the window is
-    /// partially off-screen or spans displays: the hardware path only yields the
-    /// on-screen part, which would silently shift every screenshot coordinate.
     private static func captureImage(windowID: CGWindowID, bounds: CGRect, config: ImageCaptureConfig) -> CGImage? {
         WindowCaptureGeometry.capture(
             bounds: bounds, displayBounds: WindowCaptureGeometry.activeDisplayBounds(),
@@ -606,7 +570,6 @@ private struct WindowCapture {
 
             let configuration = SCStreamConfiguration()
             let scaleFactor = bestEffortScaleFactor(for: bounds)
-            // 出屏窗口的 SCWindow.frame 仍是完整几何，但以 CG bounds 为准可和坐标映射保持同一来源。
             guard let width = Int(exactly: ceil(bounds.width * scaleFactor)),
                   let height = Int(exactly: ceil(bounds.height * scaleFactor)),
                   width > 0, height > 0 else { return nil }
@@ -814,8 +777,6 @@ private struct RenderContext {
     let treeLimits: AccessibilityTreeLimits
 }
 
-// Runs the real renderer against a scoped, injected AX provider. The returned
-// records let semantic fixtures verify the actual numeric action lookup targets.
 func renderAXSemanticFixture(root: AXUIElement, focused: AXUIElement? = nil, limits: AccessibilityTreeLimits = .defaults) -> (lines: [String], records: [Int: ElementRecord]) {
     var renderer = TreeRenderer(context: RenderContext(windowBounds: .zero, focusedElement: focused,
         textLimit: .max, treeLimits: limits))
@@ -851,8 +812,6 @@ private struct TreeRenderer {
         if truncated { lines.append("[Accessibility tree truncated: prioritized visible controls; some nodes were omitted.]") }
     }
 
-    // Discover before rendering: a large early list cannot consume the output budget
-    // before later dialog controls. Render the selected graph in its original order.
     private mutating func plan(_ root: AXUIElement) -> Bool {
         struct Work {
             let node: AXUIElement
@@ -896,7 +855,6 @@ private struct TreeRenderer {
             }
             let remaining = work.depth + 1 >= context.treeLimits.maxDepth ? 0 : max(0, scanLimit - scanned)
             let raw = rawChildren(of: work.node, limit: remaining, truncated: &truncated)
-            // Duplicate and skipped entries still cost provider traversal work.
             scanned += raw.inspected - raw.children.count
             plannedChildren[key] = raw.children
             for child in raw.children { enqueue(.init(node: child, depth: work.depth + 1, inCollection: collection, viewport: viewport)) }
@@ -1328,15 +1286,12 @@ private func copyActions(_ element: AXUIElement) -> [String]? {
     return actions as? [String]
 }
 
-/// A password field's value is never read. AppKit answers an empty string, which type_text took for the field's text
-/// and replaced the whole password with the typed characters; an app that answers the text in clear would put the
-/// secret into snapshots, query matches and logs.
 func isSecureTextField(subrole: String?) -> Bool {
     subrole == kAXSecureTextFieldSubrole as String
 }
 
 private func attributeValue(of element: AXUIElement, attribute: String) -> CFTypeRef? {
-    if (attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String),
+    if attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String,
        isSecureTextField(subrole: attributeValue(of: element, attribute: kAXSubroleAttribute) as? String) {
         return nil
     }
@@ -1468,11 +1423,11 @@ private func preferredDisplayTitle(
         return rowTexts.first
     }
 
-    if (role == kAXOutlineRole as String || role == kAXListRole as String), let identifier {
+    if role == kAXOutlineRole as String || role == kAXListRole as String, let identifier {
         return identifier
     }
 
-    if (role == kAXButtonRole as String || role == kAXPopUpButtonRole as String), let label, !label.isEmpty {
+    if role == kAXButtonRole as String || role == kAXPopUpButtonRole as String, let label, !label.isEmpty {
         return sanitizeText(label, textLimit: textLimit)
     }
 
@@ -1480,7 +1435,7 @@ private func preferredDisplayTitle(
         return sanitizeText(label, textLimit: textLimit)
     }
 
-    if (role == kAXGroupRole as String || role == kAXUnknownRole as String || role == "AXWebArea"),
+    if role == kAXGroupRole as String || role == kAXUnknownRole as String || role == "AXWebArea",
        let label,
        !label.isEmpty
     {
@@ -1672,7 +1627,7 @@ private func displayIdentifierSegment(for element: AXUIElement, role: String, id
         return ""
     }
 
-    if (role == kAXOutlineRole as String || role == kAXListRole as String), title == identifier {
+    if role == kAXOutlineRole as String || role == kAXListRole as String, title == identifier {
         return ""
     }
 
@@ -1691,14 +1646,12 @@ private func resolveLocalFrame(of element: AXUIElement, windowBounds: CGRect?) -
     var size = CGSize.zero
     guard AXValueGetValue(positionAXValue, .cgPoint, &position), AXValueGetValue(sizeAXValue, .cgSize, &size),
           [position.x, position.y, size.width, size.height].allSatisfy(\.isFinite) else {
-        // AX 偶尔给出 NaN / 无穷的 frame（Contacts 新建卡片的编辑态实测）；当作没有几何信息。
         return nil
     }
 
     return validatedAXFrame(position: position, size: size, windowBounds: windowBounds)
 }
 
-/// AX geometry is untrusted. Validate again after translating into window coordinates.
 func validatedAXFrame(position: CGPoint, size: CGSize, windowBounds: CGRect? = nil) -> CGRect? {
     guard [position.x, position.y, size.width, size.height].allSatisfy(\.isFinite),
           size.width >= 0, size.height >= 0 else { return nil }
@@ -1791,8 +1744,6 @@ func shouldRenderCompactGenericActionTarget(
         return false
     }
 
-    // A URL-bearing AXLink is the navigation target. Do not hide it behind a
-    // generic action wrapper that happens to expose AXPress as well.
     guard !hasActionableLinkDescendant else {
         return false
     }
@@ -1941,7 +1892,6 @@ private func isPlainGenericTextContainer(_ element: AXUIElement, children: [AXUI
         }
 
         if childRole == kAXGroupRole as String || childRole == kAXUnknownRole as String {
-            // Crossing this boundary would collapse the actionable child into its parent's text summary.
             if isGenericPrimaryActionSummaryBoundary(
                 role: childRole,
                 actions: copyActions(child) ?? []
@@ -2043,8 +1993,6 @@ func meaningfulActions(_ values: [String], role: String) -> [String] {
         let collides = names.indices.contains { other in
             other != index && secondaryActionNamesEquivalent(names[index], names[other])
         }
-        // Exact raw-action lookup takes precedence over display-name lookup,
-        // including actions omitted from the rendered list.
         let shadowsRawAction = values.contains { rawAction in
             rawAction != rawActions[index]
                 && rawAction.caseInsensitiveCompare(names[index]) == .orderedSame
@@ -2345,7 +2293,6 @@ private extension CGRect {
     }
 }
 
-/// `Int(Double)` 遇到 NaN / 无穷会直接 trap 并带崩整个 helper；渲染时用 "?" 代替，不信任上游几何。
 func renderedCoordinate(_ value: CGFloat) -> String {
     guard value.isFinite, abs(value) < CGFloat(Int32.max) else { return "?" }
     return String(Int(value))
@@ -2380,10 +2327,6 @@ enum TargetedAX {
 }
 
 extension SnapshotBuilder {
-    /// Resolve a target window read-only: no activation, no raise, no screenshot.
-    /// Mirrors the window-finding prologue of `build` without the tree walk or
-    /// capture, so it never redirects input or steals focus. `windowID` selects a
-    /// specific window; otherwise the app's current focused window is used.
     static func resolveTargetWindow(for app: RunningAppDescriptor, windowID: CGWindowID? = nil) throws -> TargetedAX.WindowContext {
         guard PermissionDiagnostics.current().accessibilityTrusted else {
             throw ComputerUseError.permissionDenied("Accessibility permission is required. Run `open-computer-use doctor` and grant access to Open Computer Use.")
@@ -2394,7 +2337,6 @@ extension SnapshotBuilder {
         _ = enableBestEffortAccessibilityModes(appElement)
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.1)
-        // This object changes the process-wide timeout, not just one AX reference.
         defer { AXUIElementSetMessagingTimeout(systemWide, 0) }
         let focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
 
@@ -2427,8 +2369,6 @@ extension SnapshotBuilder {
         )
     }
 
-    /// Current window bounds and element frame for a queried control, so an action
-    /// lands correctly even if the window moved after the query.
     static func currentGeometry(of record: ElementRecord, in context: TargetedAX.WindowContext,
                                 criteria: TargetedAX.Criteria) throws -> (TargetedAX.WindowContext, ElementRecord) {
         guard !context.app.runningApplication.isTerminated, let element = record.element else {
@@ -2436,8 +2376,6 @@ extension SnapshotBuilder {
         }
         let freshContext = try resolveTargetWindow(for: context.app, windowID: context.windowID)
         AXUIElementSetMessagingTimeout(element, 0.1)
-        // Read budgets must not leak into the subsequent action: closing a sheet
-        // can take longer than 50–100 ms even though AXPress succeeds.
         defer { AXUIElementSetMessagingTimeout(element, 0) }
         guard belongsToWindow(element, window: freshContext.windowElement),
               let bounds = freshContext.windowBounds else {
@@ -2456,8 +2394,6 @@ extension SnapshotBuilder {
 
     private static func belongsToWindow(_ element: AXUIElement, window: AXUIElement) -> Bool {
         if CFEqual(element, window) { return true }
-        // AppKit sheet controls can report the enclosing document as AXWindow.
-        // A different AXWindow is not decisive: verify the bounded parent chain.
         if let owner = copyElement(element, attribute: kAXWindowAttribute), CFEqual(owner, window) { return true }
         var current = element
         let deadline = ProcessInfo.processInfo.systemUptime + 1
@@ -2473,14 +2409,10 @@ extension SnapshotBuilder {
 
     private static func windowElement(for windowID: CGWindowID, appElement: AXUIElement) -> AXUIElement? {
         let isWindow = { SkyLightSPI.shared.windowID(for: $0) == windowID }
-        // AXWindows leaves sheets out; a sheet is found as the focused window.
         return copyArray(appElement, attribute: kAXWindowsAttribute)?.first(where: isWindow)
             ?? copyElement(appElement, attribute: kAXFocusedWindowAttribute).flatMap { isWindow($0) ? $0 : nil }
     }
 
-    // Attributes read for every visited node, in one batched IPC call. Position
-    // and size ride along so we can (a) skip descending into off-screen subtrees
-    // and (b) fill the record's frame without another round trip.
     private static let searchScanAttributes: [String] = [
         kAXRoleAttribute as String,
         kAXTitleAttribute as String,
@@ -2491,7 +2423,6 @@ extension SnapshotBuilder {
         kAXSubroleAttribute as String,
     ]
 
-    /// Use one bounded traversal so every app has the same visibility and match rules.
     static func targetedSearch(_ criteria: TargetedAX.Criteria, in context: TargetedAX.WindowContext) throws -> TargetedAX.SearchResult {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         let expired = { ProcessInfo.processInfo.systemUptime >= deadline }
@@ -2557,8 +2488,6 @@ extension SnapshotBuilder {
         let globalFrame: CGRect?
     }
 
-    /// Read the scan attributes in a single `AXUIElementCopyMultipleAttributeValues`
-    /// IPC call (falls back to individual reads if the batch call is unsupported).
     private static func batchScan(_ element: AXUIElement) -> NodeScan {
         var values: CFArray?
         let error = AXUIElementCopyMultipleAttributeValues(
@@ -2578,7 +2507,6 @@ extension SnapshotBuilder {
             }
         }
         func str(_ i: Int) -> String? { (raw[i] as? String).map { String($0.prefix(1001)) } }
-        // Password classification precedes any value request, including batch fallback.
         let value = isSecureTextField(subrole: str(6)) ? nil
             : stringValue(of: element, attribute: kAXValueAttribute).map { String($0.prefix(1001)) }
         return NodeScan(
@@ -2607,7 +2535,6 @@ extension SnapshotBuilder {
 
     private static func makeRecord(_ element: AXUIElement, scan: NodeScan, windowBounds: CGRect?, index: Int = 0) -> ElementRecord {
         let rawActions = copyActions(element) ?? []
-        // Reuse the frame from the batched scan; window-relative when we have bounds.
         let localFrame: CGRect?
         if let frame = scan.globalFrame {
             localFrame = validatedAXFrame(position: frame.origin, size: frame.size, windowBounds: windowBounds)
@@ -2615,7 +2542,7 @@ extension SnapshotBuilder {
             localFrame = resolveLocalFrame(of: element, windowBounds: windowBounds)
         }
         return ElementRecord(
-            index: index, // reassigned by the caller when registered
+            index: index,
             identifier: displayIdentifier(scan.identifier),
             element: element,
             localFrame: localFrame,
@@ -2629,9 +2556,6 @@ extension SnapshotBuilder {
 
 }
 
-/// Pure record filter, factored out so it is unit-testable without a live
-/// accessibility tree. `text` matches title/description/value (substring, or a
-/// full match when `exact`); `role` matches the AX role (the AX prefix optional).
 func targetedRecordMatches(
     _ criteria: TargetedAX.Criteria,
     role: String?,
@@ -2656,7 +2580,6 @@ func targetedRecordMatches(
     return true
 }
 
-/// Role match tolerant of the `AX` prefix ("button" matches "AXButton").
 func targetedRoleEquals(_ actual: String?, _ wanted: String) -> Bool {
     guard let actual else { return false }
     func normalize(_ s: String) -> String {

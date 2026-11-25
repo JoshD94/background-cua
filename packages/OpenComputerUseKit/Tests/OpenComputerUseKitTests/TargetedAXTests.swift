@@ -1,9 +1,6 @@
 import XCTest
 @testable import OpenComputerUseKit
 
-/// Pure record-filter tests for the targeted lookup. The native AX search and
-/// window resolution need separate live desktop validation; the
-/// criteria matching is pure string logic and verified here.
 final class TargetedAXTests: XCTestCase {
     private func criteria(
         text: String? = nil,
@@ -38,7 +35,6 @@ final class TargetedAXTests: XCTestCase {
     func testRoleFilterCombinesWithText() {
         let c = criteria(text: "send", role: "button")
         XCTAssertTrue(targetedRecordMatches(c, role: "AXButton", title: "Send", description: nil, value: nil))
-        // right text, wrong role
         XCTAssertFalse(targetedRecordMatches(c, role: "AXStaticText", title: "Send", description: nil, value: nil))
     }
 

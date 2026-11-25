@@ -1,7 +1,5 @@
 import Foundation
 
-/// Virtual displays change the system display arrangement, so creating one
-/// requires an explicit host setting in addition to the tool argument.
 struct VirtualDisplayConfig: Equatable {
     static let environmentKey = "OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED"
     var enabled = false

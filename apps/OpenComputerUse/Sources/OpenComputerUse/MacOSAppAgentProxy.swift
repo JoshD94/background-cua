@@ -19,8 +19,6 @@ enum MacOSAppAgentProxy {
             throw OpenComputerUseCLIError(message: "\(appAgentCommand) requires a socket path")
         }
 
-        // Swift globals initialize lazily. Capture both before the first request
-        // so a later agentInfo call cannot mistake an old process for a rebuild.
         _ = appAgentProcessStartDate
         _ = appAgentBuildIdentifier
         try MacOSAppAgentRuntime.run(socketPath: arguments[1])
@@ -122,7 +120,6 @@ enum MacOSAppAgentProxy {
     private static func proxyMCP(client: AppAgentSocketClient) throws {
         let requests = MCPStdinRequests()
         while let request = requests.next() {
-            // No run loop drains this thread's autorelease pool either: one per request.
             try autoreleasepool {
                 let response = try client.request([
                     "kind": "mcp",
@@ -326,7 +323,6 @@ private final class AppAgentConnection: @unchecked Sendable {
         }
 
         while let line = readAgentLine(file) {
-            // A pool per request: this thread's own drains only when the client disconnects.
             autoreleasepool {
                 writeAgentLine(handle(requestLine: line), to: file)
             }
@@ -381,9 +377,6 @@ private final class AppAgentConnection: @unchecked Sendable {
             }
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
-            // Preserve the native RPC id even when lease acquisition fails
-            // before the MCP server runs. The stdio proxy forwards responses,
-            // not the app-agent envelope's error field.
             if let envelope = try? JSONSerialization.jsonObject(with: Data(requestLine.utf8)) as? [String: Any] {
                 if envelope["kind"] as? String == "mcp",
                    let line = envelope["line"] as? String,

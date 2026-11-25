@@ -1,13 +1,6 @@
 import ApplicationServices
 import Foundation
 
-/// Per-snapshot cache for the accessibility reads made by the tree renderer.
-///
-/// The first read of an element fetches the attributes the renderer commonly uses with one
-/// `AXUIElementCopyMultipleAttributeValues` call. Successful and unsupported/no-value results
-/// are kept for the rest of that walk; transient errors are not kept. Only the renderer
-/// enters this scope: action reads, rewalks and later snapshots always read fresh values.
-/// `OPEN_COMPUTER_USE_DISABLE_AX_READ_CACHE=1` turns the cache off for output comparison.
 final class AXSnapshotReadCache: NSObject {
     private struct ElementKey: Hashable {
         let element: AXUIElement
@@ -55,13 +48,13 @@ final class AXSnapshotReadCache: NSObject {
     func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         let key = ElementKey(element: element)
         if prefetched.insert(key).inserted { attributes[key] = batch(element) }
-        if (name == "AXValue" || name == "AXSelectedText"),
+        if name == "AXValue" || name == "AXSelectedText",
            isSecureTextField(subrole: value(element, "AXSubrole") as? String) { return nil }
         if let cached = attributes[key]?[name] { return cached.value }
         let (error, value) = single(element, name)
         if error == .success, let value { attributes[key, default: [:]][name] = .value(value); return value }
         if error == .attributeUnsupported || error == .noValue { attributes[key, default: [:]][name] = .absent }
-        return nil // Transient errors are not retained.
+        return nil
     }
 
     func actionNames(_ element: AXUIElement) -> [String]? {

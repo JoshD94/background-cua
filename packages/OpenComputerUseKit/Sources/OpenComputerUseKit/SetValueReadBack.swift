@@ -1,7 +1,5 @@
 import Foundation
 
-/// Text stays literal. Numeric/boolean coercion is allowed only when AX itself
-/// returns that type, never merely because a text field looks like a number.
 func setValueMatches(requested: String, actual: CFTypeRef?) -> Bool {
     guard let actual else { return false }
     if CFGetTypeID(actual) == CFStringGetTypeID(), let text = actual as? String {
@@ -30,8 +28,6 @@ private struct SetValueNumber: Equatable {
     let exponent: Int
 }
 
-/// Normalize decimal spelling without rounding through Double or Decimal.
-/// This preserves large integers and the full exponent range of AX numbers.
 private func normalizedSetValueNumber(_ text: String) -> SetValueNumber? {
     let parts = text.lowercased().split(separator: "e", omittingEmptySubsequences: false)
     guard let first = parts.first, parts.count <= 2 else { return nil }

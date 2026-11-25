@@ -89,7 +89,6 @@ public struct PermissionDiagnostics: Sendable {
         "Permissions: accessibility=\(accessibilityTrusted ? "granted" : "missing"), screenRecording=\(screenCaptureGranted ? "granted" : "missing")"
     }
 
-    /// A read-only snapshot for host integrations; does not request permissions.
     public func jsonText() throws -> String {
         let payload: [String: Any] = [
             "platform": "macos",
@@ -210,7 +209,7 @@ public enum PermissionSupport {
         }
 
         if let mainBundleIdentifier,
-           (!includeCanonicalBundleIdentifier || mainBundleIdentifier != canonicalBundleIdentifier)
+           !includeCanonicalBundleIdentifier || mainBundleIdentifier != canonicalBundleIdentifier
         {
             append(PermissionClientRecord(identifier: mainBundleIdentifier, type: 0))
         }

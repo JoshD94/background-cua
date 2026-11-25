@@ -114,15 +114,8 @@ func globalPointerFallbacksEnabled(environment: [String: String]) -> Bool {
     return ["1", "true", "yes", "on"].contains(rawValue)
 }
 
-/// How a `drag` is delivered. `drag` has no method argument; the path is decided
-/// by the same process-level gate that authorizes `click_method=global`.
 enum DragDeliveryPath: String, CaseIterable {
-    /// `CGEvent.postToPid`: never moves the system pointer, but the events do not
-    /// pass through the window server, so window-server drag sessions (window
-    /// moves, text selection, Finder drag-and-drop) are not driven.
     case appPost = "app_post"
-    /// `.cghidEventTap`: drives window-server drag sessions and may move the
-    /// real pointer or change foreground focus.
     case global
 }
 
@@ -139,8 +132,6 @@ func dragDeliveryNote(for path: DragDeliveryPath) -> String {
     }
 }
 
-/// Inserts the delivery note after the snapshot text and before any screenshot,
-/// so `primaryText` remains the snapshot for existing consumers.
 func appendingDragDeliveryNote(to result: ToolCallResult, path: DragDeliveryPath) -> ToolCallResult {
     var content = result.content
     let insertIndex = content.firstIndex { $0.dictionary["type"] as? String == "image" } ?? content.endIndex
@@ -148,7 +139,6 @@ func appendingDragDeliveryNote(to result: ToolCallResult, path: DragDeliveryPath
     return ToolCallResult(content: content, isError: result.isError)
 }
 
-/// 与 `appendingDragDeliveryNote` 同样的插入位置：快照文本之后、截图之前，`primaryText` 仍是快照。
 func appendingResultNote(_ note: String, to result: ToolCallResult) -> ToolCallResult {
     var content = result.content
     let insertIndex = content.firstIndex { $0.dictionary["type"] as? String == "image" } ?? content.endIndex
@@ -161,7 +151,6 @@ let clickFocusDeliveredUnverifiedNote = "Click delivered a focus request to the 
 let clickRowSelectionDeliveredUnverifiedNote = "Click delivered a row selection, but the app did not confirm it "
     + "within 400 ms. Run get_app_state to verify the selection."
 
-/// 一次 AX 写入 / 动作的结论：核实到效果、发出去但没核实到、或者可以证明没生效。
 enum AccessibilityWriteOutcome: Equatable {
     case verified
     case delivered
@@ -173,8 +162,6 @@ enum AccessibilityWriteDelivery: Equatable {
     case notApplied
 }
 
-/// 只有这些错误码能证明写入 / 动作没有生效。`.failure` 与 `.cannotComplete`（-25205）不算：
-/// AppKit 对已经执行的 AXConfirm / AXScrollDownByPage 也会答 -25205，Notes 创建备忘录时同样如此。
 func accessibilityWriteProvesNothingApplied(_ error: AXError) -> Bool {
     switch error {
     case .attributeUnsupported, .actionUnsupported, .illegalArgument, .noValue, .notImplemented, .invalidUIElement:
@@ -184,8 +171,6 @@ func accessibilityWriteProvesNothingApplied(_ error: AXError) -> Bool {
     }
 }
 
-/// 行里的 checkbox / 展开三角 / 按钮有自己的 AXPress，点它们是要按下去，不是选行。
-/// 只有目标就是行 / 单元格本身，或目标没有 AXPress（静态文本、图片）时，点击才等于选中所在行。
 func clickShouldSelectContainingRow(role: String?, actions: [String]) -> Bool {
     if role == kAXRowRole as String || role == kAXCellRole as String {
         return true
@@ -208,8 +193,6 @@ func selectTextUnreadableValueErrorMessage(elementIndex: String) -> String {
     return "element \(elementIndex) has no readable accessibility text value, so select_text cannot locate the requested text"
 }
 
-/// Inserts a verification note after the snapshot text and before any screenshot, matching
-/// `appendingDragDeliveryNote` so `primaryText` stays the snapshot for existing consumers.
 func screenshotPixelScale(
     screenshotPixelSize: CGSize?,
     windowBounds: CGRect?
@@ -260,7 +243,6 @@ func typedTextLanded(_ text: String, before: String, after: String) -> Bool {
     return !lines.isEmpty && lines.allSatisfy { now.contains($0) } && now.count > normalized(before).count
 }
 
-/// AX ranges use UTF-16. Reject unavailable, out-of-bounds or split-surrogate ranges.
 func typedTextReplacement(value: String, selection: CFRange, text: String) -> (value: String, caret: Int)? {
     let units = Array(value.utf16)
     guard selection.location >= 0, selection.location <= units.count,
@@ -374,10 +356,6 @@ func shouldScanDescendantsOfHitRecord(originalFrame: CGRect?, hitFrame: CGRect?)
     return true
 }
 
-/// A descendant found by scanning below a click target may be pressed only where the click was aimed:
-/// for a coordinate click its frame must contain the click point, for an element click it must overlap
-/// the element's click frame. Without this, a coordinate click on a blank spot, whose best record is
-/// the window, pressed the window's smallest button wherever it was, such as its close button.
 func isDescendantClickCandidateAtTarget(candidateFrame: CGRect?, clickPoint: CGPoint?, targetFrame: CGRect?) -> Bool {
     guard let candidateFrame, !candidateFrame.isEmpty, !candidateFrame.isInfinite,
           candidateFrame.minX.isFinite, candidateFrame.minY.isFinite,
@@ -412,10 +390,6 @@ func isLikelyContainingRowActionFrame(
     return true
 }
 
-/// Whether a click-chain AX action ran: true when it did, false when the answer proves the app ran nothing, so the
-/// chain may try its next way. Any other answer can come after the app acted: an app busy past the AX timeout answers
-/// cannotComplete while the action runs, and AppKit answers AXConfirm on a table cell with attributeUnsupported after
-/// it started editing. Those throw, so one click never lands a second time through another way.
 func clickActionRan(_ result: AXError, action: String) throws -> Bool {
     switch result {
     case .success:
@@ -431,7 +405,6 @@ func clickActionRan(_ result: AXError, action: String) throws -> Bool {
     }
 }
 
-/// The same for an attribute the click chain writes: a write the attribute refused never applied.
 func clickAttributeWasSet(_ result: AXError, attribute: String) throws -> Bool {
     switch result {
     case .success:
@@ -450,8 +423,6 @@ func clickMayHaveActedMessage(what: String, result: AXError) -> String {
     return "click: \(what) went out and \(answer); it may have acted, so no other click method was tried. Read the app state before retrying; a repeat could act twice."
 }
 
-// Shared by production dispatch and sequence tests: a partially delivered multi-click
-// must never return "unhandled" and restart through another delivery method.
 func performClickActionSequence(action: String, repeatCount: Int,
                                 send: () throws -> AXError,
                                 pause: () -> Void = { Thread.sleep(forTimeInterval: 0.05) }) throws -> Bool {
@@ -464,7 +435,6 @@ func performClickActionSequence(action: String, repeatCount: Int,
             }
             return false
         }
-        // AXOpen answered attributeUnsupported and opened: never open it again.
         if result != .success { return true }
         if index < attempts - 1 {
             pause()
@@ -474,9 +444,6 @@ func performClickActionSequence(action: String, repeatCount: Int,
     return true
 }
 
-/// The refusal for an element-index press on a control that says it is disabled, or nil to go ahead. AppKit answers
-/// AXPress on a disabled NSButton with success and runs nothing, so without this the click reads as delivered. A
-/// menu item is let through: a closed menu reports its items as they were when it last opened, and the app decides.
 func disabledControlRefusal(enabled: Bool?, role: String?, elementIndex: String) -> String? {
     guard enabled == false, role != kAXMenuItemRole as String, role != kAXMenuBarItemRole as String else {
         return nil
@@ -559,15 +526,9 @@ func shouldPreferContainingWebRowAXClickCandidate(
 
 public final class ComputerUseService {
     private var snapshotsByApp: [String: AppSnapshot] = [:]
-    /// 本次 click 里有写入已发出但没核实到效果时的说明；click 返回前取走附到结果上。
     private var pendingClickDeliveryNote: String?
     private var invalidatedSnapshotAliases: Set<String> = []
 
-    // Targeted-lookup registry. `query` stores each match here keyed by a high,
-    // monotonic element index; the existing element actions resolve that index to
-    // the queried control and act without any snapshot. Indexes sit above the
-    // snapshot tree range and are never reissued, so a later snapshot cannot
-    // reassign one to a different control.
     private struct TargetedElement {
         let record: ElementRecord
         let context: TargetedAX.WindowContext
@@ -624,14 +585,12 @@ public final class ComputerUseService {
             return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation, window: window), style: .fullState)
         }
 
-        // Explicit placements never activate or raise; they only move the frame.
         let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, window: window)
         switch windowPlacement {
         case .agentDisplay:
             guard var windowID = snapshot.targetWindowID, var windowElement = snapshot.windowElement else {
                 throw ComputerUseError.stateUnavailable("window_placement 'agent_display' requires a current target window. Run get_app_state again.")
             }
-            // A sheet cannot move on its own; park its window and the sheet goes along.
             if stringValue(of: windowElement, attribute: kAXRoleAttribute) == kAXSheetRole as String {
                 guard let parent = copyParent(of: windowElement),
                       stringValue(of: parent, attribute: kAXRoleAttribute) == kAXWindowRole as String,
@@ -676,7 +635,6 @@ public final class ComputerUseService {
 
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
-        // 上一次 click 若在附说明前抛错，说明不能带到这一次。
         pendingClickDeliveryNote = nil
         if elementIndex == nil, !snapshot.observation.includeScreenshot {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
@@ -877,8 +835,6 @@ public final class ComputerUseService {
             )
         }
 
-        // The focus now, not at the snapshot's read: a key since then (⌘S opening a save sheet,
-        // ⌘L) moves it, and text meant for the sheet went into the document under it.
         guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
         }
@@ -1036,11 +992,8 @@ public final class ComputerUseService {
         }
 
         try requireUsableComputerUseSession()
-        // A password field's value is never read back: AppKit answers "" whatever it holds, so the check failed a
-        // write that had worked and invited sending it again.
         if !isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
             try verifySetValueReadBack(requested: value, elementIndex: elementIndex, read: {
-                // Direct AX reads: never verify against a cached snapshot value.
                 var actual: CFTypeRef?
                 return AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &actual) == .success ? actual : nil
             }, validate: { try requireUsableComputerUseSession() })
@@ -1092,10 +1045,6 @@ public final class ComputerUseService {
         }
     }
 
-    /// Find controls in the app's current window by text and/or role, using the
-    /// app's own accessibility search where it offers one. No tree render, no
-    /// screenshot. Each result carries an `index` the existing element actions
-    /// (click, set_value, select_text, scroll, perform_secondary_action) accept.
     public func query(
         app query: String,
         text: String? = nil,
@@ -1126,8 +1075,6 @@ public final class ComputerUseService {
                 "max_nodes": criteria.maxNodes, "limit": criteria.limit]
     }
 
-    /// A snapshot carrying real window context but no rendered tree or screenshot,
-    /// so the existing action internals run unchanged against a queried element.
     private func liteSnapshot(context: TargetedAX.WindowContext, elements: [Int: ElementRecord]) -> AppSnapshot {
         AppSnapshot(
             app: context.app,
@@ -1145,9 +1092,6 @@ public final class ComputerUseService {
         )
     }
 
-    /// The snapshot an element action runs against. A queried index resolves to
-    /// that control's own window context with no snapshot; any other index uses
-    /// the normal current snapshot.
     private func snapshotForAction(app query: String, elementIndex: String?) throws -> AppSnapshot {
         if let elementIndex, let index = Int(elementIndex), index > TargetedElementRegistry<TargetedElement>.indexBase {
             try requireUsableComputerUseSession()
@@ -1285,7 +1229,6 @@ public final class ComputerUseService {
         return record
     }
 
-    /// Reads AXEnabled now, not from the snapshot: the control may have changed since the read.
     private func refuseDisabledControl(_ record: ElementRecord, elementIndex: String) throws {
         guard let element = record.element else { return }
         var enabled: CFTypeRef?
@@ -1329,8 +1272,6 @@ public final class ComputerUseService {
                 case .verified:
                     return true
                 case .delivered:
-                    // 写入已经发出去（AppKit 对已执行的写入也会回 -25205），再按 AXConfirm 会把搜索提交掉；
-                    // 停在这里，把"已投递未核实"告诉调用方。
                     pendingClickDeliveryNote = clickFocusDeliveredUnverifiedNote
                     return true
                 case .notApplied:
@@ -1417,10 +1358,6 @@ public final class ComputerUseService {
         return true
     }
 
-    /// outline / table 的行（Contacts 侧栏实测）没有 AXPress，父级也不是 AXList；点击一行的语义就是选中它。
-    /// 先对最近的 AXRow 设 AXSelected=true；行本身不可设时，把 `[row]` 写进 outline / table 的
-    /// AXSelectedRows 或 AXSelectedChildren（哪个可设用哪个）。两条路都读回核实，读回是轮询到变化为止。
-    /// 写入发出后不再交给后面的动作链：落进去的 AXPress / AXConfirm 会进到单元格的文本框开始编辑。
     private func selectContainingRow(for element: AXUIElement) throws -> AccessibilityWriteOutcome {
         var current = element
         for _ in 0..<8 {
@@ -1462,7 +1399,6 @@ public final class ComputerUseService {
         return .notApplied
     }
 
-    /// 行所属的 outline / table：AXRow 可能隔着 AXGroup 之类的中间层。
     private func rowSelectionContainer(of row: AXUIElement) -> AXUIElement? {
         var current = row
         for _ in 0..<4 {
@@ -1476,8 +1412,6 @@ public final class ComputerUseService {
         return nil
     }
 
-    /// 写属性并只回答"写入有没有发出去"：只有 attributeUnsupported 这类错误能证明没生效，
-    /// `.failure` / `.cannotComplete` 可能是应用已经执行却答错了码，按已投递处理，由调用方读回核实。
     private func writeAttribute(
         named attribute: String, value: CFTypeRef, on element: AXUIElement
     ) throws -> AccessibilityWriteDelivery {
@@ -1486,8 +1420,6 @@ public final class ComputerUseService {
         return accessibilityWriteProvesNothingApplied(result) ? .notApplied : .delivered
     }
 
-    /// 每 5 ms 检查一次，直到条件成立或超时。不受 OPEN_COMPUTER_USE_ACTION_READ_BACK 影响：
-    /// 读回是动作本身的核实，不是给模型看的快照。
     private func pollUntil(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while true {
@@ -1541,8 +1473,6 @@ public final class ComputerUseService {
             return true
         }
 
-        // Selecting a window or sheet index means the root itself, not a button inside it.
-        // Skip both descendant and nearby-point searches and use the existing raise path.
         let windowIndexClick = clickPoint == nil && record.element.map {
             canUseActivationOnlyClickFallback(role: stringValue(of: $0, attribute: kAXRoleAttribute))
         } == true
@@ -1620,9 +1550,6 @@ public final class ComputerUseService {
         })
     }
 
-    /// 点击文本输入框的语义是把键盘焦点放进去。SwiftUI 的搜索框（Contacts 实测）没有 AXPress，
-    /// 只有 AXConfirm / AXShowMenu：按 AXConfirm 等于提交搜索，焦点仍留在列表上，随后 type_text 必然失败。
-    /// 所以先设 AXFocused，并核实应用的焦点元素确实换成了它；失败再走原来的动作链。
     private func focusTextEntry(_ element: AXUIElement, verifyTimeout: TimeInterval = 0.3) throws -> AccessibilityWriteOutcome {
         guard isSettable(element: element, attribute: kAXFocusedAttribute) else { return .notApplied }
         var pid: pid_t = 0
@@ -1630,7 +1557,6 @@ public final class ComputerUseService {
         guard try writeAttribute(named: kAXFocusedAttribute, value: kCFBooleanTrue, on: element) == .delivered else {
             return .notApplied
         }
-        // 焦点可能落在字段自己的编辑器上（Preview 的 PDF 表单字段聚焦的是里面的文本区），往上数几层也算。
         let verified = pollUntil(timeout: verifyTimeout) {
             if self.boolValue(of: element, attribute: kAXFocusedAttribute) == true { return true }
             guard let focused = Self.focusedElement(pid: pid) else { return false }
@@ -1710,7 +1636,6 @@ public final class ComputerUseService {
             .first
     }
 
-    /// `point` is a window point (the space of `ElementRecord.localFrame`), not a screenshot pixel.
     private func hitTestElement(at point: CGPoint, in snapshot: AppSnapshot) throws -> ElementRecord? {
         let appElement = AXUIElementCreateApplication(snapshot.app.pid)
         let globalPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: point)
@@ -1971,8 +1896,6 @@ public final class ComputerUseService {
         let attribute: String
         let value: String
         var caret: Int?
-        // SelectedText preserves the selection/caret and rich text. It can be
-        // writable even when replacing the entire AXValue is not supported.
         if isSettable(element: element, attribute: kAXSelectedTextAttribute) {
             attribute = kAXSelectedTextAttribute
             value = text
@@ -1985,8 +1908,6 @@ public final class ComputerUseService {
                 fputs("[open-computer-use] type_text value_writable=\(valueWritable) range_writable=\(rangeWritable) value_readable=\(originalValue != nil) selection_readable=\(currentSelection != nil)\n", stderr)
             }
             guard valueWritable, rangeWritable, let original = originalValue, let selection = currentSelection else { return false }
-            // Retain placeholder handling, but never splice a range into a
-            // synthesized descendant string that differs from the reported value.
             let editable = editableBaseValue(for: element)
             let base = editable.isEmpty && !normalizeEditablePlaceholderText(original).isEmpty ? editable : original
             guard let replacement = typedTextReplacement(value: base, selection: selection, text: text) else { return false }
@@ -2001,8 +1922,6 @@ public final class ComputerUseService {
         if requireFocus { try requireCurrentTextFocus(element, pid: pid) }
         let result = AXUIElementSetAttributeValue(element, attribute as CFString, value as CFString)
         guard result == .success else {
-            // A failed/timed-out write may already have changed the control.
-            // Never append or resend the same input through another path.
             throw ComputerUseError.message("type_text AXUIElementSetAttributeValue(\(attribute)) failed with \(result.rawValue). Read the current text before retrying.")
         }
         if let caret {
@@ -2185,7 +2104,7 @@ public final class ComputerUseService {
     }
 
     private func stringValue(of element: AXUIElement, attribute: String) -> String? {
-        if (attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String),
+        if attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String,
            isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
             return nil
         }
