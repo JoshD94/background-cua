@@ -62,7 +62,7 @@ function imageTokens(b64) {
   return 0;
 }
 
-const mcp = spawn(CUA, [], { stdio: ["pipe", "pipe", "inherit"] });
+const mcp = spawn(CUA, [], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, CUA_LOG_DIR: "off" } });
 const waiting = new Map();
 readline.createInterface({ input: mcp.stdout }).on("line", line => { const m = JSON.parse(line); waiting.get(m.id)?.(m); waiting.delete(m.id); });
 let nextId = 1;
