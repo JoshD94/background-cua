@@ -79,7 +79,7 @@ export function createCallLog({ dir = defaultLogDir(), keepDays = 30, flushMs = 
 }
 
 export function createCallTrace() {
-  return { methods: {}, targets: new Set(), events: [] };
+  return { methods: {}, methodMs: {}, targets: new Set(), events: [], lastError: null };
 }
 
 export function tracedRouter(router, current) {
@@ -94,8 +94,10 @@ export function tracedRouter(router, current) {
       if (typeof params.app === "string") trace.targets.add(`app:${params.app}`);
       const placement = method === "ocu:get_app_state" ? params.window_placement : undefined;
       const started = performance.now();
+      const spent = () => { trace.methodMs[name] = Math.round((trace.methodMs[name] ?? 0) + performance.now() - started); };
       try {
         const result = await router.request(method, params, timeoutMs);
+        spent();
         const origin = originOf(result?.url ?? params.url);
         if (origin && method.startsWith("obu:")) trace.targets.add(origin);
         if (placement === "agent_display" || placement === "restore") {
@@ -106,6 +108,8 @@ export function tracedRouter(router, current) {
         }
         return result;
       } catch (error) {
+        spent();
+        trace.lastError = { name, message: String(error?.message ?? error) };
         if (method.startsWith("obu:") && /Browser bridge (is not running|socket closed)/.test(error?.message)) trace.events.push({ ev: "bridge_down" });
         if (placement) trace.events.push({ ev: placement === "restore" ? "unpark" : "park", ms: Math.round(performance.now() - started), ok: false });
         throw error;
@@ -115,15 +119,23 @@ export function tracedRouter(router, current) {
   return traced;
 }
 
-const errorText = result => (result?.content ?? []).filter(c => c?.type === "text").map(c => c.text).reverse().find(t => /^Error: /.test(t)) ?? "";
+const errorItem = result => (result?.content ?? []).filter(c => c?.type === "text" && /^Error: /.test(c.text)).at(-1) ?? null;
 
 export function callEntry({ tool, session, client, started, ms, result, trace }) {
-  const error = result?.isError ? errorText(result).replace(/^Error: /, "") || "error" : "";
-  const refused = trace?.events.some(e => e.ev === "fill_refused") || /refus/i.test(error);
-  const outcome = !error ? (refused ? "refused" : "ok") : /timed out/.test(error) ? "timeout" : refused ? "refused" : "error";
+  const item = result?.isError ? errorItem(result) : null;
+  const error = result?.isError ? String(item?.text ?? "").replace(/^Error: /, "") || "error" : "";
+  const firstLine = error.split("\n")[0];
+  const refused = trace?.events.some(e => e.ev === "fill_refused") || /refus/i.test(firstLine);
+  const outcome = !error ? (refused ? "refused" : "ok") : /timed out/.test(firstLine) ? "timeout" : refused ? "refused" : "error";
   const entry = { ts: new Date(started).toISOString(), session, client, tool, ms: Math.round(ms), outcome, tokens: tokenEstimate(result) };
-  if (error) entry.error = redact(error);
-  if (trace && Object.keys(trace.methods).length) entry.methods = trace.methods;
+  if (error) {
+    entry.error = redact(error);
+    const meta = item?._meta ?? {};
+    const failed = trace?.lastError && error.includes(trace.lastError.message.split("\n")[0]) ? trace.lastError.name : null;
+    entry.src = failed ?? meta.src ?? (tool === "cua" ? "code" : "server");
+    if (meta.at) entry.at = meta.at;
+  }
+  if (trace && Object.keys(trace.methods).length) { entry.methods = trace.methods; entry.methodMs = trace.methodMs; }
   if (trace?.targets.size) entry.targets = [...trace.targets].slice(0, 8);
   if (trace?.events.length) entry.events = trace.events.slice(0, 20);
   return entry;

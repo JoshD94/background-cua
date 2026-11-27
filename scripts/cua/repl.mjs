@@ -3,13 +3,14 @@ import { Worker } from "node:worker_threads";
 export const errorResult = message => ({ content: [{ type: "text", text: `Error: ${message}` }], isError: true });
 
 export class ReplHost {
-  constructor({ native, kernelUrl = new URL("./cua-kernel.mjs", import.meta.url) }) {
+  constructor({ native, kernelUrl = new URL("./cua-kernel.mjs", import.meta.url), cancelGraceMs = 1500 }) {
     this.native = native;
     this.kernelUrl = kernelUrl;
     this.worker = null;
     this.pending = new Map();
     this.nextId = 1;
     this.queue = Promise.resolve();
+    this.cancelGraceMs = cancelGraceMs;
   }
 
   #start() {
@@ -49,8 +50,13 @@ export class ReplHost {
     const run = this.queue.then(() => new Promise(resolve => {
       const worker = this.worker ?? this.#start();
       const id = this.nextId++;
-      const timer = setTimeout(() => this.#drop(worker, `cua code timed out after ${timeoutMs} ms; session reset`), timeoutMs);
-      this.pending.set(id, { resolve, timer });
+      const pending = { resolve };
+      const hardStop = () => this.#drop(worker, `cua code timed out after ${timeoutMs} ms and kept the CPU busy; session reset (bindings lost)`);
+      pending.timer = setTimeout(() => {
+        worker.postMessage({ type: "cancel", id });
+        pending.timer = setTimeout(hardStop, this.cancelGraceMs);
+      }, timeoutMs);
+      this.pending.set(id, pending);
       worker.postMessage({ type: "exec", id, code, timeoutMs });
     })).then(async result => {
       await this.native.detachAll?.().catch(() => {});

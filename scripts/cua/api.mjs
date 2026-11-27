@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createApps } from "./app.mjs";
 import { createTabs } from "./tab.mjs";
 import { diffStates } from "./tree-diff.mjs";
-import { imagesOf, pick, sleep, textOf } from "./util.mjs";
+import { imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
 
 const BUNDLED_MODULES = fileURLToPath(new URL("./modules/", import.meta.url));
 const MODULE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -19,7 +19,7 @@ function windowTarget(target) {
   return { ...pick(target, ["app", "title", ["windowId", "window_id"], "window_id"]) };
 }
 
-export function createCua({ rpc, output, documentation }) {
+export function createCua({ rpc, output, documentation, budget = () => Infinity }) {
   const lastState = new Map();
   const seen = new Set();
   const dirty = new Set();
@@ -63,7 +63,7 @@ export function createCua({ rpc, output, documentation }) {
   }
 
   const ctx = {
-    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot,
+    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => rpc(`obu:${method}`, params, timeoutMs),
     host: (name, params, timeoutMs) => rpc(`host:${name}`, params, timeoutMs),
@@ -151,11 +151,13 @@ export function createCua({ rpc, output, documentation }) {
     },
     sleep,
     async waitFor(predicate, { timeout = 10_000, interval = 200 } = {}) {
-      const deadline = Date.now() + timeout;
+      if (typeof predicate !== "function") throw new Error("cua.waitFor(fn) takes a function that returns a truthy value when done; for page text use tab.waitFor(\"text\")");
+      const wait = waitBudget(timeout, budget());
+      const deadline = Date.now() + wait.ms;
       for (;;) {
         const value = await predicate();
         if (value) return value;
-        if (Date.now() > deadline) throw new Error(`waitFor timed out after ${timeout} ms`);
+        if (Date.now() > deadline) throw new Error(`cua.waitFor timed out after ${wait.ms} ms${wait.note}`);
         await sleep(interval);
       }
     },

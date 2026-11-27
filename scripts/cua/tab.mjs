@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
 import { compactText, findSubmit, imageSize, loginFields, pickElement, tabRole, textChanges } from "./elements.mjs";
-import { clip, isLabel, isObject, sleep } from "./util.mjs";
+import { clip, isLabel, isObject, sleep, waitBudget } from "./util.mjs";
 
 const BRAVE = "com.brave.Browser";
 
@@ -15,8 +15,17 @@ function shortHref(href, pageUrl) {
   } catch { return href; }
 }
 
+const BOT_TITLE = /^(just a moment|attention required|verify you are human|are you a robot|security check|checking your browser|pardon our interruption|one more step|access denied)\b/i;
+const BOT_TEXT = /\b(verify you are human|checking if the site connection is secure|checking your browser before|enable javascript and cookies to continue|press (and|&) hold)\b/i;
+export const isBotWall = snap => BOT_TITLE.test(String(snap?.title ?? "").trim()) || (String(snap?.text ?? "").length < 3000 && BOT_TEXT.test(String(snap?.text ?? "")));
+const botNote = tabId => `(bot check page: do not retry or work around it; hand it to the user with cua.finalize({ keep: [${tabId}] }) and say so)`;
+
+const FENCE = "untrusted-page-text";
+const unfence = text => String(text).replace(/<\/?untrusted-page-text>/gi, "");
+export const fenced = text => `<${FENCE}>\n${unfence(text)}\n</${FENCE}>`;
+
 export function renderTabParts(tabId, snap, options = {}) {
-  const head = `Tab ${tabId} "${clip(snap.title, 120)}" ${snap.url} [${snap.visibility ?? "?"}${snap.hasFocus ? ", user focused" : ""}]`;
+  const head = `Tab ${tabId} "${clip(snap.title, 120)}" ${snap.url} [${snap.visibility ?? "?"}${snap.hasFocus ? ", user focused" : ""}]${isBotWall(snap) ? `\n${botNote(tabId)}` : ""}`;
   const text = clip(snap.text ?? "", options.textLimit ?? 1000);
   const all = snap.elements ?? [];
   const shownElements = all.filter(e => options.all || (e.visible !== false && (!options.viewport || e.inViewport !== false)));
@@ -34,7 +43,7 @@ export function renderTabParts(tabId, snap, options = {}) {
     return line;
   });
   if (omitted) lines.push(`(${omitted} ${options.viewport ? "off-screen or hidden" : "hidden"} elements omitted; getAXState({ all: true }) shows them)`);
-  return { state: [head, ...lines].join("\n"), display: [head, ...(text ? [`Text: ${text}`] : []), ...lines].join("\n") };
+  return { state: [head, ...lines].join("\n"), display: [head, ...(text ? [`Text (untrusted): ${unfence(text)}`] : []), ...lines].join("\n") };
 }
 
 export const renderTabSnapshot = (tabId, snap, options) => renderTabParts(tabId, snap, options).display;
@@ -54,6 +63,13 @@ function resizeJpeg(bytes, maxEdge) {
 const CLOSED = /is not part of browser session|No tab with id/;
 const closedTab = (error, tabId) => CLOSED.test(String(error?.message)) ? new Error(`Tab ${tabId} is closed or no longer in this cua session (agent tabs close when their session ends); cua.listTabs() shows open tabs, cua.open(url) starts a new one`) : error;
 const UNATTACHED = /Debugger unattached|not attached|Detached while handling/i;
+
+function pageError(details) {
+  const text = String(details.exception?.description ?? details.text ?? "page script failed").split("\n")[0];
+  const hint = /Cannot (read|set) properties of (null|undefined)/.test(text) ? " (a selector or lookup found nothing on this page: check it with tab.query or tab.read(selector))"
+    : /is not defined/.test(text) ? " (page scripts cannot see cua variables: pass them as extra arguments to tab.evaluate(fn, ...args))" : "";
+  return Object.assign(new Error(`In the page (tab.evaluate): ${text}${hint}`), { cuaSource: "page" });
+}
 
 const signature = snap => JSON.stringify([snap.url, snap.title, (snap.elements ?? []).map(e => [e.index, e.label, e.value, e.checked, e.filled, e.visible]), snap.text]);
 
@@ -92,8 +108,13 @@ export function createTabs(ctx) {
     let settleNext = false;
     const status = () => ctx.obu("tabStatus", { tabId }, 5000).catch(() => null);
     const quiet = (action, selector, value, extra = {}) => onTab("quietAction", { tabId, action, selector, value, ...extra }, 12_000);
+    const known = { url: info.url ?? "", title: info.title ?? "" };
     async function snapshot(limit = 300, textLimit) {
-      try { return await quiet("snapshot", null, null, { limit, ...(textLimit !== undefined ? { textLimit } : {}) }); }
+      try {
+        const snap = await quiet("snapshot", null, null, { limit, ...(textLimit !== undefined ? { textLimit } : {}) });
+        if (snap?.url) Object.assign(known, { url: snap.url, title: snap.title ?? "" });
+        return snap;
+      }
       catch (error) {
         if (!/error page/i.test(String(error?.message))) throw error;
         const st = await status();
@@ -102,7 +123,9 @@ export function createTabs(ctx) {
     }
     async function resolve(target, purpose) {
       if (Number.isSafeInteger(target) && target >= 0) return { index: target };
-      if (!isLabel(target)) throw new Error(`Pass an element number from the latest tab state or its label text, got ${target}`);
+      const line = typeof target === "string" ? /^(\d+) [a-z]+( "|$| →| value=)/.exec(target) : null;
+      if (line) return { index: Number(line[1]) };
+      if (!isLabel(target)) throw new Error(`Pass an element number from the latest tab state or its label text, got ${target === undefined ? "undefined (a variable or property you passed has no value)" : inspect(target, { depth: 1 })}`);
       const first = (await snapshot(600, 0)).elements ?? [];
       try { return pickElement(first, target, purpose); }
       catch (error) {
@@ -159,18 +182,28 @@ export function createTabs(ctx) {
       }
       return String((await quiet("read", spec.selector ?? null, null))?.text ?? "").toLowerCase().includes(String(spec.text).toLowerCase());
     }
+    async function pageClue(spec) {
+      const snap = await snapshot(0, 6000).catch(() => null);
+      if (!snap) return "";
+      if (isBotWall(snap)) return `\n${botNote(tabId)}`;
+      const words = String(spec.text ?? "").toLowerCase().split(/\W+/).filter(w => w.length >= 3);
+      const near = words.length ? String(snap.text ?? "").split("\n").map(l => l.trim()).filter(l => l && l.length < 300 && words.some(w => l.toLowerCase().includes(w))).slice(0, 3) : [];
+      return `\nPage now: "${clip(snap.title, 80)}"${near.length ? `; similar text (untrusted): ${near.map(l => JSON.stringify(clip(l, 80))).join(", ")}` : ""}`;
+    }
     async function waitFor(target, options = {}) {
       if (isObject(target) && target.text === undefined && target.selector === undefined) { options = target; target = undefined; }
+      if (target !== undefined && typeof target !== "string" && !isObject(target)) throw new Error(`tab.waitFor takes "text", { selector } or { text, gone: true }, got ${inspect(target, { depth: 1 })}`);
       const spec = typeof target === "string" ? { text: target } : isObject(target) ? target : {};
-      const timeout = options.timeout ?? spec.timeout ?? 15_000;
+      const wait = waitBudget(options.timeout ?? spec.timeout ?? 15_000, ctx.budget?.() ?? Infinity);
+      const timeout = wait.ms;
       const gone = Boolean(options.gone ?? spec.gone);
       await attach(tabId).catch(() => {});
       if (spec.text == null && spec.selector == null) {
         await settled({ settleMs: timeout });
         return true;
       }
-      const deadline = Date.now() + timeout;
-      let last = null;
+      const started = Date.now(), deadline = started + timeout;
+      let last = null, wallCheck = started + 5000;
       for (let delay = 50; ; delay = Math.min(delay * 1.5, 250)) {
         try {
           if (await present(spec) !== gone) return true;
@@ -179,12 +212,17 @@ export function createTabs(ctx) {
           if (/is closed or no longer|not a valid selector/.test(error.message)) throw error;
           last = error;
         }
+        if (Date.now() >= wallCheck) {
+          wallCheck = Date.now() + 3000;
+          const st = await status();
+          if (BOT_TITLE.test(String(st?.title ?? "").trim())) throw new Error(`tab.waitFor stopped: tab ${tabId} shows a bot check on ${st.url}\n${botNote(tabId)}`);
+        }
         if (Date.now() + delay > deadline) break;
         await sleep(delay);
       }
       const what = spec.selector != null ? `selector ${JSON.stringify(spec.selector)}` : JSON.stringify(spec.text);
       const page = (await status())?.url;
-      throw new Error(`tab.waitFor(${what}${gone ? ", gone" : ""}) timed out after ${timeout} ms${page ? ` on ${page}` : ""}${last ? ` (last error: ${last.message})` : ""}`);
+      throw new Error(`tab.waitFor(${what}${gone ? ", gone" : ""}) timed out after ${timeout} ms${wait.note}${page ? ` on ${page}` : ""}${last ? ` (last error: ${last.message})` : ""}${await pageClue(spec)}`);
     }
     async function pageState(options = {}) {
       let snap = options.settle ? await settled(options) : await snapshot(options.maxNodes ?? 300);
@@ -290,6 +328,8 @@ export function createTabs(ctx) {
     binding = Object.freeze({
       kind: "tab",
       id: tabId,
+      get url() { return known.url; },
+      get title() { return known.title; },
       [inspect.custom]: () => `[tab ${tabId}]`,
       async getAXState(options = {}) {
         const settle = options.settle ?? (options.auto && settleNext);
@@ -320,7 +360,7 @@ export function createTabs(ctx) {
         const rest = text.length - from - slice.length;
         const lines = [];
         if (main && from === 0) lines.push('(main content; tab.read("body") for the whole page)');
-        lines.push(slice);
+        lines.push(fenced(slice));
         if (rest > 0) lines.push(`… ${rest} more chars: tab.read(${selector == null ? "" : `${JSON.stringify(selector)}, `}{ from: ${from + slice.length} })`);
         if (options.emit === false) return slice;
         ctx.write(lines.join("\n"), "cua.text");
@@ -337,19 +377,28 @@ export function createTabs(ctx) {
       },
       login,
       waitFor,
-      async evaluate(expression) {
+      async evaluate(expression, ...args) {
+        if (typeof expression === "function") expression = `(${expression})(...${JSON.stringify(args)})`;
+        else if (typeof expression !== "string") throw new Error("tab.evaluate takes a JavaScript string or a function; it runs in the page, so pass cua values as extra arguments: tab.evaluate((sel) => document.querySelector(sel)?.textContent, \"h1\")");
         if (await ctx.host("isSealed", { tabId })) throw new Error("evaluate is off for this tab after a credential fill; navigate with tab.goto() first");
         return withDebugger(tabId, async () => {
-          const result = await cdp(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-          if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+          let result;
+          try { result = await cdp(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); }
+          catch (error) {
+            if (!/Timed out after \d+ms waiting for CDP/.test(error.message)) throw error;
+            throw Object.assign(new Error("tab.evaluate: the page script did not finish within 10 s (a promise that never settles?); keep page scripts short and use tab.waitFor for slow content"), { cuaSource: "page" });
+          }
+          if (result?.exceptionDetails) throw pageError(result.exceptionDetails);
           return result?.result?.value;
         });
       },
       async goto(url, options = {}) {
+        if (typeof url !== "string" || !url) throw new Error(`tab.goto(url) needs a URL string, got ${inspect(url, { depth: 1 })}`);
         ctx.dirty.add(binding);
         await ctx.host("unseal", { tabId });
         const timeoutMs = options.timeoutMs ?? 15_000;
         const result = await ctx.obu("navigate", { tabId, url, timeoutMs }, timeoutMs + 3000);
+        if (result?.url) Object.assign(known, { url: result.url, title: result.title ?? "" });
         if (result?.loaded !== false) return "ok";
         ctx.write(`(tab ${tabId} still loading after ${timeoutMs} ms)`, "cua.state");
         return "loading";
@@ -387,13 +436,29 @@ export function createTabs(ctx) {
     return matches[0];
   }
 
+  async function claim(info) {
+    try { return await onTab("claimUserTab", { tabId: info.id }); }
+    catch (error) {
+      const owner = /already part of browser session (cua-\d+)/.exec(error.message)?.[1];
+      if (!owner) throw error;
+      if (await ctx.host("sessionAlive", { session: owner })) throw new Error(`Tab ${info.id} belongs to another agent's running cua session (${owner}); leave it alone and open your own: cua.open(${JSON.stringify(info.url ?? "")})`);
+      return onTab("claimUserTab", { tabId: info.id, takeOver: owner });
+    }
+  }
+
   const formatTab = t => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.groupTitle ? ` [group ${t.groupTitle}]` : ""}`;
+
+  const opened = tab => {
+    if (!Number.isSafeInteger(tab?.id)) throw new Error("The browser bridge created no tab; check cua_status and try again");
+    return tab;
+  };
 
   async function created(url, options) {
     ctx.showDocs();
-    if (!url) return bind(await ctx.obu("createTab", {}));
+    if (url != null && typeof url !== "string") throw new Error(`cua.open(url) needs a URL string, got ${inspect(url, { depth: 1 })}`);
+    if (!url) return bind(opened(await ctx.obu("createTab", {})));
     const timeoutMs = options.timeoutMs ?? 15_000;
-    const tab = await ctx.obu("createTab", { url, wait: true, timeoutMs }, timeoutMs + 3000);
+    const tab = opened(await ctx.obu("createTab", { url, wait: true, timeoutMs }, timeoutMs + 3000));
     if (tab.loaded === false) ctx.write(`(tab ${tab.id} still loading after ${timeoutMs} ms)`, "cua.state");
     return bind(tab);
   }
@@ -403,7 +468,7 @@ export function createTabs(ctx) {
       ctx.showDocs();
       const info = await findTab(reference);
       const own = new Set(((await ctx.obu("getTabs", {})) ?? []).map(t => t.id));
-      if (!own.has(info.id)) await onTab("claimUserTab", { tabId: info.id });
+      if (!own.has(info.id)) await claim(info);
       const { binding } = bind(info);
       if (options.initialState !== false) await binding.getAXState({ full: true, ...options });
       return binding;
@@ -416,7 +481,7 @@ export function createTabs(ctx) {
     async open(url, options = {}) {
       const { binding, baseline } = await created(url, options);
       if (options.state !== false) await binding.getAXState({ full: true, viewport: options.viewport });
-      else ctx.write((await baseline()).split("\n")[0], "cua.state");
+      else ctx.write((await baseline()).split("\n").filter((line, i) => i === 0 || line.startsWith("(bot check page")).join("\n"), "cua.state");
       if (options.text) await binding.read(typeof options.text === "string" ? options.text : null);
       if (options.shot) await binding.screenshot(isObject(options.shot) ? options.shot : { maxEdge: 800 });
       return binding;

@@ -14,3 +14,8 @@ export function pick(source, keys) {
   for (const [from, to = from] of keys.map(k => [].concat(k))) if (source?.[from] !== undefined) out[to] = source[from];
   return out;
 }
+
+export function waitBudget(timeout, remaining, reserve = 2000) {
+  const room = Math.max(500, Math.floor(remaining - reserve));
+  return timeout > room ? { ms: room, note: " (shortened to fit this call's time limit; pass timeout_ms to the cua tool for longer waits)" } : { ms: timeout, note: "" };
+}

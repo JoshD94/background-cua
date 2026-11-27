@@ -54,12 +54,27 @@ function groupBy(calls, keysOf) {
   return [...groups].sort((a, b) => b[1].n - a[1].n);
 }
 
+function methodRows(calls, limit) {
+  const groups = new Map();
+  for (const call of calls) for (const [name, count] of Object.entries(call.methods ?? {})) {
+    const g = groups.get(name) ?? { calls: 0, invocations: 0, failed: 0, ms: [] };
+    g.calls++;
+    g.invocations += count;
+    if (call.src === name) g.failed++;
+    if (call.methodMs?.[name] !== undefined) g.ms.push(Math.round(call.methodMs[name] / count));
+    groups.set(name, g);
+  }
+  return [...groups].sort((a, b) => b[1].invocations - a[1].invocations).slice(0, limit)
+    .map(([name, g]) => [name, g.calls, g.invocations, g.failed, pct(g.failed, g.invocations), quantile(g.ms, 0.5), quantile(g.ms, 0.95)]);
+}
+const METHOD_HEAD = ["", "calls using it", "invocations", "failed here", "fail rate", "p50 ms each", "p95 ms each"];
+
 const rateRows = (groups, limit) => groups.slice(0, limit).map(([key, g]) => [key, g.n, pct(g.error, g.n), pct(g.timeout, g.n), pct(g.refused, g.n), quantile(g.ms, 0.5), quantile(g.ms, 0.95)]);
 const RATE_HEAD = ["", "calls", "error", "timeout", "refused", "p50 ms", "p95 ms"];
 
 export function report(entries, { from, to }) {
   const calls = entries.filter(e => e.tool);
-  const native = entries.filter(e => e.src === "ocu");
+  const native = entries.filter(e => !e.tool && e.ev);
   const events = [...calls.flatMap(c => c.events ?? []), ...native];
   const count = name => events.filter(e => e.ev === name);
   const sessions = new Set(calls.map(c => c.session));
@@ -70,7 +85,12 @@ export function report(entries, { from, to }) {
   const tokens = calls.map(c => c.tokens ?? 0);
   lines.push(`${calls.length} calls in ${sessions.size} sessions (${clients}) · ${outcomes}`);
   lines.push(`duration p50 ${quantile(calls.map(c => c.ms), 0.5)} ms, p95 ${quantile(calls.map(c => c.ms), 0.95)} ms · output tokens p50 ${quantile(tokens, 0.5)}, p95 ${quantile(tokens, 0.95)}, total ${tokens.reduce((a, b) => a + b, 0)}`, "");
-  lines.push("## By method", table(RATE_HEAD, rateRows(groupBy(calls, c => Object.keys(c.methods ?? { [`(${c.tool})`]: 1 })), 20)), "");
+  const traced = calls.filter(c => c.methodMs);
+  lines.push("## By method", `Failures count against the method that threw (${traced.length} of ${calls.length} calls carry per-method data).`, table(METHOD_HEAD, methodRows(traced, 20)), "");
+  const legacy = calls.filter(c => !c.methodMs);
+  if (legacy.length) lines.push(`Older entries (${legacy.length}) charge a failed call to every method in it:`, table(RATE_HEAD, rateRows(groupBy(legacy, c => Object.keys(c.methods ?? { [`(${c.tool})`]: 1 })), 12)), "");
+  lines.push("## By error source", "page = the agent's tab.evaluate script, code = the agent's own JavaScript, api = a cua refusal or bad argument, cua-bug = a crash inside cua, obu:/ocu:/host: = that backend call.",
+    table(["source", "errors", "share of calls"], [...new Map(groupBy(calls.filter(c => c.outcome !== "ok" && c.outcome !== "refused"), c => [c.src ?? "(unrecorded)"]))].map(([src, g]) => [src, g.n, pct(g.n, calls.length)])), "");
   lines.push("## By app or site", table(RATE_HEAD, rateRows(groupBy(calls, c => c.targets?.length ? c.targets : ["(none)"]), 15)), "");
   const errors = new Map();
   for (const c of calls) if (c.error) errors.set(c.error, (errors.get(c.error) ?? 0) + 1);
@@ -80,7 +100,7 @@ export function report(entries, { from, to }) {
   lines.push("## Events");
   lines.push(`- park ${parks.length} (failed ${parks.filter(e => e.ok === false).length}), p50 ${quantile(parks.map(e => e.ms), 0.5)} ms, p95 ${quantile(parks.map(e => e.ms), 0.95)} ms; unpark ${count("unpark").length}`);
   lines.push(`- agent display attach ${attach.length}, p50 ${quantile(attach.map(e => e.ms), 0.5)} ms; pointer on agent display ${pointer.length}${pointer.length ? ` (last ${pointer.at(-1).ts})` : ""}`);
-  lines.push(`- browser bridge down ${count("bridge_down").length}`);
+  lines.push(`- browser bridge down ${count("bridge_down").length}; idle agent tabs closed ${count("idle_close").reduce((n, e) => n + (e.tabs ?? 0), 0)}`);
   const reasons = new Map();
   for (const r of refusals) reasons.set(r.reason, (reasons.get(r.reason) ?? 0) + 1);
   lines.push(`- fillCredential refusals ${refusals.length}${reasons.size ? `: ${[...reasons].map(([r, n]) => `${n}× ${r}`).join("; ")}` : ""}`);

@@ -81,3 +81,29 @@ test("disabled log writes nothing", () => {
   log.flush();
   log.prune();
 });
+
+test("a failed call is charged to the method that threw, with time per method and the error source", async () => {
+  const trace = createCallTrace();
+  const router = tracedRouter({
+    async request(method) {
+      if (method === "obu:quietAction") throw new Error("Browser bridge quietAction timed out after 12000 ms");
+      return {};
+    },
+  }, () => trace);
+  await router.request("obu:createTab", { url: "https://a.example/x" });
+  await assert.rejects(router.request("obu:quietAction", { tabId: 1, action: "snapshot" }));
+  const failed = callEntry({ tool: "cua", session: "s", client: "mac", started: 0, ms: 5, trace,
+    result: { content: [{ type: "text", text: "Error: Browser bridge quietAction timed out after 12000 ms", _meta: { src: "obu:quietAction" } }], isError: true } });
+  assert.equal(failed.src, "obu:quietAction.snapshot");
+  assert.deepEqual(Object.keys(failed.methodMs), ["obu:createTab", "obu:quietAction.snapshot"]);
+  const page = callEntry({ tool: "cua", session: "s", client: "mac", started: 0, ms: 5, trace: createCallTrace(),
+    result: { content: [{ type: "text", text: "Error: In the page (tab.evaluate): TypeError: x", _meta: { src: "page" } }], isError: true } });
+  assert.equal(page.src, "page");
+  const thrown = callEntry({ tool: "cua", session: "s", client: "mac", started: 0, ms: 5, trace: createCallTrace(),
+    result: { content: [{ type: "text", text: "Error: OUT\nThe request was refused by the page" }], isError: true } });
+  assert.deepEqual([thrown.outcome, thrown.error, thrown.src], ["error", "OUT", "code"]);
+  const md = report([failed, page, { ...page, outcome: "ok", error: undefined, src: undefined }], { from: "a", to: "b" });
+  assert.match(md, /\| obu:quietAction.snapshot \| 1 \| 1 \| 1 \| 100% \|/);
+  assert.match(md, /\| obu:createTab \| 1 \| 1 \| 0 \| 0% \|/);
+  assert.match(md, /\| page \| 1 \| 33% \|/);
+});

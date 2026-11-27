@@ -7,6 +7,7 @@ import { ObuBackend, OcuBackend, SecretsEngine, createRouter } from "./backends.
 import { callEntry, createCallLog, createCallTrace, tracedRouter } from "./calllog.mjs";
 import { CUA_DESCRIPTION, SERVER_INSTRUCTIONS } from "./cua-docs.mjs";
 import { createHostOps } from "./host-ops.mjs";
+import { createTabJanitor } from "./janitor.mjs";
 import { ReplHost, errorResult } from "./repl.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -48,7 +49,25 @@ export function runServer() {
   const session = obu.sessionId;
   const client = process.env.CUA_CLIENT || "mac";
   let trace = null;
-  const repl = new ReplHost({ native: tracedRouter(createRouter({ ocu, obu, host }), () => trace) });
+  const router = createRouter({ ocu, obu, host });
+  const janitor = createTabJanitor({
+    request: (method, params, timeoutMs) => router.request(method, params, timeoutMs),
+    busy: () => trace !== null,
+    onClose: tabs => log.write({ ts: new Date().toISOString(), session, client, ev: "idle_close", tabs }),
+  });
+  const watched = {
+    ...router,
+    async request(method, params, timeoutMs) {
+      try {
+        const result = await router.request(method, params, timeoutMs);
+        janitor.observe(method, params, result);
+        return result;
+      } catch (error) { throw janitor.explain(method, params, error); }
+    },
+  };
+  const sweeper = setInterval(() => void janitor.sweep().catch(() => {}), 60_000);
+  sweeper.unref();
+  const repl = new ReplHost({ native: tracedRouter(watched, () => trace) });
 
   async function status() {
     const line = async (label, probe) => { try { return `${label}: ${await probe()}`; } catch (error) { return `${label}: unavailable (${error.message})`; } };
@@ -101,7 +120,7 @@ export function runServer() {
   });
 
   let closing;
-  const shutdown = () => closing ??= repl.close()
+  const shutdown = () => closing ??= Promise.resolve(clearInterval(sweeper)).then(() => repl.close())
     .then(() => host.close())
     .then(() => obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : null)
     .finally(() => { log.flush(); ocu.close(); obu.close(); });

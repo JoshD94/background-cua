@@ -41,15 +41,43 @@ test("top-level const and let can be redeclared across calls", async () => {
   } finally { await repl.close(); }
 });
 
-test("await inside a non-async callback gets a one-line hint", async () => {
+test("await inside a forEach or Promise.all(map) callback just works; other cases get a hint", async () => {
   const { repl, run } = host();
   try {
-    const r = await run("[1].forEach(x => { await cua.sleep(x) })");
+    assert.deepEqual((await run("var seen = []; [3, 1, 2].forEach(x => { await cua.sleep(x * 20); seen.push(x) }); seen")).text, ["[ 3, 1, 2 ]"]);
+    assert.deepEqual((await run("new Map([[1, 'a']]).forEach((v, k) => { await cua.sleep(1); print(k + v) })")).text, ["1a"]);
+    assert.deepEqual((await run("const got = await Promise.all([1, 2].map(x => { return await Promise.resolve(x * 2) })); got")).text, ["[ 2, 4 ]"]);
+    const r = await run("[1].map(x => { await cua.sleep(x) })");
     assert.equal(r.isError, true);
-    assert.equal(r.text.length, 2);
-    assert.match(r.text[0], /^Error: /);
     assert.match(r.text[1], /^Hint: await only works at the top level or inside an async function/);
     assert.deepEqual((await run("throw new Error('boom')")).text, ["Error: boom"]);
+  } finally { await repl.close(); }
+});
+
+test("a call that times out while waiting keeps its bindings and stops its unfinished steps", async () => {
+  const { repl, run, sent } = host();
+  try {
+    await run("var keep = 5");
+    const r = await run("await cua.sleep(400); await cua.listTabs({ emit: false }); globalThis.after = 1", 150);
+    assert.equal(r.isError, true);
+    assert.match(r.text.at(-1), /timed out after 150 ms; its unfinished steps were stopped and your bindings are kept/);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    assert.deepEqual((await run("[keep, typeof after]")).text, ["[ 5, 'undefined' ]"]);
+    assert.equal(sent.some(([name]) => name === "getUserTabs"), false);
+  } finally { await repl.close(); }
+});
+
+test("errors say where they came from: agent code gets a hint about undefined values", async () => {
+  const { repl } = host();
+  try {
+    const r = await repl.run("var t; t.click(1)", 5000);
+    assert.equal(r.isError, true);
+    assert.equal(r.content[0]._meta.src, "code");
+    assert.match(r.content[1].text, /^Hint: a value here is undefined/);
+    const bad = await repl.run('await cua.getApp("X", { initialState: false }).then(a => a.getAXState(5))', 5000);
+    const item = bad.content.find(c => c.text.startsWith("Error: "));
+    assert.equal(item._meta.src, "api");
+    assert.match(item._meta.at, /^app\.mjs:\d+$/);
   } finally { await repl.close(); }
 });
 
@@ -78,4 +106,8 @@ test("the rewrite leaves nested declarations, strings, regexes and member names 
   assert.equal(rewriteTopLevel("for await (const x of y) { return x }"), "for await (const x of y) { throw __cuaReturn = x }");
   assert.equal(rewriteTopLevel("let = 5"), "let = 5");
   assert.equal(rewriteTopLevel("return ("), "return (");
+  assert.equal(rewriteTopLevel("[1].forEach(x => { await f(x) })"), "await [1].__cuaEach(async x => { await f(x) })");
+  assert.equal(rewriteTopLevel("ids.forEach(function (id) { await f(id) }); 1"), "await ids.__cuaEach(async function (id) { await f(id) }); 1");
+  assert.equal(rewriteTopLevel("tabs.forEach(async t => { await t.click(1) })"), "tabs.forEach(async t => { await t.click(1) })");
+  assert.equal(rewriteTopLevel("if (x) { list.forEach(x => { await f(x) }) }"), "if (x) { list.forEach(x => { await f(x) }) }");
 });

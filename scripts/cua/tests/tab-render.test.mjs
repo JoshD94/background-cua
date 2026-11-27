@@ -18,7 +18,7 @@ test("tab snapshot renders as numbered elements in the app format", () => {
   const text = renderTabSnapshot(7, snap);
   assert.equal(text, [
     'Tab 7 "Inbox" https://example.com/inbox [hidden]',
-    "Text: Inbox 3 unread Hello world",
+    "Text (untrusted): Inbox 3 unread Hello world",
     '0 link "Home" → /',
     '1 textbox "Search"',
     '2 checkbox "Select all" unchecked',

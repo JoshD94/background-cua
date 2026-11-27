@@ -18,6 +18,12 @@ function run(command, args, timeout = 120_000) {
   return new Promise(resolve => execFile(command, args, { timeout }, (error, stdout, stderr) => resolve({ ok: !error, stderr: String(stderr ?? "").slice(-400) })));
 }
 
+export function sessionAlive(session, kill = process.kill) {
+  const pid = Number(/^cua-(\d+)$/.exec(String(session))?.[1]);
+  if (!pid) return true;
+  try { kill(pid, 0); return true; } catch (error) { return error?.code !== "ESRCH"; }
+}
+
 export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.homedir(), "Library/Caches/cua/recordings") }) {
   const sealed = new Set();
   const tabRecordings = new Map();
@@ -162,6 +168,7 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     credentials,
     isSealed: ({ tabId }) => sealed.has(tabId),
     unseal: ({ tabId }) => { sealed.delete(tabId); return true; },
+    sessionAlive: ({ session }) => sessionAlive(session),
     startTabRecording,
     stopTabRecording,
     listTabRecordings,

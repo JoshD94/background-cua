@@ -53,8 +53,12 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
     r = await s.call("cua", { code: "await rec.stop()" });
     assert.match(text(r), /seconds/);
 
+    r = await s.call("cua", { code: "await cua.sleep(5000)", timeout_ms: 300 });
+    assert.match(text(r), /timed out after 300 ms; .*bindings are kept/);
+    r = await s.call("cua", { code: "typeof app" });
+    assert.equal(text(r), "object");
     r = await s.call("cua", { code: "while (true) {}", timeout_ms: 300 });
-    assert.match(text(r), /timed out after 300 ms; session reset/);
+    assert.match(text(r), /timed out after 300 ms and kept the CPU busy; session reset/);
     r = await s.call("cua", { code: "typeof app" });
     assert.equal(text(r), "undefined");
 
@@ -74,12 +78,14 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
   } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
   const lines = readdirSync(logDir).flatMap(f => readFileSync(path.join(logDir, f), "utf8").trim().split("\n")).map(l => JSON.parse(l));
   rmSync(logDir, { recursive: true, force: true });
-  assert.equal(lines.length, 13);
-  assert.deepEqual(lines.map(l => l.outcome), ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "timeout", "ok", "error", "error", "ok", "ok"]);
+  assert.equal(lines.length, 15);
+  assert.deepEqual(lines.map(l => l.outcome), ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "timeout", "ok", "timeout", "ok", "error", "error", "ok", "ok"]);
   assert.deepEqual(lines[0].methods, { "ocu:get_app_state": 1 });
   assert.deepEqual(lines[0].targets, ["app:Fake"]);
-  assert.equal(lines[10].error, "Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension).");
-  assert.deepEqual(lines[10].events, [{ ev: "bridge_down" }]);
+  assert.equal(lines[12].error, "Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension).");
+  assert.equal(lines[12].src, "obu:getUserTabs");
+  assert.deepEqual(lines[12].events, [{ ev: "bridge_down" }]);
+  assert.equal(lines[11].src, "code");
   assert.ok(lines.every(l => l.session && l.client && l.tool && Number.isInteger(l.ms) && Number.isInteger(l.tokens)));
   assert.equal(lines.at(-1).tool, "cua_status");
 });

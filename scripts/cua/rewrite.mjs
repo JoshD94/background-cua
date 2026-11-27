@@ -52,13 +52,16 @@ function nextSignificant(code, i, blank = /[ \t\r]/) {
 
 function scan(code) {
   const edits = [];
+  const awaitEdits = [];
   const catches = [];
   const stack = [];
   let fnDepth = 0, prev = null, prevWord = null, closedOwner = null, newline = false, returns = false;
+  let wordAt = -1, wordMember = false, closedAt = -1, functionAt = -1, arrowAt = null, stmtAt = 0;
   for (let i = 0; i < code.length;) {
     const c = code[i];
     if (c === "\n") { newline = true; i++; continue; }
     if (/\s/.test(c)) { i++; continue; }
+    if (stack.length === 0 && (prev === null || prev === ";" || prev === "}" || (newline && WORD.test(c) && !REGEX_AFTER_PUNCT.has(prev)))) stmtAt = i;
     if (c === "/" && code[i + 1] === "/") { const nl = code.indexOf("\n", i); i = nl < 0 ? code.length : nl; continue; }
     if (c === "/" && code[i + 1] === "*") { const end = code.indexOf("*/", i + 2); i = end < 0 ? code.length : end + 2; continue; }
     if (c === "'" || c === "\"") { i = skipString(code, i); prev = "str"; prevWord = null; newline = false; continue; }
@@ -87,19 +90,35 @@ function scan(code) {
         returns = true;
       }
       if (!member && fnDepth === 0 && word === "catch") catches.push(i);
+      if (!member && word === "function") functionAt = i;
+      if (!member && word === "await" && fnDepth > 0) awaitEdits.push(...asyncFix(stack));
+      wordAt = i; wordMember = member;
       prev = word; prevWord = word; newline = false; i = j; continue;
     }
-    if (c === "=" && code[i + 1] === ">") { prev = "=>"; prevWord = null; newline = false; i += 2; continue; }
+    if (c === "=" && code[i + 1] === ">") {
+      const at = prev === ")" ? closedAt : prev !== null && WORD.test(prev[0]) ? wordAt : -1;
+      arrowAt = at >= 0 ? { at, async: /\basync\s*$/.test(code.slice(0, at)) } : null;
+      prev = "=>"; prevWord = null; newline = false; i += 2; continue;
+    }
     if (c === "?" && code[i + 1] === "." && !/[0-9]/.test(code[i + 2] ?? "")) { prev = "?."; prevWord = null; newline = false; i += 2; continue; }
-    if (c === "(" || c === "[") stack.push({ ch: c, fn: false, owner: c === "(" ? prevWord : null });
-    else if (c === "{") {
-      const fn = prev === "=>" || (prev === ")" && closedOwner !== null && !BLOCK_OWNERS.has(closedOwner));
-      stack.push({ ch: c, fn });
+    if (c === "(" || c === "[") {
+      const call = c === "(" && prevWord !== null && wordMember ? { name: prevWord, at: wordAt, stmtAt: stack.length === 0 ? stmtAt : null } : null;
+      stack.push({ ch: c, fn: false, owner: c === "(" ? prevWord : null, at: i, call });
+    } else if (c === "{") {
+      const arrow = prev === "=>";
+      const fn = arrow || (prev === ")" && closedOwner !== null && !BLOCK_OWNERS.has(closedOwner));
+      let asyncAt = null, isAsync = false;
+      if (arrow && arrowAt) ({ at: asyncAt, async: isAsync } = arrowAt);
+      if (!arrow && fn && functionAt >= 0 && /^function\b[\s\w$*]*$/.test(code.slice(functionAt, closedAt))) {
+        asyncAt = functionAt;
+        isAsync = /\basync\s*$/.test(code.slice(0, functionAt));
+      }
+      stack.push({ ch: c, fn, asyncAt, async: isAsync, parent: stack.at(-1), grand: stack.at(-2) });
       if (fn) fnDepth++;
     } else if (c === ")" || c === "]" || c === "}") {
       const frame = stack.pop();
       if (frame?.fn) fnDepth--;
-      if (c === ")") closedOwner = frame?.owner ?? null;
+      if (c === ")") { closedOwner = frame?.owner ?? null; closedAt = frame?.at ?? -1; }
       if (c === "}" && frame?.ch === "${") {
         const t = skipTemplate(code, i + 1);
         if (t.open) stack.push({ ch: "${", fn: false });
@@ -117,19 +136,45 @@ function scan(code) {
       if (bare) edits.push({ at, length: bare[0].length, text: `catch (__cuaCaught) { if (__cuaCaught === ${RETURN_SLOT}) throw __cuaCaught;` });
     }
   }
-  return { edits, returns };
+  return { edits, awaitEdits, returns };
 }
 
-export function rewriteTopLevel(code) {
-  const { edits } = scan(code);
-  if (!edits.length) return code;
+export const EACH = "__cuaEach";
+
+function asyncFix(stack) {
+  const frame = stack.findLast(f => f.fn);
+  if (!frame || frame.async || frame.asyncAt === null) return [];
+  const parent = frame.parent?.call, grand = frame.grand?.call;
+  if (parent?.name === "forEach" && parent.stmtAt !== null) {
+    frame.async = true;
+    return [{ at: parent.stmtAt, length: 0, text: "await " }, { at: parent.at, length: "forEach".length, text: EACH }, { at: frame.asyncAt, length: 0, text: "async " }];
+  }
+  if (parent?.name === "map" && grand?.name === "all") {
+    frame.async = true;
+    return [{ at: frame.asyncAt, length: 0, text: "async " }];
+  }
+  return [];
+}
+
+function apply(code, edits) {
   let out = "", from = 0;
-  for (const edit of edits.sort((x, y) => x.at - y.at)) {
+  for (const edit of [...edits].sort((x, y) => x.at - y.at)) {
     out += code.slice(from, edit.at) + edit.text;
     from = edit.at + edit.length;
   }
-  out += code.slice(from);
-  return compiles(out) ? out : code;
+  return out + code.slice(from);
+}
+
+export function rewriteTopLevel(code) {
+  const { edits, awaitEdits } = scan(code);
+  if (!edits.length && !awaitEdits.length) return code;
+  const out = apply(code, edits);
+  if (compiles(out)) return out;
+  if (awaitEdits.length) {
+    const fixed = apply(code, [...edits, ...awaitEdits]);
+    if (compiles(fixed)) return fixed;
+  }
+  return code;
 }
 
 export function awaitHint(code, error) {

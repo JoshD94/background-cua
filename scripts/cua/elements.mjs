@@ -45,7 +45,9 @@ export function pickElement(elements, target, purpose = "click") {
     if (new Set(found.map(e => `${tabRole(e)}|${norm(e.label)}|${e.href ?? ""}`)).size === 1) return found[0];
     throw new Error(`"${spec.text}" matches ${found.length} elements: ${found.slice(0, 6).map(describe).join("; ")}. Pass the number or { text, role, nth }`);
   }
-  throw new Error(`No ${purpose === "fill" ? "field" : "element"} labeled "${spec.text}"; read the state or tab.query("…")`);
+  const words = needle.split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 3);
+  const near = words.length ? pool.filter(e => shown(e) && keys(e).some(k => words.some(w => k.includes(w)))).slice(0, 4) : [];
+  throw new Error(`No ${purpose === "fill" ? "field" : "element"} labeled "${spec.text}"${near.length ? `; similar: ${near.map(describe).join("; ")}` : ""}; read the state or tab.query("…")`);
 }
 
 const fieldText = e => [e.label, e.name, e.id, e.autocomplete].filter(Boolean).join(" ");
