@@ -4,17 +4,19 @@ import Foundation
 struct BackgroundPolicy: Equatable {
     static let allowActivationKey = "OPEN_COMPUTER_USE_ALLOW_ACTIVATION"
     static let allowAppLaunchKey = "OPEN_COMPUTER_USE_ALLOW_APP_LAUNCH"
+    static let launchHiddenKey = "OPEN_COMPUTER_USE_LAUNCH_HIDDEN"
     static let focusGuardKey = "OPEN_COMPUTER_USE_FOCUS_GUARD"
     static let refuseSecurePromptsKey = "OPEN_COMPUTER_USE_REFUSE_SECURE_PROMPTS"
     static let blockedAppsKey = "OPEN_COMPUTER_USE_BLOCKED_APPS"
     static let allowedAppsKey = "OPEN_COMPUTER_USE_ALLOWED_APPS"
     static let environmentKeys: Set<String> = [
-        allowActivationKey, allowAppLaunchKey, focusGuardKey, refuseSecurePromptsKey,
+        allowActivationKey, allowAppLaunchKey, launchHiddenKey, focusGuardKey, refuseSecurePromptsKey,
         blockedAppsKey, allowedAppsKey,
     ]
 
     var allowActivation = false
     var allowAppLaunch = false
+    var launchHidden = true
     var focusGuard = true
     var refuseSecurePrompts = true
     var blockedApps: Set<String> = []
@@ -48,6 +50,7 @@ struct BackgroundPolicy: Equatable {
         var policy = BackgroundPolicy()
         policy.allowActivation = flag(allowActivationKey, "allowActivation", false)
         policy.allowAppLaunch = flag(allowAppLaunchKey, "allowAppLaunch", false)
+        policy.launchHidden = flag(launchHiddenKey, "launchHidden", true)
         policy.focusGuard = flag(focusGuardKey, "focusGuard", true)
         policy.refuseSecurePrompts = flag(refuseSecurePromptsKey, "refuseSecurePrompts", true)
         policy.blockedApps = list(blockedAppsKey, "blocked")

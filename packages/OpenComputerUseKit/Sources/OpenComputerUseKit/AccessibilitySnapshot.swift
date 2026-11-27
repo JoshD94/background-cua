@@ -214,6 +214,9 @@ enum SnapshotBuilder {
             focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
             focusedWindow = preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
         }
+        if focusedWindow == nil, target.isEmpty {
+            focusedWindow = try backgroundWindow(for: app, appElement: appElement)
+        }
 
         var rootWindow: AXUIElement
         guard let resolvedFocusedWindow = focusedWindow else {
@@ -390,6 +393,16 @@ enum SnapshotBuilder {
         } catch {
             return false
         }
+    }
+
+    private static func backgroundWindow(for app: RunningAppDescriptor, appElement: AXUIElement) throws -> AXUIElement? {
+        let candidates = WindowTargeting.windows(appElement: appElement).map(\.element)
+        if let usable = candidates.first(where: isUsableWindowElement(_:)) { return usable }
+        if let minimized = candidates.first(where: { stringValue(of: $0, attribute: kAXRoleAttribute) == kAXWindowRole as String }) {
+            AppLauncher.note("\(app.name)'s window is minimized: read and act through accessibility only (no screenshot or pointer clicks).")
+            return minimized
+        }
+        return try AppLauncher.openWindow(for: app)
     }
 
     private static func firstWindow(for appElement: AXUIElement) -> AXUIElement? {
@@ -2345,7 +2358,8 @@ extension SnapshotBuilder {
             rootWindow = named
         } else if let windowID {
             throw ComputerUseError.stateUnavailable("window_id \(windowID) is not a current window of \(app.bundleIdentifier ?? app.name).")
-        } else if let focused = preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide) {
+        } else if let focused = try preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
+                    ?? backgroundWindow(for: app, appElement: appElement) {
             rootWindow = focused
         } else {
             throw ComputerUseError.stateUnavailable(computerUseNoWindowFoundMessage)
@@ -2411,6 +2425,7 @@ extension SnapshotBuilder {
         let isWindow = { SkyLightSPI.shared.windowID(for: $0) == windowID }
         return copyArray(appElement, attribute: kAXWindowsAttribute)?.first(where: isWindow)
             ?? copyElement(appElement, attribute: kAXFocusedWindowAttribute).flatMap { isWindow($0) ? $0 : nil }
+            ?? WindowTargeting.windows(appElement: appElement).first { $0.windowID == windowID }?.element
     }
 
     private static let searchScanAttributes: [String] = [

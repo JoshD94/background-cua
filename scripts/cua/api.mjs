@@ -46,7 +46,9 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
     return options.emit !== false ? echo(shown) : shown;
   }
 
+  let appsUsed = false, tabsUsed = false;
   async function ocu(tool, args, timeoutMs) {
+    appsUsed = true;
     const result = await rpc(`ocu:${tool}`, args, timeoutMs);
     if (result?.isError) throw new Error(textOf(result) || `${tool} failed`);
     return result;
@@ -65,7 +67,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
   const ctx = {
     rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget,
     emitImage: image => output().emitImage(image),
-    obu: (method, params, timeoutMs) => rpc(`obu:${method}`, params, timeoutMs),
+    obu: (method, params, timeoutMs) => { tabsUsed = true; return rpc(`obu:${method}`, params, timeoutMs); },
     host: (name, params, timeoutMs) => rpc(`host:${name}`, params, timeoutMs),
     showDocs() {
       if (docsShown || !documentation) return;
@@ -103,6 +105,18 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
   const api = Object.freeze({
     ...apps,
     ...tabs,
+    async finalize(options = {}) {
+      let done = "ok";
+      try {
+        if (tabsUsed || !appsUsed) done = await tabs.finalize(options);
+      } finally {
+        if (appsUsed) {
+          const released = textOf(await ocu("release_apps", {}, 20_000));
+          if (released && released !== "nothing to release") done = `${done}; ${released}`;
+        }
+      }
+      return done;
+    },
     async screenshot(target = {}, options = {}) {
       const binding = await bindingFor(target);
       return binding ? binding.screenshot({ ...target, ...options }) : ctx.capture(windowTarget(target), { ...target, ...options });

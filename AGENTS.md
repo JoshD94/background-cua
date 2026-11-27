@@ -39,6 +39,11 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 - Accuracy: `scripts/cua/bench/compare.sh` on the Mac (`BEFORE_MCP`/`AFTER_MCP` wrappers, interleaved rounds,
   Mac load per run). `node scripts/cua/bench/footprint.mjs` for startup, memory and fixed tokens.
 - Run `.build/dev/focus-watch` during any live test and report it.
+- Launch, reopen and quit tests never use the user's apps while he is active: build the throwaway apps with
+  `scripts/cua/tests/launch-fixture/build.sh ~/Applications/cua-launch-fixtures` (quiet, activates, nowindow,
+  reopenactivates; found by name), delete the folder and fixture entries in
+  `~/Library/Caches/open-computer-use/self-activating.json` afterwards. A dist build's `mcp` can start its own app-agent
+  on the shared socket; stop only that one when done.
 
 ## Install
 
@@ -56,7 +61,8 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 - Screen captures use WindowServer per-window capture so the ScreenCaptureKit consent alert never appears;
   do not switch capture to ScreenCaptureKit.
 - Mac hard rules (global.md): never take focus, act only in agent tabs and own windows, `cua.finalize()` after use,
-  no visible launches while the user is active (`cua_status` idle < 600 s).
+  no visible launches while the user is active (`cua_status` idle < 600 s). The hidden, non-activating launch in
+  `AppLauncher` is allowed any time; `release_apps` (finalize and session end) quits what it opened.
 - No comments in code. A rare weird business decision may stay as a comment that starts with `Why:`.
   `scripts/comment-check/` is a vendored copy of `~/.config/agent-setup/tools/comment-check`; update it with that
   folder's `install` script. It does not read Objective-C or HTML.
@@ -71,6 +77,9 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   `clickAttributeWasSet` and `accessibilityWriteProvesNothingApplied` prove nothing applied. Never retry or resend
   input through another path unless the code proves it was refused. `AXPress` on a disabled `NSButton` reports
   success and does nothing.
+- Some apps (WhatsApp, Messages) list no AX windows while theirs sit on another Space; `RemoteWindows` finds them
+  by remote token. A reopen event to an app with a minimized window makes it activate itself, so minimized windows are
+  read as they are.
 - Binding a target: AX windows leave sheets out (a sheet is the focused window); AX geometry can be NaN or infinite
   and `Int(Double)` traps on it.
 - Threads without a run loop (stdio reader, app-agent connection) need an `autoreleasepool` per request, or every

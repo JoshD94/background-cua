@@ -54,6 +54,13 @@ public final class ComputerUseToolDispatcher {
     ]
 
     private func dispatchTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
+        _ = AppLauncher.drainNotes()
+        let result = try dispatchGuarded(name: name, arguments: arguments)
+        guard let note = AppLauncher.drainNotes() else { return result }
+        return appendingResultNote(note, to: result)
+    }
+
+    private func dispatchGuarded(name: String, arguments: [String: Any]) throws -> ToolCallResult {
         guard name != "list_apps", name != "query", let app = arguments["app"] as? String, !app.isEmpty else {
             return try dispatchUnguarded(name: name, arguments: arguments)
         }
@@ -63,7 +70,7 @@ public final class ComputerUseToolDispatcher {
             try service.targetWindow(app: app, window)
         }
         let start = TimingLog.now()
-        let targetPID = (try? AppDiscovery.resolveRunning(app))?.pid
+        let targetPID = ((try? AppDiscovery.resolveRunning(app)) ?? (try? AppDiscovery.resolve(app)))?.pid
         let (result, report) = try FocusGuard.run(targetPID: targetPID) {
             try dispatchUnguarded(name: name, arguments: arguments)
         }
@@ -86,6 +93,9 @@ public final class ComputerUseToolDispatcher {
         switch name {
         case "list_apps":
             return service.listApps()
+        case "release_apps":
+            let done = AppLauncher.release()
+            return ToolCallResult.text(done.isEmpty ? "nothing to release" : done)
         case "element_facts":
             return try service.elementFacts(app: requireString("app", in: arguments), elementIndex: requireElementIndex(in: arguments))
         case "query":

@@ -47,7 +47,7 @@ public enum ToolDefinitions {
     }
 
     private static func withWindowTargeting(_ tool: ToolDefinition) -> ToolDefinition {
-        guard tool.name != "list_apps", tool.name != "query" else { return tool }
+        guard !["list_apps", "query", "release_apps"].contains(tool.name) else { return tool }
         var schema = tool.inputSchema
         var properties = schema["properties"] as? [String: Any] ?? [:]
         properties["window_id"] = positiveIntegerProperty(description: "Use this window of the app (window_id from get_app_state) instead of its key window. Later calls for the app keep using it until get_app_state is called without a window.")
@@ -151,6 +151,12 @@ public enum ToolDefinitions {
             name: "list_apps",
             description: "List the apps on this computer. Returns the set of apps that are currently running, as well as any that have been used in the last 14 days, including details on usage frequency. This tool is part of plugin `Computer Use`.",
             annotations: readOnlyAnnotations(),
+            inputSchema: objectSchema(properties: [:], required: [])
+        ),
+        ToolDefinition(
+            name: "release_apps",
+            description: "Quit the apps this session opened hidden (unless the user is now using them) and close the windows it opened in apps that were already running.",
+            annotations: defaultAnnotations(),
             inputSchema: objectSchema(properties: [:], required: [])
         ),
         ToolDefinition(

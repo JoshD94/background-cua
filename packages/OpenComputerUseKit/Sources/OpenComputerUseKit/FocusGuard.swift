@@ -111,7 +111,7 @@ enum FocusGuard {
                 if !report.unexplained.contains(message) { report.unexplained.append(message) }
                 return nil
             }
-            guard !userActed(since: started) else { return nil }
+            guard AppLauncher.wasLaunched(nowFront) || !userActed(since: started) else { return nil }
             restore(before)
             return "\(appName(nowFront)) activated itself; returned focus to \(appName(before.pid))"
         }

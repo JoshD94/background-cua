@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 
 const logDir = mkdtempSync(path.join(os.tmpdir(), "cua-srv-log-"));
 
-function start() {
+function start(extraEnv = {}) {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../cua-mcp.mjs", import.meta.url))], {
-    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent", CUA_LOG_DIR: logDir },
+    env: { ...process.env, CUA_OCU_COMMAND: process.execPath, CUA_OCU_ARGS: fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url)), OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent", CUA_LOG_DIR: logDir, ...extraEnv },
     stdio: ["pipe", "pipe", "inherit"] });
   const pending = new Map(); let next = 1;
   readline.createInterface({ input: child.stdout }).on("line", l => { const m = JSON.parse(l); pending.get(m.id)?.(m); });
@@ -88,4 +88,34 @@ test("unified server: app state, batching, auto re-read diff, capture, tabs unav
   assert.equal(lines[11].src, "code");
   assert.ok(lines.every(l => l.session && l.client && l.tool && Number.isInteger(l.ms) && Number.isInteger(l.tokens)));
   assert.equal(lines.at(-1).tool, "cua_status");
+});
+
+test("an app cua opened hidden is quit by finalize, and by session end when finalize was skipped", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-release-"));
+  const releaseLog = path.join(dir, "release.log");
+  let s = start({ CUA_FAKE_RELEASE_LOG: releaseLog, CUA_LOG_DIR: dir });
+  try {
+    await s.rpc("initialize", { protocolVersion: "2025-06-18" });
+    let r = await s.call("cua", { code: 'var app = await cua.getApp("Closed")' });
+    assert.match(text(r), /Opened Closed hidden \(it was not running; ready in 900 ms\); cua\.finalize\(\) quits it\./);
+    r = await s.call("cua", { code: "await cua.finalize()" });
+    assert.equal(r.isError, false);
+    assert.equal(text(r), "ok; quit Closed (cua opened it)");
+    r = await s.call("cua", { code: "await cua.finalize()" });
+    assert.equal(text(r), "ok");
+    r = await s.call("cua", { code: 'await cua.getApp("Eager")' });
+    assert.equal(r.isError, true);
+    assert.match(text(r), /Refused: Eager activates itself when cua opens it, .*Ask Joshua to open it/);
+  } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
+  const logged = readdirSync(dir).filter(f => f.endsWith(".jsonl")).flatMap(f => readFileSync(path.join(dir, f), "utf8").trim().split("\n")).map(l => JSON.parse(l));
+  assert.equal(logged.at(-1).outcome, "refused");
+
+  s = start({ CUA_FAKE_RELEASE_LOG: releaseLog, CUA_LOG_DIR: dir });
+  try {
+    await s.rpc("initialize", { protocolVersion: "2025-06-18" });
+    await s.call("cua", { code: 'await cua.getApp("Closed")' });
+  } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
+  const released = readFileSync(releaseLog, "utf8").trim().split("\n");
+  rmSync(dir, { recursive: true, force: true });
+  assert.deepEqual(released, ["release launched=true", "release launched=false", "release launched=false", "release launched=true"]);
 });

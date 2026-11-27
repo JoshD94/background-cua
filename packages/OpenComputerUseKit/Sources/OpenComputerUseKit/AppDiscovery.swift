@@ -164,8 +164,17 @@ enum AppDiscovery {
             return match
         }
 
-        guard BackgroundPolicy.current.allowAppLaunch else {
-            throw ComputerUseError.stateUnavailable("App '\(normalizedQuery)' is not running. Apps are never launched (background.allowAppLaunch is off): ask the user to open it, or check list_apps for its name.")
+        let policy = BackgroundPolicy.current
+        if !policy.allowAppLaunch, policy.launchHidden {
+            guard let appURL = launchableURL(normalizedQuery) else {
+                throw ComputerUseError.stateUnavailable("App '\(normalizedQuery)' is not running and no installed app has that name; check list_apps for its name or bundle id.")
+            }
+            let launched = try AppLauncher.launchHidden(at: appURL)
+            if let descriptor = runningApps().first(where: { $0.pid == launched.processIdentifier }) { return descriptor }
+            throw ComputerUseError.appNotFound(normalizedQuery)
+        }
+        guard policy.allowAppLaunch else {
+            throw ComputerUseError.stateUnavailable("App '\(normalizedQuery)' is not running. Apps are never launched (background.allowAppLaunch and launchHidden are off): ask the user to open it.")
         }
         try launchIfPossible(normalizedQuery)
 
@@ -306,6 +315,13 @@ enum AppDiscovery {
         }
 
         return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+
+    private static func launchableURL(_ query: String) -> URL? {
+        guard pidQuery(query) == nil else { return nil }
+        let url = isBundleIdentifierQuery(query) ? NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) : applicationURL(named: query)
+        guard let url, !AppSafetyPolicy.isBlocked(bundleIdentifier: Bundle(url: url)?.bundleIdentifier) else { return nil }
+        return url
     }
 
     private static func launchIfPossible(_ query: String) throws {

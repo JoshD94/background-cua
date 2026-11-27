@@ -1,9 +1,11 @@
+import { appendFileSync } from "node:fs";
 import readline from "node:readline";
 let selected = 2;
+let launched = false;
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const tree = () => ["App=com.example.fake (pid 1)", 'Window: "Fake", App: Fake.', "0 standard window Fake",
   "\t31 text field Name", "\t32 checkbox I agree", ...Array.from({ length: 30 }, (_, i) => `\t${i + 1} row${i + 1 === selected ? " (selected)" : ""} Item ${i + 1}`)].join("\n");
-const tools = ["list_apps", "get_app_state", "click", "set_value", "type_text", "press_key", "query", "window_capture", "window_list", "window_record"];
+const tools = ["list_apps", "get_app_state", "click", "set_value", "type_text", "press_key", "query", "window_capture", "window_list", "window_record", "release_apps"];
 const send = m => process.stdout.write(JSON.stringify(m) + "\n");
 readline.createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
@@ -13,7 +15,19 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   const { name, arguments: a } = params;
   const text = t => send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: t }] } });
   if (name === "list_apps") return text("Fake — com.example.fake [running]");
+  if (name === "get_app_state" && a.app === "Eager") return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "Refused: Eager activates itself when cua opens it, so cua does not open it while the user is active (idle 3 s). Nothing was opened. Ask Joshua to open it, or retry when he has been idle 10 min." }], isError: true } });
+  if (name === "get_app_state" && a.app === "Closed") {
+    const note = launched ? "" : "\nOpened Closed hidden (it was not running; ready in 900 ms); cua.finalize() quits it.";
+    launched = true;
+    return text(tree() + note);
+  }
   if (name === "get_app_state") return text(tree());
+  if (name === "release_apps") {
+    if (process.env.CUA_FAKE_RELEASE_LOG) appendFileSync(process.env.CUA_FAKE_RELEASE_LOG, `release launched=${launched}\n`);
+    const done = launched ? "quit Closed (cua opened it)" : "nothing to release";
+    launched = false;
+    return text(done);
+  }
   if (name === "click") { selected = Number(a.element_index); return text("clicked"); }
   if (name === "window_capture") return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: png, mimeType: "image/png" }, { type: "text", text: `window 42 captured` }] } });
   if (name === "window_record") return text(JSON.stringify(a.action === "start" ? { id: "r1", path: "/tmp/r1.mp4" } : a.action === "list" ? [] : { id: a.id, path: "/tmp/r1.mp4", seconds: 1, bytes: 10 }));

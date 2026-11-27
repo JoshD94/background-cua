@@ -40,10 +40,10 @@ export class ReplHost {
   #drop(worker, message) {
     if (worker !== this.worker) return;
     this.worker = null;
-    this.native.endSession();
+    const ended = this.native.endSession();
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.resolve(errorResult(message)); }
     this.pending.clear();
-    return worker.terminate();
+    return Promise.all([worker.terminate(), ended]);
   }
 
   run(code, timeoutMs) {

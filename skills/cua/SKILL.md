@@ -20,8 +20,8 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
    `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
 5. Clean up (hard rule): `await cua.finalize()` the moment a tab's work is done, not at session end; it closes every
-   tab you spawned (`{ keep: [id] }` hands one to the user; say so, close it later). Restore parked windows and close
-   app windows you opened. Only your own: never close, reload or regroup his tabs or another agent's.
+   tab you spawned (`{ keep: [id] }` hands one to the user; say so, close it later). It also quits apps cua opened and
+   closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
 
 ## Cheap and fast
 
@@ -59,7 +59,10 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - Covered or other-Space app windows hide web content: `app.getAXState({ windowPlacement: "agent_display" })`, then `"restore"`
   as soon as you are done. Parking ends by itself after 30 s without cua calls, or at once if the user's pointer reaches it.
 - Avoid menus, popups and `<select>` in native apps (an open menu holds the keyboard); use `setValue`.
-- Never launch apps or open windows while the user is active (`cua_status` idle < 600 s).
+- `getApp` on a closed app opens it hidden without focus, and finds a window on another Space or opens one in the
+  background; this needs no ask, even while the user is active (an app that activates itself is refused then: ask
+  him). Anything visible (activating, unhiding, a visible launch) needs his yes while he is active (`cua_status` idle
+  < 600 s).
 - Stop and ask on any `refused:`, `focus guard reverted` or `focus warning`; before sending, posting, paying,
   deleting or changing account security unless the user approved that exact action; on CAPTCHAs and bot checks
   ("bot check page": hand the tab over with `finalize({ keep: [id] })`, never retry around it).

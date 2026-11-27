@@ -105,8 +105,13 @@ export class OcuBackend {
     return `${this.tools.length} tools`;
   }
 
-  endSession() { this.peer?.kill(); this.peer = null; }
-  close() { this.endSession(); }
+  endSession() {
+    const peer = this.peer;
+    this.peer = null;
+    if (!peer || peer.closed) return Promise.resolve();
+    return peer.request("tools/call", { name: "release_apps", arguments: {} }, 10_000).catch(() => {}).finally(() => peer.kill());
+  }
+  close() { return this.endSession(); }
 }
 
 const socketDir = env => env.OPEN_BROWSER_USE_SOCKET_DIR || "/tmp/open-browser-use";

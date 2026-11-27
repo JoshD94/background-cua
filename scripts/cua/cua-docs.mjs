@@ -11,8 +11,8 @@ Tabs (Brave, background):
   tab.login({ item?, submit? }) vault username + password (+ totp), submits, reports what it did
   tab.read(selector?, { from? }) main text, paged · tab.query("text") · tab.getAXState({ viewport?, all? }) · tab.goto(url) · tab.evaluate(js | fn, ...args)
   await tab.waitFor("text" | { selector } | { text, gone: true }, { timeout? }) instead of cua.sleep after loads
-  await cua.finalize() closes your agent tabs ({ keep: [id] } hands one to the user)
-Apps (accessibility, never activates; Brave pages: use tabs):
+  await cua.finalize() closes your agent tabs ({ keep: [id] } hands one to the user) and quits apps cua opened
+Apps (accessibility, never activates; a closed app opens hidden; Brave pages: use tabs):
   app = await cua.getApp("Notes", { windowId?, initialState? }) · app.query("Send") · app.getAXState({ windowPlacement?: "agent_display" | "restore" })
   app.click(t | [x, y]) · app.setValue(t, text) · app.typeText(text, { element? }) · app.pressKey("cmd+s") · app.scroll(t, "down")
 Vault: cua.credentials("site") · tab.fillCredential(t, { field: "username" | "password" | "totp", item? }) · app.fillCredential(t, { field }). "refused: …" is a guard: never work around it.

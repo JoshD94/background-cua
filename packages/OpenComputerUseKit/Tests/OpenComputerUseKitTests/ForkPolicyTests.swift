@@ -7,6 +7,7 @@ final class ForkPolicyTests: XCTestCase {
         let policy = BackgroundPolicy.resolve(document: [:], environment: [:])
         XCTAssertFalse(policy.allowActivation)
         XCTAssertFalse(policy.allowAppLaunch)
+        XCTAssertTrue(policy.launchHidden)
         XCTAssertTrue(policy.focusGuard)
         XCTAssertTrue(policy.refuseSecurePrompts)
     }
@@ -53,6 +54,19 @@ final class ForkPolicyTests: XCTestCase {
         XCTAssertFalse(typedTextLanded("hello", before: "", after: "help"))
     }
 
+    func testLaunchHiddenCanBeTurnedOff() {
+        XCTAssertFalse(BackgroundPolicy.resolve(document: ["background": ["launchHidden": false]], environment: [:]).launchHidden)
+        XCTAssertFalse(BackgroundPolicy.resolve(document: [:], environment: [BackgroundPolicy.launchHiddenKey: "0"]).launchHidden)
+    }
+
+    func testRemoteWindowTokenLayout() {
+        let token = RemoteWindows.token(pid: 0x0102_0304, elementID: 42)
+        XCTAssertEqual(token.count, 20)
+        XCTAssertEqual(Array(token.prefix(4)), [0x04, 0x03, 0x02, 0x01])
+        XCTAssertEqual(Array(token[8..<12]), [0x6f, 0x63, 0x6f, 0x63])
+        XCTAssertEqual(token[12], 42)
+    }
+
     func testPidQuery() {
         XCTAssertEqual(AppDiscovery.pidQuery("pid:123"), 123)
         XCTAssertEqual(AppDiscovery.pidQuery("PID: 7"), 7)
@@ -60,7 +74,7 @@ final class ForkPolicyTests: XCTestCase {
     }
 
     func testToolsAcceptWindowTargets() {
-        for tool in ToolDefinitions.all where !["list_apps", "query", "element_facts", "window_list", "window_capture", "window_record"].contains(tool.name) {
+        for tool in ToolDefinitions.all where !["list_apps", "query", "release_apps", "element_facts", "window_list", "window_capture", "window_record"].contains(tool.name) {
             let properties = tool.inputSchema["properties"] as? [String: Any] ?? [:]
             XCTAssertNotNil(properties["window_id"], tool.name)
             XCTAssertNotNil(properties["window_title"], tool.name)
