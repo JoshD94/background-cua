@@ -80,6 +80,10 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 - Some apps (WhatsApp, Messages) list no AX windows while theirs sit on another Space; `RemoteWindows` finds them
   by remote token. A reopen event to an app with a minimized window makes it activate itself, so minimized windows are
   read as they are.
+- An occlusion pin (`WindowOcclusionKeepAlive`) freezes the app's own idea of whether its window is visible, for every
+  later change, until released, and a release does not tell the app the current state. Pin only windows WindowServer
+  reports on screen: a window pinned while on another Space or hidden stays "hidden" to Chromium after the user brings it
+  back, so it stops drawing (T3 Code looked frozen until force quit).
 - Binding a target: AX windows leave sheets out (a sheet is the focused window); AX geometry can be NaN or infinite
   and `Int(Double)` traps on it.
 - Threads without a run loop (stdio reader, app-agent connection) need an `autoreleasepool` per request, or every
