@@ -94,6 +94,7 @@ public final class ComputerUseToolDispatcher {
         case "list_apps":
             return service.listApps()
         case "release_apps":
+            WindowOcclusionKeepAlive.shared.releaseAll()
             let done = AppLauncher.release()
             return ToolCallResult.text(done.isEmpty ? "nothing to release" : done)
         case "element_facts":
