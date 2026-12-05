@@ -5,10 +5,11 @@ import XCTest
 private final class FakeOcclusionSPI: WindowOcclusionControlling {
     let occlusionCapability = SkyLightSPICapability(missingSymbols: [], feature: "occlusion")
     var calls: [(enabled: Bool, windowID: CGWindowID)] = []
+    var reportedPrevious = true
 
     func setWindowOcclusionNotificationsEnabled(_ enabled: Bool, windowID: CGWindowID) throws -> Bool {
         calls.append((enabled, windowID))
-        return true
+        return reportedPrevious
     }
 }
 
@@ -39,6 +40,16 @@ final class WindowOcclusionKeepAliveTests: XCTestCase {
         keepAlive.releaseIfIdle(now: 156, limit: 30, spi: spi)
         XCTAssertFalse(keepAlive.isPinned(windowID: 7))
         XCTAssertEqual(spi.calls.map(\.enabled), [false, true])
+    }
+
+    func testReleaseReenablesAWindowThatWasAlreadyFrozen() {
+        let keepAlive = WindowOcclusionKeepAlive()
+        let spi = FakeOcclusionSPI()
+        spi.reportedPrevious = false
+        XCTAssertTrue(keepAlive.keepVisible(windowID: 37100, bounds: bounds, spi: spi, isOnscreen: { _ in true }, covering: { _ in [] }))
+        keepAlive.releaseAll(spi: spi)
+        XCTAssertEqual(spi.calls.map(\.enabled), [false, true])
+        XCTAssertFalse(keepAlive.isPinned(windowID: 37100))
     }
 
     func testCoveredOnscreenWindowIsNotPinned() {
