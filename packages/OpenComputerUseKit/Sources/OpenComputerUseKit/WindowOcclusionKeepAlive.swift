@@ -42,7 +42,7 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
     static let idleRelease = InputTiming.milliseconds("OPEN_COMPUTER_USE_OCCLUSION_IDLE_RELEASE_MS", default: 30_000)
 
     private let lock = NSLock()
-    private var frozenWindowPreviousStates: [CGWindowID: Bool] = [:]
+    private var pinnedWindows: Set<CGWindowID> = []
     private var lastUse: TimeInterval = 0
     private var idleTimer: DispatchSourceTimer?
     private var exitHookInstalled = false
@@ -65,7 +65,7 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
             lock.unlock()
         }
 
-        if frozenWindowPreviousStates[windowID] != nil {
+        if pinnedWindows.contains(windowID) {
             lastUse = now
             return true
         }
@@ -73,8 +73,8 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
             return false
         }
         do {
-            let previousState = try spi.setWindowOcclusionNotificationsEnabled(false, windowID: windowID)
-            frozenWindowPreviousStates[windowID] = previousState
+            try spi.setWindowOcclusionNotificationsEnabled(false, windowID: windowID)
+            pinnedWindows.insert(windowID)
         } catch {
             return false
         }
@@ -91,7 +91,7 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
         defer {
             lock.unlock()
         }
-        return frozenWindowPreviousStates[windowID] != nil
+        return pinnedWindows.contains(windowID)
     }
 
     func releaseIfIdle(
@@ -100,7 +100,7 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
         spi: any WindowOcclusionControlling = SkyLightSPI.shared
     ) {
         lock.lock()
-        let idle = limit > 0 && !frozenWindowPreviousStates.isEmpty && now - lastUse > limit
+        let idle = limit > 0 && !pinnedWindows.isEmpty && now - lastUse > limit
         lock.unlock()
         if idle {
             releaseAll(spi: spi)
@@ -110,12 +110,10 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
     func releaseAll(spi: any WindowOcclusionControlling = SkyLightSPI.shared) {
         lock.lock()
         defer { lock.unlock() }
-        for (windowID, previousState) in Array(frozenWindowPreviousStates) {
-            do {
-                try spi.setWindowOcclusionNotificationsEnabled(previousState, windowID: windowID)
-            } catch {}
-            frozenWindowPreviousStates.removeValue(forKey: windowID)
+        for windowID in pinnedWindows {
+            _ = try? spi.setWindowOcclusionNotificationsEnabled(true, windowID: windowID)
         }
+        pinnedWindows.removeAll()
         idleTimer?.cancel()
         idleTimer = nil
     }
