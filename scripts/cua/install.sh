@@ -25,7 +25,7 @@ case "$mode" in
     here="$(cd "$(dirname "$0")" && pwd)"
     report="$HOME/.local/share/cua/report"
     mkdir -p "$report"
-    cp "$here/cua-report.mjs" "$here/calllog.mjs" "$here/elements.mjs" "$here/util.mjs" "$report/"
+    cp "$here/cua-report.mjs" "$here/calllog.mjs" "$here/elements.mjs" "$here/util.mjs" "$here/remote-relay.mjs" "$report/"
     node_bin="$(command -v node)"
     cat > "$bin/cua-report" <<SH
 #!/bin/sh
@@ -39,7 +39,7 @@ SH
     cat > "$bin/cua-mcp" <<SH
 #!/bin/sh
 mkdir -p "\$HOME/.ssh/cm"
-exec ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 \\
+exec "$node_bin" "$report/remote-relay.mjs" ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 \\
   -o ControlMaster=auto -o ControlPath="\$HOME/.ssh/cm/cua-%C" -o ControlPersist=30m \\
   $host CUA_CLIENT=yoga .local/bin/cua-mcp
 SH

@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createApps } from "./app.mjs";
 import { createTabs } from "./tab.mjs";
 import { diffStates } from "./tree-diff.mjs";
-import { imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
+import { imageSize, imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
 
 const BUNDLED_MODULES = fileURLToPath(new URL("./modules/", import.meta.url));
 const MODULE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -24,6 +24,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
   const seen = new Set();
   const dirty = new Set();
   const attached = new Set();
+  const shots = new Map();
   let docsShown = false;
 
   const write = (value, id) => output().write(value, id);
@@ -58,14 +59,15 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
     const image = imagesOf(result)[0];
     if (!image) throw new Error(textOf(result) || "No screenshot returned");
     const bytes = Buffer.from(image.data, "base64");
-    const shot = { bytes, mimeType: image.mimeType, note: textOf(result) };
+    const shot = { bytes, mimeType: image.mimeType, note: textOf(result), ...imageSize(bytes) };
+    if (options.shotKey && shot.width) shots.set(options.shotKey, { width: shot.width, height: shot.height });
     if (options.emit === false) return shot;
     await output().emitImage({ bytes, mimeType: image.mimeType });
     return echo(shot);
   }
 
   const ctx = {
-    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget,
+    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => { tabsUsed = true; return rpc(`obu:${method}`, params, timeoutMs); },
     host: (name, params, timeoutMs) => rpc(`host:${name}`, params, timeoutMs),
@@ -78,7 +80,8 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
       for (const key of [...lastState.keys()]) if (key.startsWith(prefix)) { lastState.delete(key); seen.delete(key); }
     },
     async capture(target, options = {}) {
-      return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), options);
+      const shotKey = target.window_id !== undefined ? `window:${target.window_id}` : target.app ? `app:${String(target.app).toLowerCase()}` : undefined;
+      return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), { ...options, shotKey });
     },
     async recordWindow(target, options = {}) {
       const started = JSON.parse(textOf(await ocu("window_record", { action: "start", ...target, ...pick(options, ["fps", ["maxSeconds", "max_seconds"], ["maxMB", "max_mb"], ["maxEdge", "max_edge"], "path"]) })));
