@@ -119,3 +119,23 @@ test("an app cua opened hidden is quit by finalize, and by session end when fina
   rmSync(dir, { recursive: true, force: true });
   assert.deepEqual(released, ["release launched=true", "release launched=false", "release launched=false", "release launched=true"]);
 });
+
+test("coordinate click and drag take their own screenshot and map from the image the agent saw", async () => {
+  const s = start();
+  try {
+    await s.rpc("initialize", { protocolVersion: "2025-06-18" });
+    let r = await s.call("cua", { code: 'var app = await cua.getApp("Fake", { initialState: false }); await app.screenshot({ maxEdge: 1000 }); return await app.click([100, 50])' });
+    assert.equal(r.isError, false);
+    assert.match(text(r), /clicked at 200,100/);
+    r = await s.call("cua", { code: "return await app.drag([10, 20], [30, 40])" });
+    assert.match(text(r), /dragged 20,40 to 60,80/);
+    r = await s.call("cua", { code: 'var a = await cua.getApp("Fake", { windowTitle: "A", initialState: false }); var b = await cua.getApp("Fake", { windowTitle: "B", initialState: false }); await a.screenshot({ maxEdge: 1000 }); await b.screenshot({ maxEdge: 500 }); return [await a.click([100, 50]), await b.click([100, 50])]' });
+    assert.match(text(r), /clicked at 200,100[\s\S]*clicked at 400,200/);
+    r = await s.call("cua", { code: 'await cua.screenshot({ windowId: 42, maxEdge: 500 }); return await cua.getApp("Fake", { initialState: false }).then(f => f.click([100, 50]))' });
+    assert.match(text(r), /clicked at 400,200/);
+    r = await s.call("cua", { code: 'await cua.screenshot({ app: "Fake", maxEdge: 1000 }); return await cua.getApp("Fake", { windowId: 42, initialState: false }).then(f => f.click([100, 50]))' });
+    assert.match(text(r), /clicked at 200,100/);
+    r = await s.call("cua", { code: 'var other = await cua.getApp("Other", { windowId: 99, initialState: false }); return await other.click({ x: 7, y: 9 })' });
+    assert.match(text(r), /clicked at 7,9/);
+  } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
+});

@@ -53,6 +53,7 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 
 ## Hard rules
 
+- Joshua's iPhone is the `iphone` skill's job. Never open or drive iPhone Mirroring with cua (it breaks that tool).
 - Work in your own agent tab or window. `cua.listTabs()` marks each window's visible tab with `*`: read those only
   when the task is about them, never act on them unless asked. Pin app windows with `cua.getApp(app, { windowId })`
   (`cua.listWindows(app)`).
@@ -74,6 +75,10 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - "Browser bridge is not running": `brave-agent relaunch` (ask first: it restarts Brave).
 - Every call is logged without values or page text (`~/Library/Logs/cua` on the Mac); `cua-report --days 3` (Mac or
   Yoga) summarizes failures.
+- `app.click([x, y])` / `app.drag(from, to)` take pixels from your latest screenshot of that app or window (any
+  `maxEdge`) and capture the fresh screenshot the click needs themselves; prefer labels and numbers when the element is in the tree.
+- "The link to the Mac dropped…" (Yoga): the next call reconnects with a fresh session, so earlier bindings are gone;
+  check whether the cut-off call's action happened before repeating it.
 - "element N no longer has the identity…": state changed; read again. Long batches: `timeout_ms` (max 300000);
   a timeout stops the call and keeps your bindings (only a busy loop resets the session). `tab.waitFor` shortens itself
   to fit the call.

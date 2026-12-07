@@ -17,6 +17,8 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   - `backends.mjs`: Open Computer Use child (`OpenComputerUse mcp`), Open Browser Use host socket, agent-secrets.
   - `calllog.mjs` + `cua-report.mjs`: one JSONL line per call (method that threw, time per method, error source from
     `errors.mjs`); `janitor.mjs` closes agent tabs unused for 10 min.
+  - `remote-relay.mjs`: Yoga's `cua-mcp` (stdio over ssh); a dropped link is reopened on the next call instead of
+    leaving the MCP server disconnected for the rest of the Claude session.
   - `host-ops.mjs`: credential fills with guards and tab recording, on the host side of the REPL.
   - `modules/`: bundled `cua.use()` recipes. `bench/`: task bench and footprint. `tests/`: node tests.
 - `apps/OpenComputerUse` + `packages/OpenComputerUseKit`: the signed native app (accessibility tree, actions,

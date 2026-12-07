@@ -1,5 +1,5 @@
 import { inspect } from "node:util";
-import { isLabel, isObject, pick, textOf } from "./util.mjs";
+import { imageSize, imagesOf, isLabel, isObject, pick, textOf } from "./util.mjs";
 
 const matchLine = m => `${m.element_index ?? m.index} ${m.role ?? ""} ${JSON.stringify(m.title ?? m.text ?? m.value ?? m.description ?? "")}`.trim();
 
@@ -20,6 +20,14 @@ export function createApps(ctx) {
       ctx.dirty.add(binding);
       return textOf(await ctx.ocu(tool, { ...target, ...args })) || "ok";
     };
+    async function screenPoints(points) {
+      const state = await ctx.ocu("get_app_state", { ...pinned, include_screenshot: true });
+      const seen = ctx.shots.get(/(?:^|\n)window_id=(\d+)/.exec(textOf(state))?.[1]);
+      const image = imagesOf(state)[0];
+      const fresh = image && imageSize(Buffer.from(image.data, "base64"));
+      if (!seen || !fresh) return points;
+      return points.map(([x, y]) => [x * fresh.width / seen.width, y * fresh.height / seen.height]);
+    }
     async function query(spec, exact, limit = spec.limit) {
       const parsed = JSON.parse(textOf(await ctx.ocu("query", { ...pinned, text: spec.text, role: spec.role, exact, limit, max_nodes: spec.maxNodes })));
       return parsed.matches ?? [];
@@ -58,16 +66,23 @@ export function createApps(ctx) {
         return ctx.echo(matches);
       },
       async click(targetOrIndex, options = {}) {
-        const args = Array.isArray(targetOrIndex) ? { x: targetOrIndex[0], y: targetOrIndex[1] }
-          : isObject(targetOrIndex) && !isLabel(targetOrIndex) ? { x: targetOrIndex.x, y: targetOrIndex.y }
-          : { element_index: await index(targetOrIndex) };
+        const point = Array.isArray(targetOrIndex) ? targetOrIndex
+          : isObject(targetOrIndex) && !isLabel(targetOrIndex) ? [targetOrIndex.x, targetOrIndex.y] : null;
+        let args;
+        if (point) {
+          const [[x, y]] = await screenPoints([point]);
+          args = { x, y };
+        } else args = { element_index: await index(targetOrIndex) };
         return act("click", { ...args, ...pick(options, [["button", "mouse_button"], ["count", "click_count"]]) });
       },
       setValue: async (i, value) => act("set_value", { element_index: await index(i), value: String(value) }),
       typeText: async (text, options = {}) => act("type_text", { text: String(text), ...(options.element !== undefined ? { element_index: await index(options.element) } : {}) }),
       pressKey: key => act("press_key", { key }),
       scroll: async (i, direction = "down", pages = 1) => act("scroll", { element_index: await index(i), direction, pages }),
-      drag: (from, to) => act("drag", { from_x: from[0], from_y: from[1], to_x: to[0], to_y: to[1] }),
+      async drag(from, to) {
+        const [[fromX, fromY], [toX, toY]] = await screenPoints([from, to]);
+        return act("drag", { from_x: fromX, from_y: fromY, to_x: toX, to_y: toY });
+      },
       selectText: async (i, text, options = {}) => act("select_text", { element_index: await index(i), text, ...pick(options, ["prefix", "suffix", "selection"]) }),
       performSecondaryAction: async (i, action) => act("perform_secondary_action", { element_index: await index(i), action }),
       screenshot: (options = {}) => ctx.capture(captureTarget(options), options),

@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createApps } from "./app.mjs";
 import { createTabs } from "./tab.mjs";
 import { diffStates } from "./tree-diff.mjs";
-import { imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
+import { imageSize, imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
 
 const BUNDLED_MODULES = fileURLToPath(new URL("./modules/", import.meta.url));
 const MODULE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -24,6 +24,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
   const seen = new Set();
   const dirty = new Set();
   const attached = new Set();
+  const shots = new Map();
   let docsShown = false;
 
   const write = (value, id) => output().write(value, id);
@@ -58,14 +59,16 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
     const image = imagesOf(result)[0];
     if (!image) throw new Error(textOf(result) || "No screenshot returned");
     const bytes = Buffer.from(image.data, "base64");
-    const shot = { bytes, mimeType: image.mimeType, note: textOf(result) };
+    const shot = { bytes, mimeType: image.mimeType, note: textOf(result), ...imageSize(bytes) };
+    const windowId = /(?:^|\n)(?:window |window_id=)(\d+)/.exec(shot.note)?.[1];
+    if (windowId && shot.width) shots.set(windowId, { width: shot.width, height: shot.height });
     if (options.emit === false) return shot;
     await output().emitImage({ bytes, mimeType: image.mimeType });
     return echo(shot);
   }
 
   const ctx = {
-    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget,
+    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => { tabsUsed = true; return rpc(`obu:${method}`, params, timeoutMs); },
     host: (name, params, timeoutMs) => rpc(`host:${name}`, params, timeoutMs),
