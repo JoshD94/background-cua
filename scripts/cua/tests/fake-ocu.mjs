@@ -28,7 +28,8 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     launched = true;
     return text(tree() + note);
   }
-  if (name === "get_app_state" && a.include_screenshot) return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: tree() }, { type: "image", data: sizedPng(2000, 1000), mimeType: "image/png" }] } });
+  const windowId = a.window_id ?? (a.window_title === "B" || a.title === "B" ? 43 : 42);
+  if (name === "get_app_state" && a.include_screenshot) return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${tree()}\nwindow_id=${windowId}` }, { type: "image", data: sizedPng(2000, 1000), mimeType: "image/png" }] } });
   if (name === "get_app_state") return text(tree());
   if (name === "release_apps") {
     if (process.env.CUA_FAKE_RELEASE_LOG) appendFileSync(process.env.CUA_FAKE_RELEASE_LOG, `release launched=${launched}\n`);
@@ -38,7 +39,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   }
   if (name === "click" && a.x !== undefined) return text(`clicked at ${a.x},${a.y}`);
   if (name === "drag") return text(`dragged ${a.from_x},${a.from_y} to ${a.to_x},${a.to_y}`);
-  if (name === "window_capture" && a.max_edge) return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: sizedPng(a.max_edge, a.max_edge / 2), mimeType: "image/png" }, { type: "text", text: "window 42 captured" }] } });
+  if (name === "window_capture" && a.max_edge) return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: sizedPng(a.max_edge, a.max_edge / 2), mimeType: "image/png" }, { type: "text", text: `window ${windowId} Fake "${windowId === 43 ? "B" : "A"}" 1000x500 pt; image ${a.max_edge}x${a.max_edge / 2} px` }] } });
   if (name === "click") { selected = Number(a.element_index); return text("clicked"); }
   if (name === "window_capture") return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: png, mimeType: "image/png" }, { type: "text", text: `window 42 captured` }] } });
   if (name === "window_record") return text(JSON.stringify(a.action === "start" ? { id: "r1", path: "/tmp/r1.mp4" } : a.action === "list" ? [] : { id: a.id, path: "/tmp/r1.mp4", seconds: 1, bytes: 10 }));

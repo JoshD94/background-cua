@@ -60,7 +60,8 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
     if (!image) throw new Error(textOf(result) || "No screenshot returned");
     const bytes = Buffer.from(image.data, "base64");
     const shot = { bytes, mimeType: image.mimeType, note: textOf(result), ...imageSize(bytes) };
-    if (options.shotKey && shot.width) shots.set(options.shotKey, { width: shot.width, height: shot.height });
+    const windowId = /(?:^|\n)(?:window |window_id=)(\d+)/.exec(shot.note)?.[1];
+    if (windowId && shot.width) shots.set(windowId, { width: shot.width, height: shot.height });
     if (options.emit === false) return shot;
     await output().emitImage({ bytes, mimeType: image.mimeType });
     return echo(shot);
@@ -80,8 +81,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
       for (const key of [...lastState.keys()]) if (key.startsWith(prefix)) { lastState.delete(key); seen.delete(key); }
     },
     async capture(target, options = {}) {
-      const shotKey = target.window_id !== undefined ? `window:${target.window_id}` : target.app ? `app:${String(target.app).toLowerCase()}` : undefined;
-      return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), { ...options, shotKey });
+      return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), options);
     },
     async recordWindow(target, options = {}) {
       const started = JSON.parse(textOf(await ocu("window_record", { action: "start", ...target, ...pick(options, ["fps", ["maxSeconds", "max_seconds"], ["maxMB", "max_mb"], ["maxEdge", "max_edge"], "path"]) })));

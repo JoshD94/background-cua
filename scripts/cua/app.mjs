@@ -20,10 +20,9 @@ export function createApps(ctx) {
       ctx.dirty.add(binding);
       return textOf(await ctx.ocu(tool, { ...target, ...args })) || "ok";
     };
-    const shotKey = bindOptions.windowId !== undefined ? `window:${bindOptions.windowId}` : `app:${app.toLowerCase()}`;
     async function screenPoints(points) {
-      const seen = ctx.shots.get(shotKey);
       const state = await ctx.ocu("get_app_state", { ...pinned, include_screenshot: true });
+      const seen = ctx.shots.get(/(?:^|\n)window_id=(\d+)/.exec(textOf(state))?.[1]);
       const image = imagesOf(state)[0];
       const fresh = image && imageSize(Buffer.from(image.data, "base64"));
       if (!seen || !fresh) return points;
@@ -56,7 +55,7 @@ export function createApps(ctx) {
         const result = await ctx.ocu("get_app_state", args);
         ctx.dirty.delete(binding);
         const shown = ctx.present(key, textOf(result), options);
-        if (options.screenshot) await ctx.emitScreenshot(result, { ...options, shotKey });
+        if (options.screenshot) await ctx.emitScreenshot(result, options);
         return shown;
       },
       async query(options = {}) {
