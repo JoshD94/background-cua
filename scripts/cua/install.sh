@@ -39,9 +39,11 @@ SH
     cat > "$bin/cua-mcp" <<SH
 #!/bin/sh
 mkdir -p "\$HOME/.ssh/cm"
-exec "$node_bin" "$report/remote-relay.mjs" ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 \\
+set -- ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 \\
   -o ControlMaster=auto -o ControlPath="\$HOME/.ssh/cm/cua-%C" -o ControlPersist=30m \\
   $host CUA_CLIENT=yoga .local/bin/cua-mcp
+[ -x "$node_bin" ] && exec "$node_bin" "$report/remote-relay.mjs" "\$@"
+exec "\$@"
 SH
     ;;
   *) echo "usage: $0 mac|remote [host]" >&2; exit 2 ;;
