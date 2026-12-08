@@ -438,13 +438,15 @@ test("cua.download saves the bytes without a browser download, never overwrites,
   process.env.CUA_DOWNLOADS_DIR = dir;
   try {
     const { cua, call } = harness();
-    let first, second, named, custom;
+    let first, second, named, custom, bare;
     const out = await call(async () => {
       first = await cua.download("https://files.test/a");
       second = await cua.download("https://files.test/a", { text: true });
       named = await cua.download("https://files.test/named");
       custom = await cua.download("https://files.test/a", { to: path.join(dir, "sub", "out.txt") });
+      bare = await cua.download("https://files.test/");
     });
+    assert.equal(bare.path, path.join(dir, "Report (2).txt"));
     assert.equal(first.path, path.join(dir, "Report.txt"));
     assert.equal(second.path, path.join(dir, "Report (1).txt"));
     assert.equal(second.text, "hello, world: (x)\n");
