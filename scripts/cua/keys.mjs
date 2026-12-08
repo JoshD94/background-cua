@@ -90,7 +90,8 @@ export function parseKey(spec) {
   if (token.length > 1) token = ALIASES[token.toLowerCase()] ?? token.toLowerCase();
   let base;
   if (token.length === 1) {
-    const lower = /[A-Z]/.test(token) && modifiers.has("shift") ? token.toLowerCase() : token;
+    const chord = modifiers.has("meta") || modifiers.has("ctrl") || modifiers.has("alt");
+    const lower = /[A-Z]/.test(token) && (chord || modifiers.has("shift")) ? token.toLowerCase() : token;
     const printable = PRINTABLE.get(lower);
     if (!printable) throw new Error(`Unsupported key "${keyToken}" in "${spec}"; type other characters with tab.type(text)`);
     if (printable.shift) modifiers.add("shift");
@@ -104,7 +105,7 @@ export function parseKey(spec) {
   const mask = [...modifiers].reduce((sum, m) => sum | MODIFIERS[m], 0);
   const order = ["meta", "ctrl", "alt", "shift"].filter(m => modifiers.has(m));
   const command = MAC_COMMANDS[[...order, base.key.toLowerCase()].join("+")];
-  const typesText = base.text !== undefined && !modifiers.has("meta") && !modifiers.has("ctrl");
+  const typesText = base.text !== undefined && !modifiers.has("meta") && !modifiers.has("ctrl") && !modifiers.has("alt");
   return { ...base, modifiers: mask, held: order, text: typesText ? base.text : undefined, ...(command ? { commands: [command] } : {}) };
 }
 

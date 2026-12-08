@@ -42,6 +42,10 @@ test("named keys, aliases and the plus key", () => {
   assert.equal(parseKey("cmd++").modifiers, 12);
   assert.equal(parseKey("F5").key, "F5");
   assert.equal(parseKey("A").modifiers, 8);
+  assert.equal(parseKey("cmd+Z").modifiers, 4);
+  assert.deepEqual(parseKey("cmd+Z").commands, ["undo"]);
+  assert.deepEqual(parseKey("cmd+A").commands, ["selectAll"]);
+  assert.equal(parseKey("alt+e").text, undefined);
   assert.equal(parseKey("shift+A").key, "A");
   assert.throws(() => parseKey("cmd+nope"), /Unsupported key "nope"/);
   assert.throws(() => parseKey("é"), /tab\.type/);

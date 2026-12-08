@@ -74,7 +74,7 @@ function pageError(details) {
 
 const INPUT_BATCH = 400;
 const FOCUS_FRAME = { method: "Runtime.evaluate", params: { expression: "(() => { const a = document.activeElement; if (a && a.tagName === 'IFRAME') { try { a.contentWindow.focus(); } catch {} } return true; })()" } };
-const MOUSE_BUTTONS = { left: "left", right: "right", middle: "middle" };
+const MOUSE_BUTTONS = { left: ["left", 1], right: ["right", 2], middle: ["middle", 4] };
 const MODIFIER_BITS = { alt: 1, option: 1, opt: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
 
 export const downloadsDir = () => process.env.CUA_DOWNLOADS_DIR || path.join(os.homedir(), "Downloads", "cua");
@@ -279,7 +279,8 @@ export function createTabs(ctx) {
       return withDebugger(tabId, async () => {
         for (let i = 0; i < commands.length; i += INPUT_BATCH) {
           const chunk = [...(i === 0 ? [FOCUS_FRAME] : []), ...commands.slice(i, i + INPUT_BATCH)];
-          try { await onTab("cdpBatch", { tabId, commands: chunk }, 10_000 + chunk.length * 100); }
+          const waits = chunk.reduce((sum, command) => sum + (command.delayMs ?? 0), 0);
+          try { await onTab("cdpBatch", { tabId, commands: chunk }, 10_000 + chunk.length * 100 + waits); }
           catch (error) {
             if (!/No handler registered for method: cdpBatch/.test(String(error?.message))) throw error;
             for (const command of chunk) {
@@ -320,13 +321,13 @@ export function createTabs(ctx) {
     }
     async function clickAt(target, options = {}) {
       const [x, y] = await pointOf(target);
-      const button = MOUSE_BUTTONS[options.button ?? "left"];
+      const [button, pressed] = MOUSE_BUTTONS[options.button ?? "left"] ?? [];
       if (!button) throw new Error(`tab.clickAt button is left, right or middle, got ${options.button}`);
       const count = options.count ?? 1;
       const modifiers = mouseModifiers(options.modifiers);
       const commands = [{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, modifiers } }];
       for (let clickCount = 1; clickCount <= count; clickCount++) {
-        commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x, y, button, buttons: 1, clickCount, modifiers } });
+        commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x, y, button, buttons: pressed, clickCount, modifiers } });
         commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x, y, button, buttons: 0, clickCount, modifiers } });
       }
       return sendInput(commands);
