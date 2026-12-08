@@ -20,7 +20,9 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
    `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
 5. Clean up (hard rule): `await cua.finalize()` the moment a tab's work is done, not at session end; it closes every
-   tab you spawned (`{ keep: [id] }` hands one to the user; say so, close it later). It also quits apps cua opened and
+   tab you spawned (`{ keep: [id] }` keeps it in the collapsed agent group, which he can't see; when he asks to see or
+   use a tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` moves it to the expanded green "✅ Open Browser Use"
+   group without switching his tab; say so, close it later). It also quits apps cua opened and
    closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
 
 ## Cheap and fast
@@ -37,6 +39,18 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - Screenshots cost ~0.5–1.5k tokens: only when visuals matter (`cua.open(url, { shot: true })` = 800 px).
 - Repeated recipes: `await cua.use("forms")`, `cua.modules()`, `cua.saveModule(name, source)`
   (`export default cua => ({ … })`, stored on the Mac in `~/.local/share/cua/modules`).
+
+## Keyboard, editors and files in a tab
+
+- Rich editors (Google Docs, Notion, Slack): `tab.press("cmd+b" | "shift+down" | "cmd+alt+0" | ",")` (`{ repeat }`),
+  `tab.type("any text, with: (punctuation);\nnew line")` and `tab.clickAt(selector | [x, y], { count?, modifiers? })` send
+  trusted keys and clicks to your hidden agent tab. Never `getApp("Brave Browser").pressKey/typeText` for a page: it
+  drives his visible window. A fresh Docs doc may need one `tab.clickAt(".kix-appview-editor")` before typing.
+- Files: `await cua.download(url, { to?, name?, text? })` (or `tab.download(url?)`) fetches with his Brave cookies and
+  saves to the Mac's `~/Downloads/cua/` with no save dialog → `{ path, size, contentType }` (`text: true` adds the
+  text; from Yoga `scp mac:'<path>' .`). A `goto`/`open` that lands on a download is stopped before any dialog and
+  saved the same way. Google export URLs rate-limit (HTTP 429) after a few quick calls: space them out.
+- `cua.getTab(id)` on his tab never moves it into the agent group.
 
 ## Credentials (never see a secret)
 
@@ -66,7 +80,7 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
   < 600 s).
 - Stop and ask on any `refused:`, `focus guard reverted` or `focus warning`; before sending, posting, paying,
   deleting or changing account security unless the user approved that exact action; on CAPTCHAs and bot checks
-  ("bot check page": hand the tab over with `finalize({ keep: [id] })`, never retry around it).
+  ("bot check page": hand the tab over as a `deliverable`, never retry around it).
 
 ## Capture and failures
 

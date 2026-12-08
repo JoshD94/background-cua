@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createCua } from "../api.mjs";
@@ -58,6 +58,7 @@ function fakeBrowser() {
   const owners = new Map();
   const alive = new Set();
   const claimed = [];
+  const batches = [];
   const browser = {
     navigateLater(url, ms) { const tab = browser.current; tab.status = "loading"; setTimeout(() => { load(tab, url); }, ms); },
   };
@@ -102,7 +103,22 @@ function fakeBrowser() {
         load(tab, params.url ?? "about:blank");
         return { id: tab.id, url: tab.url, title: tab.page.title, active: true, ...(params.wait ? { loaded: true, status: "complete" } : {}) };
       }
-      if (name === "navigate") { load(tabs.get(params.tabId), params.url); return { loaded: true }; }
+      if (name === "navigate") {
+        if (params.url.includes("/export")) return { loaded: true, download: { url: params.url, filename: "Doc.txt" } };
+        load(tabs.get(params.tabId), params.url);
+        return { loaded: true };
+      }
+      if (name === "cdpBatch") {
+        known(params.tabId);
+        if (!attached.has(params.tabId)) throw new Error("Debugger unattached");
+        batches.push(params.commands);
+        return { count: params.commands.length };
+      }
+      if (name === "fetchResource") {
+        if (params.url.includes("missing")) return { ok: false, status: 404, url: params.url, finalUrl: params.url, base64: "" };
+        const body = Buffer.from("hello, world: (x)\n");
+        return { ok: true, status: 200, url: params.url, finalUrl: "https://files.test/final/Report.txt", contentType: "text/plain; charset=utf-8", filename: params.url.includes("named") ? "Scratch doc.txt" : null, size: body.length, base64: body.toString("base64") };
+      }
       if (name === "tabStatus") return { status: tabs.get(params.tabId).status, active: false };
       if (name === "getUserTabs" || name === "getTabs") return [...tabs.values()].filter(t => name === "getUserTabs" || !owners.has(t.id)).map(t => ({ id: t.id, url: t.url, title: t.page.title }));
       if (name === "finalizeTabs") { tabs.clear(); attached.clear(); return {}; }
@@ -145,7 +161,7 @@ function fakeBrowser() {
     }
     throw new Error(`unexpected ${method}`);
   }
-  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, set findSupported(v) { findSupported = v; } };
+  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, batches, set findSupported(v) { findSupported = v; } };
 }
 
 function harness({ budget } = {}) {
@@ -381,4 +397,81 @@ test("a tab held by a finished cua session is taken over; a running one's is lef
   browser.owners.set(mine.id, "cua-42");
   browser.alive.add("cua-42");
   await assert.rejects(cua.getTab(mine.id, { initialState: false }), /belongs to another agent's running cua session \(cua-42\); leave it alone and open your own: cua\.open\("https:\/\/site\.test\/article"\)/);
+});
+
+test("tab.press and tab.type send trusted key events in one batch per call, punctuation included", async () => {
+  const { cua, call, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  await call(async () => {
+    await tab.press("cmd+b");
+    await tab.press(["shift+down"], { repeat: 4 });
+    await tab.type("Hi, a: (b);\nnext");
+  });
+  const [bold, select, typed] = browser.batches.map(b => b.filter(c => c.method !== "Runtime.evaluate"));
+  assert.deepEqual(bold.map(c => [c.params.type, c.params.key, c.params.modifiers]), [["rawKeyDown", "Meta", 4], ["rawKeyDown", "b", 4], ["keyUp", "b", 4], ["keyUp", "Meta", 0]]);
+  assert.equal(select.filter(c => c.params.type === "rawKeyDown" && c.params.key === "ArrowDown").length, 4);
+  assert.equal(typed.filter(c => c.params.text !== undefined).map(c => c.params.text).join(""), "Hi, a: (b);\rnext");
+  assert.equal(browser.attached.size, 0);
+  await assert.rejects(tab.press("cmd+nope"), /Unsupported key "nope"/);
+  await assert.rejects(tab.press("hyper+a"), /Unknown modifier "hyper"/);
+});
+
+test("tab.type inserts characters a US keyboard cannot press with insertText", async () => {
+  const { cua, call, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  await call(async () => { await tab.type("café — ok"); await tab.type("whole", { insert: true }); });
+  const [mixed, whole] = browser.batches.map(b => b.filter(c => c.method !== "Runtime.evaluate"));
+  assert.deepEqual(mixed.filter(c => c.method === "Input.insertText").map(c => c.params.text), ["é", "—"]);
+  assert.deepEqual(whole, [{ method: "Input.insertText", params: { text: "whole" } }]);
+});
+
+test("tab.clickAt sends a trusted mouse click at a point", async () => {
+  const { cua, call, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  await call(async () => { await tab.clickAt([40, 60], { count: 2, modifiers: "shift" }); });
+  const [clicks] = browser.batches.map(b => b.filter(c => c.method !== "Runtime.evaluate"));
+  assert.deepEqual(clicks.map(c => [c.params.type, c.params.clickCount ?? 0, c.params.modifiers]), [["mouseMoved", 0, 8], ["mousePressed", 1, 8], ["mouseReleased", 1, 8], ["mousePressed", 2, 8], ["mouseReleased", 2, 8]]);
+});
+
+test("cua.download saves the bytes without a browser download, never overwrites, and fails loudly on HTTP errors", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-dl-"));
+  process.env.CUA_DOWNLOADS_DIR = dir;
+  try {
+    const { cua, call } = harness();
+    let first, second, named, custom;
+    const out = await call(async () => {
+      first = await cua.download("https://files.test/a");
+      second = await cua.download("https://files.test/a", { text: true });
+      named = await cua.download("https://files.test/named");
+      custom = await cua.download("https://files.test/a", { to: path.join(dir, "sub", "out.txt") });
+    });
+    assert.equal(first.path, path.join(dir, "Report.txt"));
+    assert.equal(second.path, path.join(dir, "Report (1).txt"));
+    assert.equal(second.text, "hello, world: (x)\n");
+    assert.equal(named.path, path.join(dir, "Scratch doc.txt"));
+    assert.equal(custom.path, path.join(dir, "sub", "out.txt"));
+    assert.equal(readFileSync(custom.path, "utf8"), "hello, world: (x)\n");
+    assert.match(out, /saved .*Report\.txt \(18 bytes, text\/plain\)/);
+    await assert.rejects(cua.download("https://files.test/missing"), /HTTP 404; nothing saved/);
+    await assert.rejects(cua.download("file:///etc/passwd"), /needs an http\(s\) URL/);
+  } finally {
+    delete process.env.CUA_DOWNLOADS_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("goto onto a download URL saves the file instead of hanging on a save dialog", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-dl-"));
+  process.env.CUA_DOWNLOADS_DIR = dir;
+  try {
+    const { cua, call } = harness();
+    const tab = await cua.open("https://site.test/article", { state: false });
+    let saved;
+    const out = await call(async () => { saved = await tab.goto("https://docs.test/document/d/x/export?format=txt"); });
+    assert.equal(saved.path, path.join(dir, "Report.txt"));
+    assert.match(out, /is a file download: the browser download was stopped before any save dialog/);
+  } finally {
+    delete process.env.CUA_DOWNLOADS_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

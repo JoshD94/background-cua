@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
+import { keyEvents, typingCommands } from "./keys.mjs";
 import { compactText, findSubmit, imageSize, loginFields, pickElement, tabRole, textChanges } from "./elements.mjs";
 import { clip, isLabel, isObject, sleep, waitBudget } from "./util.mjs";
 
@@ -69,6 +70,41 @@ function pageError(details) {
   const hint = /Cannot (read|set) properties of (null|undefined)/.test(text) ? " (a selector or lookup found nothing on this page: check it with tab.query or tab.read(selector))"
     : /is not defined/.test(text) ? " (page scripts cannot see cua variables: pass them as extra arguments to tab.evaluate(fn, ...args))" : "";
   return Object.assign(new Error(`In the page (tab.evaluate): ${text}${hint}`), { cuaSource: "page" });
+}
+
+const INPUT_BATCH = 400;
+const FOCUS_FRAME = { method: "Runtime.evaluate", params: { expression: "(() => { const a = document.activeElement; if (a && a.tagName === 'IFRAME') { try { a.contentWindow.focus(); } catch {} } return true; })()" } };
+const MOUSE_BUTTONS = { left: "left", right: "right", middle: "middle" };
+const MODIFIER_BITS = { alt: 1, option: 1, opt: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
+
+export const downloadsDir = () => process.env.CUA_DOWNLOADS_DIR || path.join(os.homedir(), "Downloads", "cua");
+
+export function downloadTarget(options, remote) {
+  const urlName = (() => { try { return decodeURIComponent(new URL(remote.finalUrl ?? remote.url).pathname.split("/").pop() ?? ""); } catch { return ""; } })();
+  const clean = name => String(name ?? "").replace(/[\/\0:]+/g, "_").replace(/^\.+/, "").trim().slice(0, 180);
+  const name = clean(options.name) || clean(remote.filename) || clean(urlName) || "download";
+  let dir = downloadsDir(), file = name;
+  if (options.to) {
+    const to = String(options.to).replace(/^~(?=$|\/)/, os.homedir());
+    const isDir = to.endsWith("/") || (existsSync(to) && statSync(to).isDirectory()) || !path.extname(to);
+    if (isDir) dir = to; else { dir = path.dirname(to); file = path.basename(to); }
+  }
+  let target = path.resolve(dir, file);
+  if (!options.overwrite) {
+    const ext = path.extname(file), stem = file.slice(0, file.length - ext.length);
+    for (let i = 1; existsSync(target); i++) target = path.resolve(dir, `${stem} (${i})${ext}`);
+  }
+  return target;
+}
+
+function mouseModifiers(value) {
+  if (value == null) return 0;
+  if (Number.isInteger(value)) return value;
+  return String(value).split("+").reduce((sum, name) => {
+    const bit = MODIFIER_BITS[name.trim().toLowerCase()];
+    if (bit === undefined) throw new Error(`Unknown modifier "${name}" (use cmd, ctrl, alt, shift)`);
+    return sum | bit;
+  }, 0);
 }
 
 const signature = snap => JSON.stringify([snap.url, snap.title, (snap.elements ?? []).map(e => [e.index, e.label, e.value, e.checked, e.filled, e.visible]), snap.text]);
@@ -236,6 +272,65 @@ export function createTabs(ctx) {
       const extra = previousText != null && !full ? textChanges(previousText, lastText) : [];
       return ctx.present(key, parts.state, { ...options, full, display: parts.display, extra });
     }
+    async function sendInput(commands) {
+      if (!commands.length) return "ok";
+      ctx.dirty.add(binding);
+      settleNext = true;
+      return withDebugger(tabId, async () => {
+        for (let i = 0; i < commands.length; i += INPUT_BATCH) {
+          const chunk = [...(i === 0 ? [FOCUS_FRAME] : []), ...commands.slice(i, i + INPUT_BATCH)];
+          try { await onTab("cdpBatch", { tabId, commands: chunk }, 10_000 + chunk.length * 100); }
+          catch (error) {
+            if (!/No handler registered for method: cdpBatch/.test(String(error?.message))) throw error;
+            for (const command of chunk) {
+              if (command.delayMs) await sleep(command.delayMs);
+              await cdp(tabId, command.method, command.params);
+            }
+          }
+        }
+        return "ok";
+      });
+    }
+    function paced(commands, delayMs) {
+      return delayMs > 0 ? commands.map((command, i) => (i > 0 && command.params?.type !== "keyUp" ? { ...command, delayMs } : command)) : commands;
+    }
+    async function press(keys, options = {}) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      const repeat = options.repeat ?? 1;
+      if (!Number.isInteger(repeat) || repeat < 1 || repeat > 500) throw new Error(`tab.press repeat must be 1–500, got ${repeat}`);
+      const commands = [];
+      for (let r = 0; r < repeat; r++) for (const spec of list) for (const params of keyEvents(spec)) commands.push({ method: "Input.dispatchKeyEvent", params });
+      return sendInput(paced(commands, options.delayMs ?? 0));
+    }
+    async function type(text, options = {}) {
+      if (typeof text !== "string" && typeof text !== "number") throw new Error(`tab.type takes a string, got ${inspect(text, { depth: 1 })}`);
+      const commands = options.insert ? [{ method: "Input.insertText", params: { text: String(text) } }] : typingCommands(String(text));
+      return sendInput(paced(commands, options.delayMs ?? 0));
+    }
+    async function pointOf(target) {
+      if (Array.isArray(target)) return target;
+      if (isObject(target) && Number.isFinite(target.x)) return [target.x, target.y];
+      if (typeof target !== "string") throw new Error(`tab.clickAt takes a CSS selector, [x, y] or { x, y } in page pixels, got ${inspect(target, { depth: 1 })}`);
+      const point = await withDebugger(tabId, async () => (await cdp(tabId, "Runtime.evaluate", {
+        expression: `(() => { const el = document.querySelector(${JSON.stringify(target)}); if (!el) return null; el.scrollIntoView({ block: "center", inline: "center" }); const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`,
+        returnByValue: true,
+      }))?.result?.value);
+      if (!point) throw new Error(`tab.clickAt: no element matches ${JSON.stringify(target)}`);
+      return point;
+    }
+    async function clickAt(target, options = {}) {
+      const [x, y] = await pointOf(target);
+      const button = MOUSE_BUTTONS[options.button ?? "left"];
+      if (!button) throw new Error(`tab.clickAt button is left, right or middle, got ${options.button}`);
+      const count = options.count ?? 1;
+      const modifiers = mouseModifiers(options.modifiers);
+      const commands = [{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, modifiers } }];
+      for (let clickCount = 1; clickCount <= count; clickCount++) {
+        commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x, y, button, buttons: 1, clickCount, modifiers } });
+        commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x, y, button, buttons: 0, clickCount, modifiers } });
+      }
+      return sendInput(commands);
+    }
     async function cdpShot(options) {
       return withDebugger(tabId, async () => {
         const maxEdge = options.maxEdge ?? 1280;
@@ -377,6 +472,10 @@ export function createTabs(ctx) {
       },
       login,
       waitFor,
+      press,
+      type,
+      clickAt,
+      download: (url, options = {}) => download(url ?? known.url, options),
       async evaluate(expression, ...args) {
         if (typeof expression === "function") expression = `(${expression})(...${JSON.stringify(args)})`;
         else if (typeof expression !== "string") throw new Error("tab.evaluate takes a JavaScript string or a function; it runs in the page, so pass cua values as extra arguments: tab.evaluate((sel) => document.querySelector(sel)?.textContent, \"h1\")");
@@ -398,6 +497,7 @@ export function createTabs(ctx) {
         await ctx.host("unseal", { tabId });
         const timeoutMs = options.timeoutMs ?? 15_000;
         const result = await ctx.obu("navigate", { tabId, url, timeoutMs }, timeoutMs + 3000);
+        if (result?.download) return savedDownload(result.download, options);
         if (result?.url) Object.assign(known, { url: result.url, title: result.title ?? "" });
         if (result?.loaded !== false) return "ok";
         ctx.write(`(tab ${tabId} still loading after ${timeoutMs} ms)`, "cua.state");
@@ -446,7 +546,28 @@ export function createTabs(ctx) {
     }
   }
 
-  const formatTab = t => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.groupTitle ? ` [group ${t.groupTitle}]` : ""}`;
+  const formatTab = t => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.tabGroup ? ` [group ${t.tabGroup}]` : ""}`;
+
+  async function download(url, options = {}) {
+    if (typeof url !== "string" || !/^https?:/i.test(url)) throw new Error(`download(url) needs an http(s) URL, got ${inspect(url, { depth: 1 })}`);
+    const timeoutMs = options.timeoutMs ?? 60_000;
+    const remote = await ctx.obu("fetchResource", { url, timeoutMs, ...(options.maxBytes ? { maxBytes: options.maxBytes } : {}) }, timeoutMs + 10_000);
+    if (!remote?.ok && !options.allowError) throw new Error(`download: ${url} answered HTTP ${remote?.status}${remote?.finalUrl && remote.finalUrl !== url ? ` from ${clip(remote.finalUrl.split("?")[0], 100)}` : ""}${remote?.status === 429 ? " (rate limited: wait before retrying)" : ""}; nothing saved`);
+    const bytes = Buffer.from(remote.base64 ?? "", "base64");
+    const file = downloadTarget(options, remote);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, bytes);
+    const saved = { path: file, size: bytes.length, contentType: remote.contentType ?? null, status: remote.status, finalUrl: remote.finalUrl ?? url };
+    if (options.text) saved.text = bytes.toString("utf8");
+    if (options.emit === false) return saved;
+    ctx.write(`saved ${file} (${bytes.length} bytes${remote.contentType ? `, ${remote.contentType.split(";")[0]}` : ""})`, "cua.download");
+    return ctx.echo(saved);
+  }
+
+  async function savedDownload(blocked, options = {}) {
+    ctx.write(`(${blocked.url} is a file download: the browser download was stopped before any save dialog; fetching it with cua.download instead)`, "cua.state");
+    return download(blocked.url, options.download ?? {});
+  }
 
   const opened = tab => {
     if (!Number.isSafeInteger(tab?.id)) throw new Error("The browser bridge created no tab; check cua_status and try again");
@@ -459,6 +580,10 @@ export function createTabs(ctx) {
     if (!url) return bind(opened(await ctx.obu("createTab", {})));
     const timeoutMs = options.timeoutMs ?? 15_000;
     const tab = opened(await ctx.obu("createTab", { url, wait: true, timeoutMs }, timeoutMs + 3000));
+    if (tab.download) {
+      await savedDownload(tab.download, options);
+      return { ...bind(tab), download: true };
+    }
     if (tab.loaded === false) ctx.write(`(tab ${tab.id} still loading after ${timeoutMs} ms)`, "cua.state");
     return bind(tab);
   }
@@ -479,13 +604,15 @@ export function createTabs(ctx) {
       return binding;
     },
     async open(url, options = {}) {
-      const { binding, baseline } = await created(url, options);
+      const { binding, baseline, download: wasDownload } = await created(url, options);
+      if (wasDownload) return binding;
       if (options.state !== false) await binding.getAXState({ full: true, viewport: options.viewport });
       else ctx.write((await baseline()).split("\n").filter((line, i) => i === 0 || line.startsWith("(bot check page")).join("\n"), "cua.state");
       if (options.text) await binding.read(typeof options.text === "string" ? options.text : null);
       if (options.shot) await binding.screenshot(isObject(options.shot) ? options.shot : { maxEdge: 800 });
       return binding;
     },
+    download,
     async listTabs(options = {}) {
       const tabs = await userTabs();
       if (options.emit === false) return tabs;

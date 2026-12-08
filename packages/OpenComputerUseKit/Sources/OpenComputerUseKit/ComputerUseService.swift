@@ -839,7 +839,12 @@ public final class ComputerUseService {
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
         }
         try requireFocusInTargetWindow(focused, snapshot: snapshot, tool: "type_text")
-        if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
+        let before = stringValue(of: focused, attribute: kAXValueAttribute)
+        let changed = { (timeout: TimeInterval) -> Bool in
+            guard let before else { return true }
+            return self.pollUntil(timeout: timeout) { (self.stringValue(of: focused, attribute: kAXValueAttribute) ?? before) != before }
+        }
+        if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid), changed(0.15) {
             return .text("ok")
         }
 
@@ -849,6 +854,9 @@ public final class ComputerUseService {
 
         try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
         try InputSimulation.typeText(text, pid: snapshot.app.pid)
+        guard changed(0.5) else {
+            throw ComputerUseError.stateUnavailable("type_text: the focused element's text did not change, so nothing was typed. Read the app state before retrying; for a web page in Brave use tab.type in an agent tab.")
+        }
         return .text("ok")
     }
 
