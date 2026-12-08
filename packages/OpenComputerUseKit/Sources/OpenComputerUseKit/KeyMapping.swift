@@ -15,25 +15,45 @@ public struct ParsedKeyPress: Sendable {
 
 public enum KeyPressParser {
     public static func parse(_ specification: String) throws -> ParsedKeyPress {
-        let tokens = specification
-            .split(separator: "+")
-            .map { normalize(String($0)) }
-            .filter { !$0.isEmpty }
+        let tokens = splitTokens(specification)
 
-        guard let keyToken = tokens.last else {
+        guard let rawKey = tokens.last else {
             throw ComputerUseError.invalidArguments("key specification is empty")
         }
 
-        let modifiers = try tokens.dropLast().map(parseModifier(_:))
-        guard let keyCode = keyCodeMap[keyToken] else {
+        var modifiers = try tokens.dropLast().map { try parseModifier(normalize($0)) }
+        let keyToken = rawKey.count == 1 ? rawKey.lowercased() : normalize(rawKey)
+        let resolved = keyNameAliases[keyToken] ?? keyToken
+        let keyCode: CGKeyCode
+        if let plain = keyCodeMap[resolved] {
+            keyCode = plain
+        } else if let shifted = shiftedSymbols[resolved] {
+            keyCode = shifted
+            if !modifiers.contains(where: { $0.flag == .maskShift }) {
+                modifiers.append(ParsedKeyPress.Modifier(flag: .maskShift, keyCode: CGKeyCode(kVK_Shift)))
+            }
+        } else {
             throw ComputerUseError.invalidArguments("unsupported key '\(specification)'")
         }
 
         return ParsedKeyPress(
             keyCode: keyCode,
             modifiers: modifiers,
-            displayValue: keyToken
+            displayValue: resolved
         )
+    }
+
+    static func splitTokens(_ specification: String) -> [String] {
+        if specification == "+" { return ["+"] }
+        var body = specification
+        var trailingPlus = false
+        if body.hasSuffix("++") {
+            body.removeLast(2)
+            trailingPlus = true
+        }
+        var tokens = body.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if trailingPlus { tokens.append("+") }
+        return tokens
     }
 
     private static func parseModifier(_ token: String) throws -> ParsedKeyPress.Modifier {
@@ -58,7 +78,40 @@ public enum KeyPressParser {
             .replacingOccurrences(of: " ", with: "")
     }
 
+    private static let keyNameAliases: [String: String] = [
+        "comma": ",", "period": ".", "dot": ".", "semicolon": ";", "slash": "/", "forwardslash": "/",
+        "backslash": "\\", "quote": "'", "apostrophe": "'", "minus": "-", "dash": "-", "hyphen": "-",
+        "equal": "=", "equals": "=", "bracketleft": "[", "leftbracket": "[", "bracketright": "]",
+        "rightbracket": "]", "backquote": "`", "backtick": "`", "grave": "`", "colon": ":", "plus": "+",
+        "underscore": "_", "doublequote": "\"", "question": "?", "questionmark": "?", "lessthan": "<",
+        "greaterthan": ">", "pipe": "|", "tilde": "~", "leftparen": "(", "parenleft": "(", "rightparen": ")",
+        "parenright": ")", "leftbrace": "{", "braceleft": "{", "rightbrace": "}", "braceright": "}",
+        "exclamation": "!", "at": "@", "hash": "#", "dollar": "$", "percent": "%", "caret": "^",
+        "ampersand": "&", "asterisk": "*",
+    ]
+
+    private static let shiftedSymbols: [String: CGKeyCode] = [
+        ":": CGKeyCode(kVK_ANSI_Semicolon), "\"": CGKeyCode(kVK_ANSI_Quote), "<": CGKeyCode(kVK_ANSI_Comma),
+        ">": CGKeyCode(kVK_ANSI_Period), "?": CGKeyCode(kVK_ANSI_Slash), "_": CGKeyCode(kVK_ANSI_Minus),
+        "+": CGKeyCode(kVK_ANSI_Equal), "{": CGKeyCode(kVK_ANSI_LeftBracket), "}": CGKeyCode(kVK_ANSI_RightBracket),
+        "|": CGKeyCode(kVK_ANSI_Backslash), "~": CGKeyCode(kVK_ANSI_Grave), "!": CGKeyCode(kVK_ANSI_1),
+        "@": CGKeyCode(kVK_ANSI_2), "#": CGKeyCode(kVK_ANSI_3), "$": CGKeyCode(kVK_ANSI_4),
+        "%": CGKeyCode(kVK_ANSI_5), "^": CGKeyCode(kVK_ANSI_6), "&": CGKeyCode(kVK_ANSI_7),
+        "*": CGKeyCode(kVK_ANSI_8), "(": CGKeyCode(kVK_ANSI_9), ")": CGKeyCode(kVK_ANSI_0),
+    ]
+
     private static let keyCodeMap: [String: CGKeyCode] = [
+        ",": CGKeyCode(kVK_ANSI_Comma),
+        ".": CGKeyCode(kVK_ANSI_Period),
+        ";": CGKeyCode(kVK_ANSI_Semicolon),
+        "'": CGKeyCode(kVK_ANSI_Quote),
+        "/": CGKeyCode(kVK_ANSI_Slash),
+        "\\": CGKeyCode(kVK_ANSI_Backslash),
+        "-": CGKeyCode(kVK_ANSI_Minus),
+        "=": CGKeyCode(kVK_ANSI_Equal),
+        "[": CGKeyCode(kVK_ANSI_LeftBracket),
+        "]": CGKeyCode(kVK_ANSI_RightBracket),
+        "`": CGKeyCode(kVK_ANSI_Grave),
         "a": CGKeyCode(kVK_ANSI_A),
         "b": CGKeyCode(kVK_ANSI_B),
         "c": CGKeyCode(kVK_ANSI_C),

@@ -12,7 +12,7 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   - `repl.mjs` + `cua-kernel.mjs`: one worker thread running a persistent REPL, started on the first call;
     a timeout terminates and restarts it.
   - `api.mjs`: the `cua` object (diffs, docs on first use, capture, vault, modules); `app.mjs` (accessibility
-    apps), `tab.mjs` (Brave tabs, login, read, settle), `elements.mjs` (labels, login fields, text diffs),
+    apps), `tab.mjs` (Brave tabs, login, read, settle), `elements.mjs` (labels, login fields, text diffs), `keys.mjs` (key specs → CDP key events for `tab.press`/`tab.type`),
     `tree-diff.mjs`, `util.mjs`, `cua-docs.mjs` (every token the model sees at session start).
   - `backends.mjs`: Open Computer Use child (`OpenComputerUse mcp`), Open Browser Use host socket, agent-secrets.
   - `calllog.mjs` + `cua-report.mjs`: one JSONL line per call (method that threw, time per method, error source from
