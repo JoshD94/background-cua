@@ -236,6 +236,15 @@ enum AppLauncher {
         return (try? event.sendEvent(options: [.noReply, .dontExecute], timeout: 2)) != nil
     }
 
+    static func noteUse(pid: pid_t, owner: UUID = SessionContext.current) {
+        lock.lock()
+        if var existing = launched[pid] {
+            existing.owners.insert(owner)
+            launched[pid] = existing
+        }
+        lock.unlock()
+    }
+
     static func release(owner: UUID? = nil) -> String {
         lock.lock()
         let windows: [OpenedWindow]

@@ -185,4 +185,5 @@ public func resetOpenComputerUseBackgroundWindowState() {
 public func resetOpenComputerUseBackgroundWindowState(owner: UUID?) {
     WindowOcclusionKeepAlive.shared.releaseAll(owner: owner)
     AgentDisplay.shared.restoreAll(owner: owner, reason: "session_end")
+    _ = AppLauncher.release(owner: owner)
 }

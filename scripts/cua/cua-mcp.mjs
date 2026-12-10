@@ -103,7 +103,7 @@ export function runServer() {
     let result;
     try { result = await dispatch(params); }
     catch (error) { result = errorResult(error?.message ?? error); }
-    finally { appLocks.setBusy(false); }
+    finally { appLocks.setBusy(false); appLocks.cancelWaiters("cua call ended"); }
     log.write(callEntry({ tool: params?.name, session, client, started, ms: performance.now() - t0, result, trace }));
     trace = null;
     return result;

@@ -287,10 +287,7 @@ export function createRouter({ ocu, obu, host, appLocks = null }) {
       return result;
     },
     detachAll: (send = router.request) => Promise.all([...attached].map(tabId => send("obu:detach", { tabId }, 5000).catch(() => {}))),
-    endSession: () => {
-      appLocks?.releaseAll();
-      return ocu.endSession();
-    },
+    endSession: () => Promise.resolve().then(() => ocu.endSession()).finally(() => appLocks?.releaseAll()),
   };
   return router;
 }

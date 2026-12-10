@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -40,10 +40,30 @@ export function defaultIsPidAlive(pid) {
 }
 
 const defaultLockDir = (env = process.env) => env.CUA_APP_LOCK_DIR || path.join(os.tmpdir(), "cua-app-locks");
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function syncPause(ms) {
+  Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+}
 
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+}
+
+function readOwner(file) {
+  let raw;
+  try { raw = readFileSync(file, "utf8"); }
+  catch (error) {
+    if (error?.code === "ENOENT") return { exists: false, data: null, corrupt: false };
+    return { exists: true, data: null, corrupt: true };
+  }
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === "object" && typeof data.sessionId === "string" && Number.isInteger(data.pid)) {
+      return { exists: true, data, corrupt: false };
+    }
+  } catch {}
+  return { exists: true, data: null, corrupt: true };
 }
 
 function writeAtomic(file, data) {
@@ -54,6 +74,39 @@ function writeAtomic(file, data) {
 
 function safeUnlink(file) {
   try { unlinkSync(file); } catch {}
+}
+
+function withMetaLock(p, fn) {
+  const meta = path.join(p.dir, ".meta.lock");
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      mkdirSync(meta, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        mkdirSync(p.dir, { recursive: true, mode: 0o700 });
+        continue;
+      }
+      if (error?.code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(meta).mtimeMs > 5_000) {
+          rmSync(meta, { recursive: true, force: true });
+          continue;
+        }
+      } catch {}
+      if (Date.now() >= deadline) {
+        rmSync(meta, { recursive: true, force: true });
+        continue;
+      }
+      syncPause(5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { rmSync(meta, { recursive: true, force: true }); } catch {}
+  }
 }
 
 export function createAppLockManager({
@@ -71,6 +124,7 @@ export function createAppLockManager({
 } = {}) {
   const held = new Set();
   const activeTickets = new Set();
+  const waiters = new Set();
   let busy = false;
   let seq = 0;
   let heartbeat = null;
@@ -97,14 +151,16 @@ export function createAppLockManager({
 
   function updateOwned(key, patch) {
     const p = paths(key);
-    const current = readJson(p.owner);
-    if (!current || current.sessionId !== sessionId) {
-      held.delete(key);
-      return false;
-    }
     try {
-      writeAtomic(p.owner, { ...current, ...patch });
-      return true;
+      return withMetaLock(p, () => {
+        const state = readOwner(p.owner);
+        if (!state.data || state.data.sessionId !== sessionId) {
+          held.delete(key);
+          return false;
+        }
+        writeAtomic(p.owner, { ...state.data, ...patch });
+        return true;
+      });
     } catch {
       return false;
     }
@@ -148,26 +204,23 @@ export function createAppLockManager({
     return live;
   }
 
-  function tryClaim(ownerPath, record) {
-    try {
-      writeFileSync(ownerPath, JSON.stringify(record), { flag: "wx", mode: 0o600 });
-      return true;
-    } catch (error) {
-      if (error?.code === "EEXIST") return false;
-      throw error;
-    }
+  function waitStep(ms, waiter) {
+    if (waiter.cancelled) return Promise.resolve();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        waiter.wake = null;
+        resolve();
+      }, ms);
+      waiter.wake = () => {
+        clearTimeout(timer);
+        waiter.wake = null;
+        resolve();
+      };
+    });
   }
 
-  function tryEvictStale(p, expected) {
-    const evicted = `${p.owner}.evict.${pid}.${++seq}`;
-    try { renameSync(p.owner, evicted); } catch { return false; }
-    const actual = readJson(evicted);
-    if (actual && actual.sessionId === expected.sessionId && actual.acquiredAt === expected.acquiredAt) {
-      safeUnlink(evicted);
-      return true;
-    }
-    try { renameSync(evicted, p.owner); } catch { safeUnlink(evicted); }
-    return false;
+  function cancelWaiters(reason = "cancelled") {
+    for (const waiter of [...waiters]) waiter.cancel(reason);
   }
 
   async function acquire(app, { timeoutMs } = {}) {
@@ -180,50 +233,77 @@ export function createAppLockManager({
       return { key, waitedMs: 0, reacquired: false };
     }
     const lost = held.delete(key);
-    const limit = Math.max(200, Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, waitTimeoutMs) : waitTimeoutMs);
+    const limit = Math.max(200, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : waitTimeoutMs);
     const deadline = t0 + limit;
     const ticketName = `${String(t0).padStart(16, "0")}-${String(pid).padStart(8, "0")}-${String(++seq).padStart(6, "0")}.json`;
     const ticketPath = path.join(p.queue, ticketName);
-    writeFileSync(ticketPath, JSON.stringify({ sessionId, pid, createdAt: t0 }), { mode: 0o600 });
+    writeAtomic(ticketPath, { sessionId, pid, createdAt: t0 });
     activeTickets.add(ticketPath);
+    const waiter = {
+      cancelled: false,
+      reason: "",
+      wake: null,
+      cancel(reason) {
+        this.cancelled = true;
+        this.reason = reason;
+        this.wake?.();
+      },
+    };
+    waiters.add(waiter);
     let lastHolder = null;
     let waited = false;
     try {
       for (;;) {
+        if (waiter.cancelled) {
+          throw new Error(`Cancelled waiting for ${app} (${waiter.reason})`);
+        }
         const queue = cleanAndListQueue(p.queue);
         const isFirst = !queue.length || queue[0] === ticketName;
-        const current = readJson(p.owner);
-        if (!current) {
-          if (isFirst) {
+        const step = withMetaLock(p, () => {
+          if (waiter.cancelled) return { status: "cancelled" };
+          const state = readOwner(p.owner);
+          if (!state.exists || state.corrupt) {
+            if (!isFirst) return { status: "wait", holder: null };
             const t = now();
-            if (tryClaim(p.owner, { sessionId, pid, acquiredAt: t, lastActiveAt: t, heartbeatAt: t, busy: true })) {
-              held.add(key);
-              syncHeartbeatTimer();
-              const waitedMs = Math.max(0, t - t0);
-              if (waited && waitedMs > 0) onWait({ app, key, waitedMs, holder: lastHolder });
-              return { key, waitedMs, reacquired: lost };
-            }
+            if (state.corrupt) safeUnlink(p.owner);
+            writeAtomic(p.owner, { sessionId, pid, acquiredAt: t, lastActiveAt: t, heartbeatAt: t, busy: true });
+            held.add(key);
+            return { status: "acquired", t };
           }
-        } else if (current.sessionId === sessionId) {
-          const t = now();
-          updateOwned(key, { busy: true, lastActiveAt: t, heartbeatAt: t });
-          held.add(key);
-          syncHeartbeatTimer();
-          return { key, waitedMs: Math.max(0, t - t0), reacquired: lost };
-        } else {
-          lastHolder = current.sessionId;
-          waited = true;
+          const current = state.data;
+          if (current.sessionId === sessionId) {
+            const t = now();
+            writeAtomic(p.owner, { ...current, busy: true, lastActiveAt: t, heartbeatAt: t });
+            held.add(key);
+            return { status: "acquired", t };
+          }
           if (isFirst && isOwnerStale(current, true)) {
-            if (tryEvictStale(p, current)) continue;
+            const t = now();
+            writeAtomic(p.owner, { sessionId, pid, acquiredAt: t, lastActiveAt: t, heartbeatAt: t, busy: true });
+            held.add(key);
+            return { status: "acquired", t, holder: current.sessionId };
           }
+          return { status: "wait", holder: current.sessionId };
+        });
+        if (step.status === "cancelled") {
+          throw new Error(`Cancelled waiting for ${app} (${waiter.reason})`);
         }
+        if (step.status === "acquired") {
+          syncHeartbeatTimer();
+          const waitedMs = Math.max(0, step.t - t0);
+          if (waited && waitedMs > 0) onWait({ app, key, waitedMs, holder: step.holder ?? lastHolder });
+          return { key, waitedMs, reacquired: lost };
+        }
+        if (step.holder) lastHolder = step.holder;
+        waited = true;
         const remaining = deadline - now();
         if (remaining <= 0) {
           throw new Error(`Timed out after ${limit} ms waiting for ${app} (in use by ${lastHolder ?? "another agent"}); retry or pass a larger timeout_ms`);
         }
-        await sleep(Math.min(pollMs, remaining));
+        await waitStep(Math.min(pollMs, remaining), waiter);
       }
     } finally {
+      waiters.delete(waiter);
       activeTickets.delete(ticketPath);
       safeUnlink(ticketPath);
     }
@@ -243,13 +323,18 @@ export function createAppLockManager({
     if (!key) return;
     held.delete(key);
     const p = paths(key);
-    const current = readJson(p.owner);
-    if (current?.sessionId === sessionId) safeUnlink(p.owner);
+    try {
+      withMetaLock(p, () => {
+        const state = readOwner(p.owner);
+        if (state.data?.sessionId === sessionId) safeUnlink(p.owner);
+      });
+    } catch {}
     syncHeartbeatTimer();
   }
 
   function releaseAll() {
     busy = false;
+    cancelWaiters("session ended");
     syncHeartbeatTimer();
     for (const ticket of [...activeTickets]) {
       activeTickets.delete(ticket);
@@ -258,5 +343,5 @@ export function createAppLockManager({
     for (const key of [...held]) release(key);
   }
 
-  return { acquire, setBusy, release, releaseAll, held };
+  return { acquire, setBusy, cancelWaiters, release, releaseAll, held };
 }

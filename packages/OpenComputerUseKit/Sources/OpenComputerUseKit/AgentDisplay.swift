@@ -179,6 +179,9 @@ final class AgentDisplay: @unchecked Sendable {
         let bounds = try ensureDisplay()
         if parked[windowID] != nil {
             parked[windowID]?.owners.insert(owner)
+            if unhiddenApps[pid] != nil {
+                unhiddenApps[pid]?.insert(owner)
+            }
             return bounds
         }
 
@@ -239,6 +242,7 @@ final class AgentDisplay: @unchecked Sendable {
         }
         if let owner {
             entry.owners.remove(owner)
+            unhiddenApps[entry.pid]?.remove(owner)
             if !entry.owners.isEmpty {
                 parked[windowID] = entry
                 return
@@ -246,16 +250,8 @@ final class AgentDisplay: @unchecked Sendable {
         }
         let destroyDisplayIfIdle = { self.destroyDisplayIfIdle(lingering: lingering) }
         let start = TimingLog.now()
-        if let owner {
-            unhiddenApps[entry.pid]?.remove(owner)
-            if unhiddenApps[entry.pid]?.isEmpty == true {
-                unhiddenApps.removeValue(forKey: entry.pid)
-                if let app = NSRunningApplication(processIdentifier: entry.pid) {
-                    _ = app.hide()
-                    _ = waitUntil(timeout: 0.5) { app.isHidden }
-                }
-            }
-        } else if unhiddenApps.removeValue(forKey: entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
+        let hasOtherParkedForPid = parked.contains { $0.key != windowID && $0.value.pid == entry.pid }
+        if !hasOtherParkedForPid, unhiddenApps.removeValue(forKey: entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
             _ = app.hide()
             _ = waitUntil(timeout: 0.5) { app.isHidden }
         }

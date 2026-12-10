@@ -1,13 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createAppLockManager, normalizeAppKey } from "../app-lock.mjs";
+import { createRouter } from "../backends.mjs";
 
 const MCP_PATH = fileURLToPath(new URL("../cua-mcp.mjs", import.meta.url));
 const FAKE_OCU_PATH = fileURLToPath(new URL("./fake-ocu.mjs", import.meta.url));
@@ -264,4 +265,59 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     server.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("app lock recovers from corrupt owner.json, honors larger timeoutMs, cancels waiters cleanly, and protects new owners from stale release", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-applock-hardening-"));
+  try {
+    mkdirSync(path.join(dir, "whatsapp", "queue"), { recursive: true });
+    writeFileSync(path.join(dir, "whatsapp", "owner.json"), "");
+    let clock = 1000;
+    const alive = new Set([11, 22]);
+    const a = createAppLockManager({ sessionId: "cua-11", pid: 11, lockDir: dir, idleYieldMs: 300, waitTimeoutMs: 250, pollMs: 10, now: () => clock, isPidAlive: p => alive.has(p) });
+    const b = createAppLockManager({ sessionId: "cua-22", pid: 22, lockDir: dir, idleYieldMs: 300, waitTimeoutMs: 250, pollMs: 10, now: () => clock, isPidAlive: p => alive.has(p) });
+
+    const claimed = await a.acquire("WhatsApp");
+    assert.equal(claimed.key, "whatsapp");
+    a.setBusy(true);
+
+    const waiting = b.acquire("WhatsApp", { timeoutMs: 2000 });
+    await new Promise(r => setTimeout(r, 40));
+    b.cancelWaiters("cua call ended");
+    await assert.rejects(waiting, /Cancelled waiting for WhatsApp \(cua call ended\)/);
+    assert.deepEqual(readdirSync(path.join(dir, "whatsapp", "queue")), []);
+    assert.equal(JSON.parse(readFileSync(path.join(dir, "whatsapp", "owner.json"), "utf8")).sessionId, "cua-11");
+
+    const waitLong = b.acquire("WhatsApp", { timeoutMs: 600 });
+    const tick = setInterval(() => { clock += 50; }, 10);
+    setTimeout(() => a.release("WhatsApp"), 80);
+    try {
+      const got = await waitLong;
+      assert.equal(got.key, "whatsapp");
+      assert.ok(got.waitedMs > 250, "timeoutMs > waitTimeoutMs must not be clamped");
+    } finally {
+      clearInterval(tick);
+    }
+
+    a.setBusy(false);
+    a.release("WhatsApp");
+    assert.equal(JSON.parse(readFileSync(path.join(dir, "whatsapp", "owner.json"), "utf8")).sessionId, "cua-22");
+    b.releaseAll();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("router.endSession waits for ocu.endSession before releasing app locks", async () => {
+  const order = [];
+  const router = createRouter({
+    ocu: {
+      endSession: () => new Promise(resolve => setTimeout(() => { order.push("ocu_end"); resolve(); }, 40)),
+    },
+    obu: {},
+    host: {},
+    appLocks: { releaseAll: () => order.push("locks_release") },
+  });
+  await router.endSession();
+  assert.deepEqual(order, ["ocu_end", "locks_release"]);
 });
