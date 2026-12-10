@@ -26,11 +26,13 @@ public final class StdioMCPServer {
 
     public init(
         service: ComputerUseService = ComputerUseService(),
-        backgroundStateReset: @escaping () -> Void = resetOpenComputerUseBackgroundWindowState
+        backgroundStateReset: (() -> Void)? = nil
     ) {
         self.service = service
         self.dispatcher = ComputerUseToolDispatcher(service: service)
-        self.backgroundStateReset = backgroundStateReset
+        self.backgroundStateReset = backgroundStateReset ?? {
+            resetOpenComputerUseBackgroundWindowState(owner: service.sessionID)
+        }
     }
 
     public func run() throws {

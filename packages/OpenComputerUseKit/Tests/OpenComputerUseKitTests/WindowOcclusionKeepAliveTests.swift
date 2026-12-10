@@ -58,4 +58,23 @@ final class WindowOcclusionKeepAliveTests: XCTestCase {
         XCTAssertFalse(keepAlive.keepVisible(windowID: 9, bounds: bounds, spi: spi, isOnscreen: { _ in true }, covering: { _ in [CGRect(x: -10, y: 0, width: 1500, height: 1000)] }))
         XCTAssertTrue(spi.calls.isEmpty)
     }
+
+    func testOwnerScopedReleaseDoesNotUnpinAnotherSessionWindow() {
+        let keepAlive = WindowOcclusionKeepAlive()
+        let spi = FakeOcclusionSPI()
+        let sessionA = UUID()
+        let sessionB = UUID()
+        XCTAssertTrue(keepAlive.keepVisible(windowID: 101, bounds: bounds, owner: sessionA, spi: spi, isOnscreen: { _ in true }, covering: { _ in [] }))
+        XCTAssertTrue(keepAlive.keepVisible(windowID: 202, bounds: bounds, owner: sessionB, spi: spi, isOnscreen: { _ in true }, covering: { _ in [] }))
+        XCTAssertTrue(keepAlive.keepVisible(windowID: 101, bounds: bounds, owner: sessionB, spi: spi, isOnscreen: { _ in true }, covering: { _ in [] }))
+
+        keepAlive.releaseAll(owner: sessionB, spi: spi)
+        XCTAssertTrue(keepAlive.isPinned(windowID: 101))
+        XCTAssertFalse(keepAlive.isPinned(windowID: 202))
+        XCTAssertEqual(spi.calls.filter { $0.enabled }.map(\.windowID), [202])
+
+        keepAlive.releaseAll(owner: sessionA, spi: spi)
+        XCTAssertFalse(keepAlive.isPinned(windowID: 101))
+        XCTAssertEqual(spi.calls.filter { $0.enabled }.map(\.windowID), [202, 101])
+    }
 }

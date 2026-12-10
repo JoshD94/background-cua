@@ -115,6 +115,8 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
       } finally {
         if (appsUsed) {
           const released = textOf(await ocu("release_apps", {}, 20_000));
+          for (const binding of [...ctx.dirty]) if (binding.kind === "app") ctx.dirty.delete(binding);
+          ctx.forget("app:");
           if (released && released !== "nothing to release") done = `${done}; ${released}`;
         }
       }

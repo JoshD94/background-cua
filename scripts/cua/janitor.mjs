@@ -1,4 +1,4 @@
-export function createTabJanitor({ request, idleMs = 600_000, now = Date.now, busy = () => false, onClose = () => {} }) {
+export function createTabJanitor({ request, idleMs = 300_000, now = Date.now, busy = () => false, onClose = () => {} }) {
   const spawned = new Map();
   const kept = new Set();
   const closed = new Set();

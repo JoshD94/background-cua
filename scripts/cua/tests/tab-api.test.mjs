@@ -362,7 +362,7 @@ test("waitFor fits the call's time limit and says what the page shows instead", 
 test("bot check pages say to hand off instead of retrying", async () => {
   const { cua, call } = harness();
   const out = await call(async () => { globalThis.wall = await cua.open("https://site.test/wall", { state: false }); });
-  assert.match(out, /\(bot check page: do not retry or work around it; hand it to the user with cua\.finalize\(\{ keep: \[\d+\] \}\)/);
+  assert.match(out, /\(bot check page: do not retry or work around it; hand it to the user with cua\.finalize\(\{ keep: \[\{ tabId: \d+, status: "deliverable" \}\] \}\)/);
   await assert.rejects(globalThis.wall.waitFor("Products", { timeout: 100 }), /\n\(bot check page/);
 });
 

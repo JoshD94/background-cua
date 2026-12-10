@@ -128,7 +128,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   draining.finally(() => {
     if (child) {
       child.stdin.end();
-      setTimeout(() => process.exit(0), 2000).unref();
+      setTimeout(() => process.exit(0), 4000).unref();
       child.on("close", () => process.exit(0));
     } else process.exit(0);
   });

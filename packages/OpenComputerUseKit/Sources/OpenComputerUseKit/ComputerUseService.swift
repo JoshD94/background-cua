@@ -525,6 +525,7 @@ func shouldPreferContainingWebRowAXClickCandidate(
 }
 
 public final class ComputerUseService {
+    public let sessionID = UUID()
     private var snapshotsByApp: [String: AppSnapshot] = [:]
     private var pendingClickDeliveryNote: String?
     private var invalidatedSnapshotAliases: Set<String> = []
