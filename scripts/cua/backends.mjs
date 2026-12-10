@@ -255,14 +255,30 @@ export class SecretsEngine {
   close() { this.child?.stdin.end(); this.child = null; }
 }
 
-export function createRouter({ ocu, obu, host }) {
+const UNLOCKED_OCU_TOOLS = new Set(["list_apps", "window_list", "release_apps"]);
+
+export function createRouter({ ocu, obu, host, appLocks = null }) {
   const attached = new Set();
   const router = {
     async request(method, params = {}, timeoutMs) {
       const colon = method.indexOf(":");
       const backend = method.slice(0, colon), name = method.slice(colon + 1);
-      if (backend === "ocu") return ocu.call(name, params, timeoutMs ?? 30_000);
-      if (backend === "host" && Object.hasOwn(host, name)) return host[name](params);
+      if (backend === "ocu") {
+        if (name === "release_apps") {
+          try { return await ocu.call(name, params, timeoutMs ?? 30_000); }
+          finally { appLocks?.releaseAll(); }
+        }
+        if (appLocks && !UNLOCKED_OCU_TOOLS.has(name) && typeof params.app === "string" && params.app.trim()) {
+          await appLocks.acquire(params.app, { timeoutMs: timeoutMs ?? 30_000 });
+        }
+        return ocu.call(name, params, timeoutMs ?? 30_000);
+      }
+      if (backend === "host" && Object.hasOwn(host, name)) {
+        if (appLocks && name === "fillAppCredential" && typeof params.app === "string" && params.app.trim()) {
+          await appLocks.acquire(params.app, { timeoutMs: timeoutMs ?? 30_000 });
+        }
+        return host[name](params);
+      }
       if (backend !== "obu") throw new Error(`Unknown backend request ${method}`);
       if (name === "detach") attached.delete(params.tabId);
       const result = await obu.request(name, params, timeoutMs ?? 15_000);
@@ -271,7 +287,7 @@ export function createRouter({ ocu, obu, host }) {
       return result;
     },
     detachAll: (send = router.request) => Promise.all([...attached].map(tabId => send("obu:detach", { tabId }, 5000).catch(() => {}))),
-    endSession: () => ocu.endSession(),
+    endSession: () => Promise.resolve().then(() => ocu.endSession()).finally(() => appLocks?.releaseAll()),
   };
   return router;
 }

@@ -525,6 +525,7 @@ func shouldPreferContainingWebRowAXClickCandidate(
 }
 
 public final class ComputerUseService {
+    public let sessionID = UUID()
     private var snapshotsByApp: [String: AppSnapshot] = [:]
     private var pendingClickDeliveryNote: String?
     private var invalidatedSnapshotAliases: Set<String> = []
@@ -604,7 +605,7 @@ public final class ComputerUseService {
             try AgentDisplay.shared.park(windowID: windowID, pid: snapshot.app.pid, window: windowElement)
             unhideIfOnlyParkedWindows(snapshot.app)
         case .restore:
-            try AgentDisplay.shared.restoreAll(pid: snapshot.app.pid)
+            try AgentDisplay.shared.restoreAll(pid: snapshot.app.pid, owner: SessionContext.current)
         case .keep:
             break
         }

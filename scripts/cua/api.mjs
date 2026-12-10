@@ -71,7 +71,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
     rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => { tabsUsed = true; return rpc(`obu:${method}`, params, timeoutMs); },
-    host: (name, params, timeoutMs) => rpc(`host:${name}`, params, timeoutMs),
+    host: (name, params, timeoutMs) => { if (name === "fillAppCredential") appsUsed = true; return rpc(`host:${name}`, params, timeoutMs); },
     showDocs() {
       if (docsShown || !documentation) return;
       docsShown = true;
@@ -115,6 +115,8 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
       } finally {
         if (appsUsed) {
           const released = textOf(await ocu("release_apps", {}, 20_000));
+          for (const binding of [...ctx.dirty]) if (binding.kind === "app") ctx.dirty.delete(binding);
+          ctx.forget("app:");
           if (released && released !== "nothing to release") done = `${done}; ${released}`;
         }
       }

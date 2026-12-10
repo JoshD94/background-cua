@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { createAppLockManager } from "./app-lock.mjs";
 import { ObuBackend, OcuBackend, SecretsEngine, createRouter } from "./backends.mjs";
 import { callEntry, createCallLog, createCallTrace, tracedRouter } from "./calllog.mjs";
 import { CUA_DESCRIPTION, SERVER_INSTRUCTIONS } from "./cua-docs.mjs";
@@ -28,6 +29,18 @@ function presence() {
   });
 }
 
+function braveSilentDebuggerNote() {
+  if (process.platform !== "darwin") return Promise.resolve("");
+  return new Promise(resolve => {
+    execFile("/bin/ps", ["-axo", "command"], { timeout: 2000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
+      if (error) return resolve("");
+      const main = stdout.split("\n").find(l => l.includes("/Brave Browser.app/Contents/MacOS/Brave Browser") && !l.includes("--type="));
+      if (!main || main.includes("--silent-debugger-extension-api")) return resolve("");
+      resolve(" (warning: Brave started without --silent-debugger-extension-api; debugger attach shows banner — ask Joshua before running brave-agent relaunch)");
+    });
+  });
+}
+
 const empty = { type: "object", additionalProperties: false, properties: {} };
 
 export const TOOLS = [
@@ -49,7 +62,11 @@ export function runServer() {
   const session = obu.sessionId;
   const client = process.env.CUA_CLIENT || "mac";
   let trace = null;
-  const router = createRouter({ ocu, obu, host });
+  const appLocks = createAppLockManager({
+    sessionId: session,
+    onWait: ({ app, key, waitedMs, holder }) => log.write({ ts: new Date().toISOString(), session, client, ev: "app_lock_wait", app, key, ms: waitedMs, holder }),
+  });
+  const router = createRouter({ ocu, obu, host, appLocks });
   const janitor = createTabJanitor({
     request: (method, params, timeoutMs) => router.request(method, params, timeoutMs),
     busy: () => trace !== null,
@@ -65,7 +82,7 @@ export function runServer() {
       } catch (error) { throw janitor.explain(method, params, error); }
     },
   };
-  const sweeper = setInterval(() => void janitor.sweep().catch(() => {}), 60_000);
+  const sweeper = setInterval(() => void janitor.sweep().catch(() => {}), 30_000);
   sweeper.unref();
   const repl = new ReplHost({ native: tracedRouter(watched, () => trace) });
 
@@ -74,7 +91,7 @@ export function runServer() {
     return text([
       `cua ${VERSION} (pid ${process.pid})`,
       await line("apps", async () => `Open Computer Use, ${await ocu.status()}`),
-      await line("tabs", async () => { const info = await obu.request("getInfo", {}, 3000); return `${info?.name ?? "browser"} ${info?.version ?? ""} via ${obu.socketPath}`; }),
+      await line("tabs", async () => { const info = await obu.request("getInfo", {}, 3000); return `${info?.name ?? "browser"} ${info?.version ?? ""} via ${obu.socketPath}${await braveSilentDebuggerNote()}`; }),
       `presence: ${await presence()}`,
     ].join("\n"));
   }
@@ -82,9 +99,11 @@ export function runServer() {
   async function call(params) {
     const started = Date.now(), t0 = performance.now();
     trace = createCallTrace();
+    appLocks.setBusy(true);
     let result;
     try { result = await dispatch(params); }
     catch (error) { result = errorResult(error?.message ?? error); }
+    finally { appLocks.setBusy(false); appLocks.cancelWaiters("cua call ended"); }
     log.write(callEntry({ tool: params?.name, session, client, started, ms: performance.now() - t0, result, trace }));
     trace = null;
     return result;
@@ -120,11 +139,14 @@ export function runServer() {
   });
 
   let closing;
-  const shutdown = () => closing ??= Promise.resolve(clearInterval(sweeper)).then(() => repl.close())
-    .then(() => host.close())
-    .then(() => obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : null)
-    .then(() => ocu.close())
-    .finally(() => { log.flush(); obu.close(); });
+  const shutdown = () => closing ??= Promise.resolve(clearInterval(sweeper))
+    .then(() => Promise.allSettled([
+      obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : Promise.resolve(),
+      repl.close().catch(() => {}),
+      host.close().catch(() => {}),
+    ]))
+    .then(() => ocu.close().catch(() => {}))
+    .finally(() => { appLocks.releaseAll(); log.flush(); obu.close(); });
   const exit = () => void shutdown().finally(() => process.exit(0));
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, exit);
   process.stdin.on("end", () => void queue.finally(exit));

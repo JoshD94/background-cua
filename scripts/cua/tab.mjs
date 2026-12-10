@@ -19,7 +19,7 @@ function shortHref(href, pageUrl) {
 const BOT_TITLE = /^(just a moment|attention required|verify you are human|are you a robot|security check|checking your browser|pardon our interruption|one more step|access denied)\b/i;
 const BOT_TEXT = /\b(verify you are human|checking if the site connection is secure|checking your browser before|enable javascript and cookies to continue|press (and|&) hold)\b/i;
 export const isBotWall = snap => BOT_TITLE.test(String(snap?.title ?? "").trim()) || (String(snap?.text ?? "").length < 3000 && BOT_TEXT.test(String(snap?.text ?? "")));
-const botNote = tabId => `(bot check page: do not retry or work around it; hand it to the user with cua.finalize({ keep: [${tabId}] }) and say so)`;
+const botNote = tabId => `(bot check page: do not retry or work around it; hand it to the user with cua.finalize({ keep: [{ tabId: ${tabId}, status: "deliverable" }] }) and say so)`;
 
 const FENCE = "untrusted-page-text";
 const unfence = text => String(text).replace(/<\/?untrusted-page-text>/gi, "");

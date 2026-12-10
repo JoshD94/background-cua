@@ -111,6 +111,7 @@ final class AgentDisplay: @unchecked Sendable {
         let pid: pid_t
         let element: AXUIElement
         let originalPosition: CGPoint
+        var owners: Set<UUID>
     }
 
     private let lock = NSLock()
@@ -120,7 +121,7 @@ final class AgentDisplay: @unchecked Sendable {
     private var parked: [CGWindowID: ParkedWindow] = [:]
     private var exitHookInstalled = false
     private var destroyGeneration = 0
-    private var unhiddenApps: Set<pid_t> = []
+    private var unhiddenApps: [pid_t: Set<UUID>] = [:]
     private var createdAt: TimeInterval = 0
     private var guardTimer: DispatchSourceTimer?
     private let guardQueue = DispatchQueue(label: "ocu.agent-display.guard", qos: .userInteractive)
@@ -142,10 +143,10 @@ final class AgentDisplay: @unchecked Sendable {
         return TimingLog.now() - lastActivity
     }
 
-    func noteUnhidden(pid: pid_t) {
+    func noteUnhidden(pid: pid_t, owner: UUID = SessionContext.current) {
         lock.lock()
         defer { lock.unlock() }
-        unhiddenApps.insert(pid)
+        unhiddenApps[pid, default: []].insert(owner)
     }
 
     var isSupported: Bool {
@@ -169,7 +170,7 @@ final class AgentDisplay: @unchecked Sendable {
     }
 
     @discardableResult
-    func park(windowID: CGWindowID, pid: pid_t, window: AXUIElement) throws -> CGRect {
+    func park(windowID: CGWindowID, pid: pid_t, window: AXUIElement, owner: UUID = SessionContext.current) throws -> CGRect {
         lock.lock()
         defer { lock.unlock() }
 
@@ -177,6 +178,10 @@ final class AgentDisplay: @unchecked Sendable {
         noteActivity()
         let bounds = try ensureDisplay()
         if parked[windowID] != nil {
+            parked[windowID]?.owners.insert(owner)
+            if unhiddenApps[pid] != nil {
+                unhiddenApps[pid]?.insert(owner)
+            }
             return bounds
         }
 
@@ -187,7 +192,7 @@ final class AgentDisplay: @unchecked Sendable {
         let target = agentDisplayPlacement(windowSize: size, displayBounds: bounds)
         let start = TimingLog.now()
         try setAXPosition(window, target)
-        parked[windowID] = ParkedWindow(pid: pid, element: window, originalPosition: position)
+        parked[windowID] = ParkedWindow(pid: pid, element: window, originalPosition: position, owners: [owner])
         installExitHookIfNeeded()
         waitForWindow(windowID, toLandOn: displaySpaceIDs, or: bounds)
         TimingLog.log("agent_display.park", since: start)
@@ -229,15 +234,24 @@ final class AgentDisplay: @unchecked Sendable {
             && abs(frame.minY - originalPosition.y) < tolerance
     }
 
-    func restore(windowID: CGWindowID, lingering: Bool = false) throws {
+    func restore(windowID: CGWindowID, owner: UUID? = nil, lingering: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard let entry = parked[windowID] else {
+        guard var entry = parked[windowID] else {
             return
+        }
+        if let owner {
+            entry.owners.remove(owner)
+            unhiddenApps[entry.pid]?.remove(owner)
+            if !entry.owners.isEmpty {
+                parked[windowID] = entry
+                return
+            }
         }
         let destroyDisplayIfIdle = { self.destroyDisplayIfIdle(lingering: lingering) }
         let start = TimingLog.now()
-        if unhiddenApps.remove(entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
+        let hasOtherParkedForPid = parked.contains { $0.key != windowID && $0.value.pid == entry.pid }
+        if !hasOtherParkedForPid, unhiddenApps.removeValue(forKey: entry.pid) != nil, let app = NSRunningApplication(processIdentifier: entry.pid) {
             _ = app.hide()
             _ = waitUntil(timeout: 0.5) { app.isHidden }
         }
@@ -274,25 +288,28 @@ final class AgentDisplay: @unchecked Sendable {
         destroyDisplayIfIdle()
     }
 
-    func restoreAll(reason: String = "session_end") {
+    func restoreAll(owner: UUID? = nil, reason: String = "session_end") {
         lock.lock()
         detachReason = reason
-        let windowIDs = Array(parked.keys)
+        let windowIDs = parked.compactMap { entry -> CGWindowID? in
+            if let owner, !entry.value.owners.contains(owner) { return nil }
+            return entry.key
+        }
         lock.unlock()
         for windowID in windowIDs {
-            try? restore(windowID: windowID)
+            try? restore(windowID: windowID, owner: owner)
         }
         lock.lock()
         defer { lock.unlock() }
         destroyDisplayIfIdle()
     }
 
-    func restoreAll(pid: pid_t) throws {
+    func restoreAll(pid: pid_t, owner: UUID? = nil) throws {
         let windowIDs = parkedWindowIDs(pid: pid)
         var firstError: Error?
         for windowID in windowIDs {
             do {
-                try restore(windowID: windowID, lingering: true)
+                try restore(windowID: windowID, owner: owner, lingering: true)
             } catch {
                 firstError = firstError ?? error
             }
@@ -546,7 +563,7 @@ final class AgentDisplay: @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async {
             self.lock.lock()
             let entries = Array(self.parked.values)
-            let hidden = self.unhiddenApps
+            let hidden = Array(self.unhiddenApps.keys)
             self.parked.removeAll()
             self.unhiddenApps.removeAll()
             self.stopGuard()

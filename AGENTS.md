@@ -16,7 +16,7 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
     `tree-diff.mjs`, `util.mjs`, `cua-docs.mjs` (every token the model sees at session start).
   - `backends.mjs`: Open Computer Use child (`OpenComputerUse mcp`), Open Browser Use host socket, agent-secrets.
   - `calllog.mjs` + `cua-report.mjs`: one JSONL line per call (method that threw, time per method, error source from
-    `errors.mjs`); `janitor.mjs` closes agent tabs unused for 10 min.
+    `errors.mjs`); `janitor.mjs` closes agent tabs unused for 5 min; `app-lock.mjs` serializes concurrent native app sessions with a cross-process per-app FIFO lock.
   - `remote-relay.mjs`: Yoga's `cua-mcp` (stdio over ssh); a dropped link is reopened on the next call instead of
     leaving the MCP server disconnected for the rest of the Claude session.
   - `host-ops.mjs`: credential fills with guards and tab recording, on the host side of the REPL.

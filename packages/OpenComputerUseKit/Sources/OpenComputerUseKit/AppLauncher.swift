@@ -12,6 +12,7 @@ enum AppLauncher {
     struct Launched {
         let pid: pid_t
         let name: String
+        var owners: Set<UUID>
     }
 
     struct OpenedWindow {
@@ -19,6 +20,7 @@ enum AppLauncher {
         let name: String
         let element: AXUIElement
         let hidApp: Bool
+        let owner: UUID
     }
 
     private static let lock = NSLock()
@@ -78,8 +80,14 @@ enum AppLauncher {
             throw ComputerUseError.stateUnavailable("\(fallbackName) could not be opened.")
         }
         let name = app.localizedName ?? fallbackName
+        let owner = SessionContext.current
         lock.lock()
-        launched[app.processIdentifier] = Launched(pid: app.processIdentifier, name: name)
+        if var existing = launched[app.processIdentifier] {
+            existing.owners.insert(owner)
+            launched[app.processIdentifier] = existing
+        } else {
+            launched[app.processIdentifier] = Launched(pid: app.processIdentifier, name: name, owners: [owner])
+        }
         lock.unlock()
 
         var finishedAt: Date?
@@ -168,9 +176,10 @@ enum AppLauncher {
             if hid { unhideFresh(app.pid) }
             return nil
         }
+        let owner = SessionContext.current
         lock.lock()
         let ours = launched[app.pid] != nil
-        if !ours { opened.append(OpenedWindow(pid: app.pid, name: app.name, element: window, hidApp: hid)) }
+        if !ours { opened.append(OpenedWindow(pid: app.pid, name: app.name, element: window, hidApp: hid, owner: owner)) }
         lock.unlock()
         note(ours ? "\(app.name) had no window; opened one in the background." : "\(app.name) had no window; opened one in the background (cua.finalize() closes it).")
         return window
@@ -227,12 +236,37 @@ enum AppLauncher {
         return (try? event.sendEvent(options: [.noReply, .dontExecute], timeout: 2)) != nil
     }
 
-    static func release() -> String {
+    static func noteUse(pid: pid_t, owner: UUID = SessionContext.current) {
         lock.lock()
-        let windows = opened
-        let apps = Array(launched.values)
-        opened.removeAll()
-        launched.removeAll()
+        if var existing = launched[pid] {
+            existing.owners.insert(owner)
+            launched[pid] = existing
+        }
+        lock.unlock()
+    }
+
+    static func release(owner: UUID? = nil) -> String {
+        lock.lock()
+        let windows: [OpenedWindow]
+        var apps: [Launched] = []
+        if let owner {
+            windows = opened.filter { $0.owner == owner }
+            opened.removeAll { $0.owner == owner }
+            for (pid, var entry) in launched {
+                guard entry.owners.remove(owner) != nil else { continue }
+                if entry.owners.isEmpty {
+                    launched.removeValue(forKey: pid)
+                    apps.append(entry)
+                } else {
+                    launched[pid] = entry
+                }
+            }
+        } else {
+            windows = opened
+            apps = Array(launched.values)
+            opened.removeAll()
+            launched.removeAll()
+        }
         lock.unlock()
 
         var done: [String] = []
@@ -243,7 +277,7 @@ enum AppLauncher {
         }
         for app in apps {
             guard let running = NSRunningApplication(processIdentifier: app.pid), !running.isTerminated else { continue }
-            try? AgentDisplay.shared.restoreAll(pid: app.pid)
+            try? AgentDisplay.shared.restoreAll(pid: app.pid, owner: owner)
             if isFront(app.pid) || hasWindowOnUserScreen(pid: app.pid) {
                 done.append("left \(app.name) running (the user is using it)")
                 continue

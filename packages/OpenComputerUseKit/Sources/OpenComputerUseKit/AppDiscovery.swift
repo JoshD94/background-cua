@@ -161,6 +161,7 @@ enum AppDiscovery {
         }
 
         if let match = resolvedRunningApp(in: running, matching: normalizedQuery) {
+            AppLauncher.noteUse(pid: match.pid)
             return match
         }
 

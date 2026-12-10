@@ -46,7 +46,9 @@ public final class ComputerUseToolDispatcher {
 
     public func callTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
         AgentDisplay.shared.noteActivity()
-        return try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
+        return try SessionContext.withSession(service.sessionID) {
+            try autoreleasepool { try dispatchTool(name: name, arguments: arguments) }
+        }
     }
 
     static let inputTools: Set<String> = [
@@ -94,8 +96,9 @@ public final class ComputerUseToolDispatcher {
         case "list_apps":
             return service.listApps()
         case "release_apps":
-            WindowOcclusionKeepAlive.shared.releaseAll()
-            let done = AppLauncher.release()
+            WindowOcclusionKeepAlive.shared.releaseAll(owner: service.sessionID)
+            AgentDisplay.shared.restoreAll(owner: service.sessionID, reason: "release_apps")
+            let done = AppLauncher.release(owner: service.sessionID)
             return ToolCallResult.text(done.isEmpty ? "nothing to release" : done)
         case "element_facts":
             return try service.elementFacts(app: requireString("app", in: arguments), elementIndex: requireElementIndex(in: arguments))

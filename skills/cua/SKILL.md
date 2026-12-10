@@ -20,10 +20,10 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
    `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
 5. Clean up (hard rule): `await cua.finalize()` the moment a tab's work is done, not at session end; it closes every
-   tab you spawned (`{ keep: [id] }` keeps it in the collapsed agent group, which he can't see; when he asks to see or
-   use a tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` moves it to the expanded green "✅ Open Browser Use"
-   group without switching his tab; say so, close it later). It also quits apps cua opened and
-   closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
+   tab you spawned (`{ keep: [id] }` keeps it in the collapsed "ADE" group, which he can't see; when he asks to see or
+   use a tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside the single "ADE" group and expands
+   "ADE" without switching his tab; say so, close it later). It also quits apps cua opened, releases per-app native
+   locks, and closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
 
 ## Cheap and fast
 
@@ -96,5 +96,7 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - "element N no longer has the identity…": state changed; read again. Long batches: `timeout_ms` (max 300000);
   a timeout stops the call and keeps your bindings (only a busy loop resets the session). `tab.waitFor` shortens itself
   to fit the call.
-- Agent tabs unused for 10 min close by themselves (handed-off tabs stay); a tab held by a finished session is taken
+- Concurrent agents targeting the same native app (e.g. WhatsApp) queue automatically on a per-app lock and wait cleanly
+  for their turn; call `await cua.finalize()` when done so waiting agents proceed right away (idle locks also yield after 10 s).
+- Agent tabs unused for 5 min close by themselves (deliverable tabs stay); disconnected sessions close their agent tabs within seconds. A tab held by a finished session is taken
   over by `cua.getTab`, one held by a running agent is not.
