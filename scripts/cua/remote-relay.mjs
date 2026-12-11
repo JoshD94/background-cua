@@ -10,6 +10,14 @@ if (!command) {
 const send = message => process.stdout.write(`${JSON.stringify(message)}\n`);
 const DROPPED = "The link to the Mac dropped during this call. cua reconnects on the next call with a fresh session, so earlier "
   + "bindings (tabs, apps, variables) are gone. Check whether this call's action happened before repeating it.";
+const parseEnvInt = (value, fallback, min) => {
+  if (value === undefined || value === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
+};
+const CONNECT_TIMEOUT_MS = parseEnvInt(process.env.CUA_RELAY_CONNECT_TIMEOUT_MS, 15_000, 100);
+const RETRY_LIMIT = parseEnvInt(process.env.CUA_RELAY_RETRIES, 1, 0);
+const RETRY_DELAY_MS = parseEnvInt(process.env.CUA_RELAY_RETRY_DELAY_MS, 400, 0);
 
 let child = null;
 let ready = false;
@@ -67,18 +75,37 @@ function spawnChild() {
   return { proc, exited, request };
 }
 
-async function reconnect() {
+async function connectOnce(replayInitialized) {
   const { proc, exited, request } = spawnChild();
   child = proc;
-  const answer = await Promise.race([request(initialize), exited.then(() => ({ error: { message: "closed" } }))]);
+  let timer;
+  const timedOut = new Promise(resolve => {
+    timer = setTimeout(() => resolve({ error: { message: `connect timed out after ${CONNECT_TIMEOUT_MS} ms` } }), CONNECT_TIMEOUT_MS);
+  });
+  const answer = await Promise.race([request(initialize), exited.then(() => ({ error: { message: "closed" } })), timedOut]);
+  clearTimeout(timer);
   if (answer.error || child !== proc) {
     if (child === proc) child = null;
     proc.kill();
+    setTimeout(() => proc.kill("SIGKILL"), 500).unref();
     throw new Error(`cua could not reach the Mac (${stderrTail.trim().split("\n").pop() || answer.error.message}). `
       + "The next call tries again.");
   }
-  if (initialized) proc.stdin.write(`${JSON.stringify(initialized)}\n`);
+  if (replayInitialized && initialized) proc.stdin.write(`${JSON.stringify(initialized)}\n`);
   ready = true;
+  return answer;
+}
+
+async function reconnect(replayInitialized = true) {
+  let lastError;
+  for (let attempt = 0; attempt <= RETRY_LIMIT; attempt++) {
+    try { return await connectOnce(replayInitialized); }
+    catch (error) {
+      lastError = error;
+      if (attempt < RETRY_LIMIT && RETRY_DELAY_MS > 0) await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+    }
+  }
+  throw lastError;
 }
 
 function forward(message) {
@@ -96,7 +123,7 @@ async function drain() {
         continue;
       }
       try {
-        starting ??= reconnect().finally(() => { starting = null; });
+        starting ??= reconnect(true).finally(() => { starting = null; });
         await starting;
       } catch (error) {
         queue.shift();
@@ -114,10 +141,12 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   try { message = JSON.parse(line); } catch { return; }
   if (message.method === "initialize" && !initialize) {
     initialize = message;
-    const { proc } = spawnChild();
-    child = proc;
-    ready = true;
-    forward(message);
+    const init = reconnect(false);
+    starting = init.finally(() => { starting = null; });
+    draining = draining.then(() => init.then(
+      answer => send({ ...answer, id: message.id }),
+      error => fail(message.id, message.method, error.message),
+    )).then(drain);
     return;
   }
   if (message.method === "notifications/initialized") initialized = message;

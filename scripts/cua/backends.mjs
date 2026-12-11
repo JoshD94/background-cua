@@ -131,11 +131,20 @@ export function socketCandidates(env = process.env) {
   return socks;
 }
 
+const IDEMPOTENT_OBU_METHODS = new Set(["getInfo", "getTabs", "getUserTabs", "tabStatus", "attach", "detach"]);
+const IDEMPOTENT_QUIET_ACTIONS = new Set(["snapshot", "find", "read"]);
+
+export function isIdempotentObu(method, params) {
+  if (IDEMPOTENT_OBU_METHODS.has(method)) return true;
+  return method === "quietAction" && IDEMPOTENT_QUIET_ACTIONS.has(params?.action);
+}
+
 export class ObuBackend {
-  constructor({ sessionId = `cua-${process.pid}`, env = process.env } = {}) {
+  constructor({ sessionId = `cua-${process.pid}`, env = process.env, retryDelayMs = 150 } = {}) {
     this.env = env;
     this.sessionId = sessionId;
     this.turnId = `turn-${Date.now()}`;
+    this.retryDelayMs = retryDelayMs;
     this.socket = null;
     this.socketPath = null;
     this.buffer = Buffer.alloc(0);
@@ -164,9 +173,19 @@ export class ObuBackend {
   #open(socketPath) {
     return new Promise((resolve, reject) => {
       const socket = createConnection(socketPath);
+      let connected = false;
       const timer = setTimeout(() => { socket.destroy(); reject(new Error("connect timeout")); }, 800);
-      socket.once("connect", () => { clearTimeout(timer); this.socket = socket; this.socketPath = socketPath; resolve(socket); });
-      socket.once("error", error => { clearTimeout(timer); reject(error); });
+      socket.once("connect", () => {
+        connected = true;
+        clearTimeout(timer);
+        this.socket = socket;
+        this.socketPath = socketPath;
+        resolve(socket);
+      });
+      socket.on("error", error => {
+        clearTimeout(timer);
+        if (!connected) reject(error);
+      });
       socket.on("data", chunk => this.#onData(chunk));
       socket.on("close", () => {
         if (this.socket === socket) this.socket = null;
@@ -197,7 +216,7 @@ export class ObuBackend {
     }
   }
 
-  async request(method, params = {}, timeoutMs = 15_000) {
+  async #send(method, params, timeoutMs) {
     const socket = await this.#connect();
     const id = String(this.nextId++);
     const payload = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params: { session_id: this.sessionId, turn_id: this.turnId, ...params } }), "utf8");
@@ -208,6 +227,15 @@ export class ObuBackend {
       this.pending.set(id, { resolve, reject, timer });
       socket.write(Buffer.concat([header, payload]));
     });
+  }
+
+  async request(method, params = {}, timeoutMs = 15_000) {
+    try { return await this.#send(method, params, timeoutMs); }
+    catch (error) {
+      if (error?.message !== "Browser bridge socket closed" || !isIdempotentObu(method, params)) throw error;
+      if (this.retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, this.retryDelayMs));
+      return this.#send(method, params, timeoutMs);
+    }
   }
 
   close() { this.socket?.end(); this.socket = null; }

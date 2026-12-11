@@ -477,3 +477,67 @@ test("goto onto a download URL saves the file instead of hanging on a save dialo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("snapshot and read recover from transient frame-not-ready, error pages, frozen quietAction timeouts, and Illegal invocation fills", async () => {
+  const batches = [];
+  const clicks = [];
+  const attached = new Set();
+  let snapshotMode = "not-ready";
+  let notReadyLeft = 2;
+  let timeoutLeft = 1;
+  let readMode = "error-page";
+  const page = {
+    url: "https://site.test/app",
+    title: "App",
+    visibility: "hidden",
+    hasFocus: false,
+    readyState: "complete",
+    text: "Ready content",
+    elements: [{ index: 0, tag: "div", role: "textbox", label: "Prompt", visible: true }],
+  };
+  async function rpc(method, params = {}) {
+    const [, name] = method.split(/:(.*)/s);
+    if (name === "createTab") return { id: 77, url: page.url, title: page.title, active: false, loaded: true, status: "complete" };
+    if (name === "tabStatus") return { id: 77, url: page.url, title: page.title, active: false, status: "complete" };
+    if (name === "attach") { attached.add(params.tabId); return {}; }
+    if (name === "detach") { attached.delete(params.tabId); return {}; }
+    if (name === "executeCdp") return {};
+    if (name === "cdpBatch") { batches.push(params.commands); return { count: params.commands.length }; }
+    if (name === "quietAction") {
+      if (params.action === "snapshot") {
+        if (snapshotMode === "not-ready" && notReadyLeft-- > 0) throw new Error(notReadyLeft === 1 ? "Frame with ID 0 is not ready" : 'Cannot access contents of url "about:blank". Extension manifest must request permission to access this host.');
+        if (snapshotMode === "timeout" && timeoutLeft-- > 0) throw new Error("Browser bridge quietAction timed out after 12000 ms");
+        return page;
+      }
+      if (params.action === "read") {
+        if (readMode === "error-page") throw new Error("Frame with ID 0 is showing error page");
+        return { text: "Recovered body text" };
+      }
+      if (params.action === "fill") throw new Error("Illegal invocation");
+      if (params.action === "click") { clicks.push(params.selector); return { clicked: page.elements[0] }; }
+    }
+    return {};
+  }
+  let output = [];
+  const run = { echoed: new Set(), write: t => output.push(t), emitImage: () => {} };
+  const { api, beginCall, endCall } = createCua({ rpc, output: () => run, budget: () => 30_000 });
+  beginCall();
+  const tab = await api.open("https://site.test/app");
+  assert.equal(notReadyLeft, -1);
+  assert.match(output.join("\n"), /Prompt/);
+
+  const errText = await tab.read({ emit: false });
+  assert.match(errText, /browser error page/);
+
+  snapshotMode = "timeout";
+  await tab.getAXState({ full: true });
+  assert.equal(timeoutLeft, -1);
+  assert.ok(attached.has(77));
+
+  await tab.fill(0, "hello custom textbox");
+  assert.deepEqual(clicks, [0]);
+  const inserted = batches.flat().filter(c => c.method === "Input.insertText").map(c => c.params.text);
+  assert.deepEqual(inserted, ["hello custom textbox"]);
+  await endCall();
+  assert.equal(attached.size, 0);
+});

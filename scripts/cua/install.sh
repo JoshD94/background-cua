@@ -38,9 +38,8 @@ SH
     chmod 755 "$bin/cua-report"
     cat > "$bin/cua-mcp" <<SH
 #!/bin/sh
-mkdir -p "\$HOME/.ssh/cm"
-set -- ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 \\
-  -o ControlMaster=auto -o ControlPath="\$HOME/.ssh/cm/cua-%C" -o ControlPersist=30m \\
+set -- ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 \\
+  -o ServerAliveCountMax=2 -o ControlMaster=no -o ControlPath=none \\
   $host CUA_CLIENT=yoga .local/bin/cua-mcp
 [ -x "$node_bin" ] && exec "$node_bin" "$report/remote-relay.mjs" "\$@"
 exec "\$@"
