@@ -64,6 +64,11 @@ function resizeJpeg(bytes, maxEdge) {
 const CLOSED = /is not part of browser session|No tab with id/;
 const closedTab = (error, tabId) => CLOSED.test(String(error?.message)) ? new Error(`Tab ${tabId} is closed or no longer in this cua session (agent tabs close when their session ends); cua.listTabs() shows open tabs, cua.open(url) starts a new one`) : error;
 const UNATTACHED = /Debugger unattached|not attached|Detached while handling/i;
+const FRAME_TRANSIENT = /Frame with ID \d+ is not ready|Cannot access contents of url "about:blank"/i;
+const ERROR_PAGE = /error page/i;
+const QUIET_TIMEOUT = /Browser bridge quietAction timed out/i;
+const ILLEGAL_INVOCATION = /Illegal invocation/i;
+const TRANSIENT_DELAYS = [150, 300, 500, 700];
 
 function pageError(details) {
   const text = String(details.exception?.description ?? details.text ?? "page script failed").split("\n")[0];
@@ -149,14 +154,31 @@ export function createTabs(ctx) {
     const status = () => ctx.obu("tabStatus", { tabId }, 5000).catch(() => null);
     const quiet = (action, selector, value, extra = {}) => onTab("quietAction", { tabId, action, selector, value, ...extra }, 12_000);
     const known = { url: info.url ?? "", title: info.title ?? "" };
+    async function retryTransient(fn) {
+      for (let attempt = 0; ; attempt++) {
+        try { return await fn(); }
+        catch (error) {
+          if (!FRAME_TRANSIENT.test(String(error?.message)) || attempt >= TRANSIENT_DELAYS.length) throw error;
+          if ((ctx.budget?.() ?? Infinity) <= TRANSIENT_DELAYS[attempt] + 1000) throw error;
+          await sleep(TRANSIENT_DELAYS[attempt]);
+        }
+      }
+    }
     async function snapshot(limit = 300, textLimit) {
+      const run = () => quiet("snapshot", null, null, { limit, ...(textLimit !== undefined ? { textLimit } : {}) });
       try {
-        const snap = await quiet("snapshot", null, null, { limit, ...(textLimit !== undefined ? { textLimit } : {}) });
+        let snap;
+        try { snap = await retryTransient(run); }
+        catch (error) {
+          if (!QUIET_TIMEOUT.test(String(error?.message)) || (ctx.budget?.() ?? Infinity) <= 14_000) throw error;
+          await attach(tabId).catch(() => {});
+          snap = await retryTransient(run);
+        }
         if (snap?.url) Object.assign(known, { url: snap.url, title: snap.title ?? "" });
         return snap;
       }
       catch (error) {
-        if (!/error page/i.test(String(error?.message))) throw error;
+        if (!ERROR_PAGE.test(String(error?.message))) throw error;
         const st = await status();
         return { url: st?.url ?? info.url ?? "", title: st?.title ?? "", visibility: "hidden", readyState: "complete", elements: [], text: "(browser error page: the site did not load)" };
       }
@@ -178,7 +200,18 @@ export function createTabs(ctx) {
       if (action === "fill" && element.tag === "select") action = "select";
       ctx.dirty.add(binding);
       if (action !== "fill") settleNext = true;
-      const result = await quiet(action, element.index, value);
+      let result;
+      try { result = await quiet(action, element.index, value); }
+      catch (error) {
+        if (action !== "fill" || !ILLEGAL_INVOCATION.test(String(error?.message))) throw error;
+        settleNext = true;
+        await withDebugger(tabId, async () => {
+          await quiet("click", element.index, null);
+          await press("cmd+a");
+          await (value ? type(value, { insert: true }) : press("Backspace"));
+        });
+        return "ok";
+      }
       return result?.clicked || result?.filled || result?.selected || result?.checked ? "ok" : result;
     }
     async function settled(options = {}) {
@@ -449,12 +482,19 @@ export function createTabs(ctx) {
       async read(selector = null, options = {}) {
         if (isObject(selector)) { options = selector; selector = null; }
         const limit = options.limit ?? 6000, from = options.from ?? 0;
+        async function readRaw(sel) {
+          try { return await retryTransient(() => quiet("read", sel, null)); }
+          catch (error) {
+            if (!ERROR_PAGE.test(String(error?.message))) throw error;
+            return { text: "(browser error page: the site did not load)" };
+          }
+        }
         let result = null, main = false;
         if (selector == null) {
-          result = await quiet("read", "main, [role=main], article", null).catch(() => null);
+          result = await readRaw("main, [role=main], article").catch(() => null);
           main = String(result?.text ?? "").trim().length >= 200;
-          if (!main) result = await quiet("read", null, null);
-        } else result = await quiet("read", selector, null);
+          if (!main) result = await readRaw(null);
+        } else result = await readRaw(selector);
         const text = compactText(result?.text ?? "");
         const slice = text.slice(from, from + limit);
         const rest = text.length - from - slice.length;

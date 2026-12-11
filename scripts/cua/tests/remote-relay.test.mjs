@@ -57,3 +57,47 @@ test("relay answers a call cut off by a dropped link, then reconnects on the nex
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("relay retries transient connect failure and aborts hung handshakes", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-relay-retry-"));
+  const failOnce = path.join(dir, "fail-once");
+  const hangOnce = path.join(dir, "hang-once");
+  const pidFile = path.join(dir, "pid");
+  writeFileSync(failOnce, "");
+  const server = `if [ -e '${failOnce}' ]; then rm -f '${failOnce}'; echo 'ssh: connect to host mac port 22: Connection timed out' >&2; exit 255; fi; if [ -e '${hangOnce}' ]; then rm -f '${hangOnce}'; exec sleep 30; fi; echo $$ > '${pidFile}'; exec '${process.execPath}' '${path.join(here, "../cua-mcp.mjs")}'`;
+  const relay = spawn(process.execPath, [path.join(here, "../remote-relay.mjs"), "sh", "-c", server], {
+    env: {
+      ...process.env,
+      CUA_OCU_COMMAND: process.execPath,
+      CUA_OCU_ARGS: path.join(here, "fake-ocu.mjs"),
+      OPEN_BROWSER_USE_SOCKET_DIR: "/nonexistent",
+      CUA_LOG_DIR: dir,
+      CUA_RELAY_CONNECT_TIMEOUT_MS: "400",
+      CUA_RELAY_RETRIES: "1",
+      CUA_RELAY_RETRY_DELAY_MS: "50",
+    },
+    stdio: ["pipe", "pipe", "ignore"] });
+  const pending = new Map(); let next = 1;
+  readline.createInterface({ input: relay.stdout }).on("line", l => { const m = JSON.parse(l); pending.get(m.id)?.(m); });
+  const rpc = (method, params = {}) => new Promise(r => { const id = next++; pending.set(id, r); relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); });
+  const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).result;
+  const text = r => r.content.map(c => c.text).join("\n");
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18" });
+    assert.equal(init.result.serverInfo.name, "cua");
+    relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+    process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+    await new Promise(res => setTimeout(res, 150));
+    writeFileSync(hangOnce, "");
+    const t0 = Date.now();
+    const r = await call("cua", { code: "return 99" });
+    assert.equal(r.isError, false);
+    assert.equal(text(r), "99");
+    assert.ok(Date.now() - t0 < 5000);
+  } finally {
+    relay.stdin.end();
+    await new Promise(r => relay.once("exit", r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
