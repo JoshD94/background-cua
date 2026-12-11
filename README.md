@@ -1,5 +1,8 @@
 # background-cua
 
+Lets an AI agent use the apps and browser tabs on your Mac in the background while you keep working:
+it never steals your mouse, keyboard or screen.
+
 Background computer use on one Mac: the `cua` MCP server plus the signed Open Computer Use app it drives.
 Native apps go through accessibility and Brave tabs through the background-cua-browser extension; nothing
 takes focus, raises a window, moves the pointer or switches the user's tabs.
