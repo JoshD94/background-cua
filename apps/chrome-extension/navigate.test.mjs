@@ -50,6 +50,7 @@ test("createTab with url waits for the page to finish loading", async () => {
   const { chrome, listeners } = fakeChrome({ loadMs: 40 });
   const context = load(chrome);
   const backend = new context.BrowserBackend();
+  const listenersBefore = listeners.size;
   backend.requireSession = async () => ({ sessionId: "s" });
   backend.ensureSessionGroup = async () => {};
   backend.setSessionActiveTab = async () => {};
@@ -57,7 +58,7 @@ test("createTab with url waits for the page to finish loading", async () => {
   assert.equal(tab.loaded, true);
   assert.equal(tab.status, "complete");
   assert.equal(tab.url, "https://example.com/");
-  assert.equal(listeners.size, 0);
+  assert.equal(listeners.size, listenersBefore);
 });
 
 test("navigate waits for the new page, not the old complete status", async () => {

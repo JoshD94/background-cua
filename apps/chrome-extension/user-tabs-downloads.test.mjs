@@ -198,6 +198,7 @@ test("cdpBatch sends input events in order to an attached session tab only", asy
   ];
   await assert.rejects(b.cdpBatch(call("cua-1", { tabId: tab.id, commands })), /Debugger unattached/);
   await b.attach(call("cua-1", { tabId: tab.id }));
+  state.sent.length = 0;
   const result = await b.cdpBatch(call("cua-1", { tabId: tab.id, commands }));
   assert.equal(result.count, 2);
   assert.deepEqual(state.sent.map((s) => s.params.type), ["keyDown", "keyUp"]);

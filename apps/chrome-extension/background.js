@@ -1,8 +1,11 @@
 const NATIVE_HOST_NAME = "com.ifuryst.open_browser_use.extension";
 const NATIVE_HOST_STATUS_KEY = "OPEN_BROWSER_USE_NATIVE_HOST_STATUS";
 const SESSION_STATE_KEY = "OPEN_BROWSER_USE_SESSION_STATE";
+const USER_ACTIVE_TABS_KEY = "OPEN_BROWSER_USE_USER_ACTIVE_TABS";
 const RECONNECT_ALARM_NAME = "open-browser-use-native-reconnect";
 const QUIET_FROZEN_AFTER_MS = 800;
+const DIALOG_DISARM_TIMEOUT_MS = 1_200;
+const TAB_CLOSE_TIMEOUT_MS = 2_000;
 const HEARTBEAT_ALARM_NAME = "open-browser-use-heartbeat";
 const DEFAULT_CDP_TIMEOUT_MS = 10_000;
 const MAX_USER_TABS = 1000;
@@ -14,7 +17,7 @@ const LEGACY_GROUP_TITLES = new Set(["Task - OBU", "✅ Open Browser Use"]);
 const LEGACY_SESSION_GROUP_TITLE_PATTERN = /^(?:Open Browser Use [0-9a-f]{8}|.+ - OBU)$/i;
 const DISCONNECT_GRACE_MS = 2_000;
 const ORPHAN_SESSION_IDLE_MS = 120_000;
-const REFUSED_CDP_METHODS = new Set(["Page.bringToFront", "Target.activateTarget"]);
+const REFUSED_CDP_METHODS = new Set(["Page.bringToFront", "Target.activateTarget", "Browser.setWindowBounds"]);
 
 function isManagedGroupTitle(title) {
   return (
@@ -299,6 +302,8 @@ class BrowserBackend {
   constructor() {
     this.store = new SessionStore();
     this.attachedTabs = new Set();
+    this.callerAttachedTabs = new Set();
+    this.cdpDialogGuardedTabs = new Set();
     this.activeTabsBySession = new Map();
     this.agentUrls = new Map();
     this.blockedDownloads = new Map();
@@ -306,7 +311,10 @@ class BrowserBackend {
     this.connectedSessions = new Set();
     this.disconnectTimers = new Map();
     this.lastUserActiveTabByWindow = new Map();
+    this.userActiveLoaded = null;
     this.pendingCapturedPopups = new Set();
+    this.guardedAgentTabs = new Map();
+    this.closingAgentTabs = new Map();
     chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
       void this.guardDownload(item, suggest);
       return true;
@@ -314,6 +322,8 @@ class BrowserBackend {
     chrome.debugger.onDetach.addListener((source) => {
       if (typeof source.tabId === "number") {
         this.attachedTabs.delete(source.tabId);
+        this.callerAttachedTabs.delete(source.tabId);
+        this.cdpDialogGuardedTabs.delete(source.tabId);
       }
     });
     chrome.tabs?.onActivated?.addListener((activeInfo) => {
@@ -321,6 +331,9 @@ class BrowserBackend {
     });
     chrome.tabs?.onCreated?.addListener((tab) => {
       void this.handleTabCreated(tab).catch(() => {});
+    });
+    chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+      void this.handleTabUpdated(tabId, changeInfo).catch(() => {});
     });
     chrome.tabs?.onRemoved?.addListener((tabId, removeInfo) => {
       void this.handleTabRemoved(tabId, removeInfo).catch(() => {});
@@ -330,17 +343,290 @@ class BrowserBackend {
       .catch(() => {});
   }
 
-  async seedActiveTabs() {
+  acquireTabMark(mapName, tabId) {
+    this[mapName] ??= new Map();
+    const next = (this[mapName].get(tabId) ?? 0) + 1;
+    this[mapName].set(tabId, next);
+  }
+
+  releaseTabMark(mapName, tabId) {
+    const map = this[mapName];
+    if (!map) return;
+    const next = (map.get(tabId) ?? 0) - 1;
+    if (next <= 0) map.delete(tabId);
+    else map.set(tabId, next);
+  }
+
+  hasTabMark(mapName, tabId) {
+    return (this[mapName]?.get(tabId) ?? 0) > 0;
+  }
+
+  async loadStoredUserActiveTabs() {
+    if (!this.userActiveLoaded) {
+      this.userActiveLoaded = (async () => {
+        const area = chrome.storage?.session;
+        if (!area?.get) return;
+        const stored = await area.get(USER_ACTIVE_TABS_KEY).catch(() => ({}));
+        const map = stored?.[USER_ACTIVE_TABS_KEY];
+        if (!map || typeof map !== "object") return;
+        for (const [winKey, tabId] of Object.entries(map)) {
+          const windowId = Number(winKey);
+          if (Number.isInteger(windowId) && Number.isInteger(tabId) && !this.lastUserActiveTabByWindow.has(windowId)) {
+            this.lastUserActiveTabByWindow.set(windowId, tabId);
+          }
+        }
+      })();
+    }
+    await this.userActiveLoaded;
+  }
+
+  async persistUserActiveTabs() {
+    await this.loadStoredUserActiveTabs();
+    const area = chrome.storage?.session;
+    if (!area?.set) return;
+    const obj = {};
+    for (const [windowId, tabId] of this.lastUserActiveTabByWindow) {
+      obj[String(windowId)] = tabId;
+    }
+    await area.set({ [USER_ACTIVE_TABS_KEY]: obj }).catch(() => {});
+  }
+
+  async isAgentOrOrphanTab(tabId) {
+    if (!Number.isInteger(tabId)) return false;
+    await this.store.ready;
+    if (String(tabId) in (this.store.state.orphanAgentTabs ?? {})) return true;
+    const owner = await this.store.findSessionByTab(tabId);
+    return owner?.session.tabOrigins?.[String(tabId)] === "agent";
+  }
+
+  async rememberUserActiveTab(windowId) {
     if (!chrome.tabs?.query) return;
-    const activeTabs = await chrome.tabs.query({ active: true }).catch(() => []);
+    await this.loadStoredUserActiveTabs();
+    const filter = typeof windowId === "number" ? { active: true, windowId } : { active: true };
+    const activeTabs = await chrome.tabs.query(filter).catch(() => []);
+    let changed = false;
     for (const tab of activeTabs) {
       if (!hasTabId(tab) || typeof tab.windowId !== "number") continue;
-      if (this.lastUserActiveTabByWindow.has(tab.windowId)) continue;
-      const owner = await this.store.findSessionByTab(tab.id);
-      if (owner?.session.tabOrigins?.[String(tab.id)] !== "agent") {
-        this.lastUserActiveTabByWindow.set(tab.windowId, tab.id);
+      if (this.pendingCapturedPopups?.has(tab.id)) continue;
+      if (this.hasTabMark("guardedAgentTabs", tab.id) || this.hasTabMark("closingAgentTabs", tab.id)) continue;
+      if (!(await this.isAgentOrOrphanTab(tab.id))) {
+        if (this.lastUserActiveTabByWindow.get(tab.windowId) !== tab.id) {
+          this.lastUserActiveTabByWindow.set(tab.windowId, tab.id);
+          changed = true;
+        }
       }
     }
+    if (changed) await this.persistUserActiveTabs();
+  }
+
+  async seedActiveTabs() {
+    await this.loadStoredUserActiveTabs();
+    await this.rememberUserActiveTab();
+  }
+
+  async isManagedAgentTab(tabId) {
+    if (!Number.isInteger(tabId)) return false;
+    await this.store.ready;
+    if (this.store.isDeliverable(tabId)) return false;
+    return await this.isAgentOrOrphanTab(tabId);
+  }
+
+  async restoreUserTab(windowId, stolenTabId) {
+    if (typeof windowId !== "number") return;
+    await this.loadStoredUserActiveTabs();
+    const previous = this.lastUserActiveTabByWindow?.get(windowId);
+    let restored = false;
+    if (typeof previous === "number" && previous !== stolenTabId) {
+      restored = Boolean(await chrome.tabs.update(previous, { active: true }).catch(() => null));
+      if (!restored && this.lastUserActiveTabByWindow?.get(windowId) === previous) {
+        this.lastUserActiveTabByWindow.delete(windowId);
+        await this.persistUserActiveTabs();
+      }
+    }
+    if (!restored && chrome.tabs?.query) {
+      const windowTabs = (await chrome.tabs.query({ windowId }).catch(() => []))
+        .filter((t) => hasTabId(t) && t.id !== stolenTabId)
+        .sort(compareLastAccessed);
+      for (const candidate of windowTabs) {
+        if (this.hasTabMark("guardedAgentTabs", candidate.id) || this.hasTabMark("closingAgentTabs", candidate.id)) {
+          continue;
+        }
+        if (await this.isManagedAgentTab(candidate.id)) continue;
+        if (await chrome.tabs.update(candidate.id, { active: true }).catch(() => null)) {
+          this.lastUserActiveTabByWindow.set(windowId, candidate.id);
+          await this.persistUserActiveTabs();
+          break;
+        }
+      }
+    }
+    await this.syncAdeGroupCollapse(windowId).catch(() => {});
+  }
+
+  async disarmAgentTab(tabId, { enabled = true, allowCdpFallback = false } = {}) {
+    if (!Number.isInteger(tabId)) return false;
+    if (enabled && this.store?.isDeliverable?.(tabId)) return false;
+    const runScript = async (timeoutMs) => {
+      if (!chrome.scripting?.executeScript) return true;
+      const timedOut = Symbol("timeout");
+      let timer;
+      try {
+        const exec = chrome.scripting
+          .executeScript({
+            target: { tabId, allFrames: true },
+            world: "MAIN",
+            injectImmediately: true,
+            func: setPageDialogSuppression,
+            args: [enabled]
+          })
+          .then(() => true)
+          .catch(() => false);
+        const result = await Promise.race([
+          exec,
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(timedOut), timeoutMs);
+          })
+        ]);
+        return result === true;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    if (await runScript(DIALOG_DISARM_TIMEOUT_MS)) return true;
+    if (!enabled || !allowCdpFallback || !chrome.debugger?.sendCommand) return false;
+    await this.dismissDialogViaCdp(tabId, { wake: true });
+    return await runScript(800);
+  }
+
+  async dismissDialogViaCdp(tabId, { wake = false, keepAttached = false } = {}) {
+    if (!Number.isInteger(tabId) || !chrome.debugger?.sendCommand) return false;
+    let attachedHere = false;
+    if (!this.attachedTabs?.has(tabId)) {
+      if (!chrome.debugger?.attach) return false;
+      try {
+        await chrome.debugger.attach({ tabId }, "1.3");
+        attachedHere = true;
+        this.attachedTabs?.add(tabId);
+      } catch (error) {
+        if (!String(error?.message ?? error).includes("Another debugger")) return false;
+      }
+    }
+    let commandSucceeded = false;
+    try {
+      await withTimeout(1000, () =>
+        chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true })
+      )
+        .then(() => {
+          commandSucceeded = true;
+        })
+        .catch(() => {});
+      await withTimeout(1000, () => chrome.debugger.sendCommand({ tabId }, "Page.enable", {}))
+        .then(() => {
+          commandSucceeded = true;
+        })
+        .catch(() => {});
+      if (wake) {
+        await withTimeout(1000, () =>
+          chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" })
+        )
+          .then(() => {
+            commandSucceeded = true;
+          })
+          .catch(() => {});
+      }
+      return attachedHere || commandSucceeded;
+    } finally {
+      if (attachedHere && !keepAttached && !this.callerAttachedTabs?.has(tabId)) {
+        await this.detachTab(tabId).catch(() => {});
+      }
+    }
+  }
+
+  async handleDialogOpening(tabId, params = {}) {
+    if (!Number.isInteger(tabId) || !chrome.debugger?.sendCommand) return;
+    const closing = this.hasTabMark("closingAgentTabs", tabId);
+    const guarded = this.hasTabMark("guardedAgentTabs", tabId);
+    if (!closing && !(await this.isManagedAgentTab(tabId))) return;
+    const tabBefore = await chrome.tabs?.get(tabId).catch(() => null);
+    const accept = params?.type !== "prompt";
+    await chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept }).catch(() => {});
+    if ((closing || guarded) && typeof tabBefore?.windowId === "number") {
+      await this.restoreUserTab(tabBefore.windowId, tabId);
+    }
+  }
+
+  async handleTabUpdated(tabId, changeInfo) {
+    if (!Number.isInteger(tabId)) return;
+    if (changeInfo?.status !== "loading" && changeInfo?.status !== "complete") return;
+    if (!(await this.isManagedAgentTab(tabId))) return;
+    await this.disarmAgentTab(tabId).catch(() => {});
+  }
+
+  async closeAgentTabs(tabIds) {
+    const ids = [...new Set(tabIds.filter(Number.isInteger))];
+    if (ids.length === 0) return;
+    await Promise.allSettled(
+      ids.map(async (tabId) => {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!tab) {
+          await this.detachTab(tabId).catch(() => {});
+          return;
+        }
+        const windowId = typeof tab.windowId === "number" ? tab.windowId : null;
+        if (windowId !== null) {
+          await this.rememberUserActiveTab(windowId);
+        }
+        const expectedUserTab = windowId !== null ? this.lastUserActiveTabByWindow.get(windowId) : null;
+        const wasInactive = !tab.active;
+        this.acquireTabMark("closingAgentTabs", tabId);
+        if (wasInactive) this.acquireTabMark("guardedAgentTabs", tabId);
+        let watchdog;
+        let removeTargetId = tabId;
+        try {
+          // Why: beforeunload on a background tab forces Chromium to activate the tab and pop a modal dialog unless disarmed before remove.
+          const disarmed = await this.disarmAgentTab(tabId, { allowCdpFallback: true });
+          if (!disarmed || this.attachedTabs?.has(tabId)) {
+            await this.dismissDialogViaCdp(tabId, { keepAttached: true });
+          }
+          const removing = editTabs(() => chrome.tabs.remove(tabId));
+          const stuck = Symbol("stuck");
+          const outcome = await Promise.race([
+            removing.then(() => "removed").catch(() => "failed"),
+            new Promise((resolve) => {
+              watchdog = setTimeout(() => resolve(stuck), TAB_CLOSE_TIMEOUT_MS);
+            })
+          ]);
+          clearTimeout(watchdog);
+          if (outcome === stuck) {
+            await this.dismissDialogViaCdp(tabId, { keepAttached: true });
+            if (wasInactive && windowId !== null) {
+              await this.restoreUserTab(windowId, tabId);
+            }
+            if (wasInactive && typeof chrome.tabs?.discard === "function") {
+              const discarded = await chrome.tabs.discard(tabId).catch(() => null);
+              if (hasTabId(discarded)) removeTargetId = discarded.id;
+            }
+            await withTimeout(TAB_CLOSE_TIMEOUT_MS, () => editTabs(() => chrome.tabs.remove(removeTargetId))).catch(() => {});
+            if (removeTargetId !== tabId) {
+              await withTimeout(1000, () => editTabs(() => chrome.tabs.remove(tabId))).catch(() => {});
+            }
+          }
+        } finally {
+          clearTimeout(watchdog);
+          await this.detachTab(tabId).catch(() => {});
+          if (removeTargetId !== tabId) {
+            await this.detachTab(removeTargetId).catch(() => {});
+          }
+          this.releaseTabMark("closingAgentTabs", tabId);
+          if (wasInactive) this.releaseTabMark("guardedAgentTabs", tabId);
+          if (wasInactive && windowId !== null && typeof expectedUserTab === "number") {
+            const activeNow = await chrome.tabs?.query({ active: true, windowId }).catch(() => []);
+            if (activeNow.length > 0 && !activeNow.some((t) => t.id === expectedUserTab)) {
+              await this.restoreUserTab(windowId, tabId);
+            }
+          }
+        }
+      })
+    );
   }
 
   withAdeGroupLock(fn) {
@@ -352,13 +638,23 @@ class BrowserBackend {
 
   async handleTabActivated({ tabId, windowId }) {
     if (!Number.isInteger(tabId) || !Number.isInteger(windowId)) return;
-    if (this.pendingCapturedPopups.has(tabId)) return;
+    if (this.pendingCapturedPopups?.has(tabId)) return;
+    if (this.hasTabMark("guardedAgentTabs", tabId) || this.hasTabMark("closingAgentTabs", tabId)) {
+      void this.dismissDialogViaCdp(tabId).catch(() => {});
+      await this.restoreUserTab(windowId, tabId);
+      return;
+    }
     await this.store.ready;
-    if (this.pendingCapturedPopups.has(tabId)) return;
-    const owner = await this.store.findSessionByTab(tabId);
-    const isAgent = owner?.session.tabOrigins?.[String(tabId)] === "agent";
-    if (!isAgent) {
+    if (this.pendingCapturedPopups?.has(tabId)) return;
+    if (this.hasTabMark("guardedAgentTabs", tabId) || this.hasTabMark("closingAgentTabs", tabId)) {
+      void this.dismissDialogViaCdp(tabId).catch(() => {});
+      await this.restoreUserTab(windowId, tabId);
+      return;
+    }
+    if (!(await this.isAgentOrOrphanTab(tabId))) {
+      await this.loadStoredUserActiveTabs();
       this.lastUserActiveTabByWindow.set(windowId, tabId);
+      await this.persistUserActiveTabs();
     }
   }
 
@@ -373,16 +669,15 @@ class BrowserBackend {
       if (!fromAgent || !opener || opener.active) {
         if (tab.active && typeof tab.windowId === "number") {
           this.lastUserActiveTabByWindow.set(tab.windowId, tab.id);
+          await this.persistUserActiveTabs();
         }
         return;
       }
       if (tab.active && typeof tab.windowId === "number") {
-        const previous = this.lastUserActiveTabByWindow.get(tab.windowId);
-        if (typeof previous === "number" && previous !== tab.id) {
-          await chrome.tabs.update(previous, { active: true }).catch(() => {});
-        }
+        await this.restoreUserTab(tab.windowId, tab.id);
       }
       await editTabs(() => this.ensureSessionGroup(owner.sessionId, tab.id, "agent")).catch(() => {});
+      await this.disarmAgentTab(tab.id).catch(() => {});
     } finally {
       this.pendingCapturedPopups.delete(tab.id);
     }
@@ -392,6 +687,16 @@ class BrowserBackend {
     if (!Number.isInteger(tabId)) return;
     await this.store.ready;
     this.attachedTabs.delete(tabId);
+    this.callerAttachedTabs?.delete(tabId);
+    this.cdpDialogGuardedTabs?.delete(tabId);
+    let userActiveChanged = false;
+    for (const [winId, rememberedId] of this.lastUserActiveTabByWindow ?? []) {
+      if (rememberedId === tabId) {
+        this.lastUserActiveTabByWindow.delete(winId);
+        userActiveChanged = true;
+      }
+    }
+    if (userActiveChanged) await this.persistUserActiveTabs();
     let dirty = false;
     if (this.store.unmarkDeliverable(tabId)) dirty = true;
     if (String(tabId) in this.store.state.orphanAgentTabs) {
@@ -521,8 +826,8 @@ class BrowserBackend {
       toClose.push(tab.id);
       if (typeof tab.windowId === "number") affectedWindows.add(tab.windowId);
     }
-    await this.detachMany([...toClose, ...(session.claimedTabs ?? [])]);
-    await Promise.allSettled(toClose.map((tabId) => editTabs(() => chrome.tabs.remove(tabId))));
+    await this.detachMany(session.claimedTabs ?? []);
+    await this.closeAgentTabs(toClose);
     this.activeTabsBySession.delete(sessionId);
     if (remainingAgent.length === 0) {
       await this.store.removeSession(sessionId);
@@ -581,8 +886,7 @@ class BrowserBackend {
       if (typeof tab.windowId === "number") affectedWindows.add(tab.windowId);
     }
     if (orphanIds.length > 0) {
-      await this.detachMany(orphanIds);
-      await Promise.allSettled(orphanIds.map((tabId) => editTabs(() => chrome.tabs.remove(tabId))));
+      await this.closeAgentTabs(orphanIds);
       for (const tabId of orphanIds) {
         delete this.store.state.orphanAgentTabs[String(tabId)];
       }
@@ -633,24 +937,36 @@ class BrowserBackend {
     const canDeferNavigate = Boolean(url && typeof chrome.tabs?.update === "function");
     let watch = !canDeferNavigate && url && params.wait ? watchTabLoad() : null;
     let chromeTab;
+    let guardedTabId = null;
     try {
       const preferredWindowId = await this.sessionWindowId(session.sessionId);
+      await this.rememberUserActiveTab(preferredWindowId ?? undefined);
       chromeTab = await editTabs(() => createBackgroundTab(canDeferNavigate ? null : url, preferredWindowId));
       await editTabs(() => this.ensureSessionGroup(session.sessionId, chromeTab.id, "agent"));
+      guardedTabId = chromeTab.id;
+      this.acquireTabMark("guardedAgentTabs", guardedTabId);
       if (canDeferNavigate) {
         if (params.wait) watch = watchTabLoad();
         const updated = await chrome.tabs.update(chromeTab.id, { url });
         if (hasTabId(updated)) chromeTab = updated;
       }
+      await this.setSessionActiveTab(session.sessionId, chromeTab.id);
+      if (!watch) {
+        void this.disarmAgentTab(chromeTab.id).catch(() => {});
+        return { ...toBrowserTab(chromeTab), ...(url && !chromeTab.url ? { url } : {}), active: true };
+      }
+      const loaded = await watch.wait(chromeTab.id, timeoutFrom(params), canDeferNavigate ? "about:blank" : null, () => this.takeBlockedDownload(url));
+      await this.disarmAgentTab(chromeTab.id).catch(() => {});
+      return { ...toBrowserTab(loaded.tab ?? chromeTab), active: true, status: loaded.tab?.status ?? "loading", loaded: loaded.complete, ...(loaded.download ? { download: loaded.download } : {}) };
     } catch (error) {
       watch?.stop();
-      if (hasTabId(chromeTab)) await chrome.tabs.remove(chromeTab.id).catch(() => {});
+      if (hasTabId(chromeTab)) await this.closeAgentTabs([chromeTab.id]).catch(() => {});
       throw error;
+    } finally {
+      if (guardedTabId !== null) {
+        this.releaseTabMark("guardedAgentTabs", guardedTabId);
+      }
     }
-    await this.setSessionActiveTab(session.sessionId, chromeTab.id);
-    if (!watch) return { ...toBrowserTab(chromeTab), ...(url && !chromeTab.url ? { url } : {}), active: true };
-    const loaded = await watch.wait(chromeTab.id, timeoutFrom(params), canDeferNavigate ? "about:blank" : null, () => this.takeBlockedDownload(url));
-    return { ...toBrowserTab(loaded.tab ?? chromeTab), active: true, status: loaded.tab?.status ?? "loading", loaded: loaded.complete, ...(loaded.download ? { download: loaded.download } : {}) };
   }
 
   async navigate(params) {
@@ -658,11 +974,44 @@ class BrowserBackend {
     const tabId = requireTabId(params, "navigate");
     const url = requireNonEmptyString(params.url, "navigate requires url");
     const before = await chrome.tabs.get(tabId);
-    this.noteAgentUrl(url);
-    const watch = watchTabLoad();
-    await chrome.tabs.update(tabId, { url });
-    const loaded = await watch.wait(tabId, timeoutFrom(params), before.url ?? null, () => this.takeBlockedDownload(url));
-    return { ...toBrowserTab(loaded.tab ?? before), status: loaded.tab?.status ?? "loading", loaded: loaded.complete, ...(loaded.download ? { download: loaded.download } : {}) };
+    if (typeof before.windowId === "number") {
+      await this.rememberUserActiveTab(before.windowId);
+    }
+    const isAgent = await this.isManagedAgentTab(tabId);
+    const guardFocus = isAgent && !before.active;
+    if (guardFocus) this.acquireTabMark("guardedAgentTabs", tabId);
+    let attachedForNavigate = false;
+    let watch = null;
+    try {
+      if (isAgent) {
+        const disarmed = await this.disarmAgentTab(tabId, { allowCdpFallback: true });
+        if (!disarmed && !this.attachedTabs.has(tabId)) {
+          attachedForNavigate = await this.dismissDialogViaCdp(tabId, { keepAttached: true });
+        }
+      }
+      this.noteAgentUrl(url);
+      watch = watchTabLoad();
+      await chrome.tabs.update(tabId, { url });
+      const loaded = await watch.wait(tabId, timeoutFrom(params), before.url ?? null, () => this.takeBlockedDownload(url));
+      if (isAgent) {
+        await this.disarmAgentTab(tabId).catch(() => {});
+      }
+      return { ...toBrowserTab(loaded.tab ?? before), status: loaded.tab?.status ?? "loading", loaded: loaded.complete, ...(loaded.download ? { download: loaded.download } : {}) };
+    } finally {
+      watch?.stop();
+      if (attachedForNavigate && !this.callerAttachedTabs?.has(tabId)) {
+        await this.detachTab(tabId).catch(() => {});
+      }
+      if (guardFocus) {
+        this.releaseTabMark("guardedAgentTabs", tabId);
+        if (typeof before.windowId === "number") {
+          const current = await chrome.tabs.get(tabId).catch(() => null);
+          if (current?.active) {
+            await this.restoreUserTab(before.windowId, tabId);
+          }
+        }
+      }
+    }
   }
 
   noteAgentUrl(url) {
@@ -760,6 +1109,7 @@ class BrowserBackend {
     if (!Array.isArray(params.commands)) {
       throw new Error("cdpBatch requires commands array");
     }
+    await this.rememberUserActiveTab().catch(() => {});
     const results = [];
     for (const command of params.commands) {
       if (!command || typeof command.method !== "string") {
@@ -907,13 +1257,12 @@ class BrowserBackend {
     }
     // Why: finalize detaches handoff tabs too; an attached tab keeps the "started debugging" banner on screen.
     await this.detachMany([
-      ...agentTabsToClose,
       ...userTabsToRelease,
       ...deliverableTabs,
       ...handoffTabs
     ]);
     const affectedWindows = new Set(tabs.map((tab) => tab.windowId).filter((id) => typeof id === "number"));
-    await Promise.allSettled(agentTabsToClose.map((tabId) => editTabs(() => chrome.tabs.remove(tabId))));
+    await this.closeAgentTabs(agentTabsToClose);
     const claimed = new Set(sessionState.claimedTabs);
     const agentOwned = new Set(sessionState.agentTabs);
     if (chrome.tabs.ungroup) {
@@ -964,6 +1313,19 @@ class BrowserBackend {
         }
       }
       this.attachedTabs.add(tabId);
+    }
+    this.callerAttachedTabs.add(tabId);
+    if (!this.cdpDialogGuardedTabs.has(tabId) && (await this.isManagedAgentTab(tabId))) {
+      this.cdpDialogGuardedTabs.add(tabId);
+      await Promise.all([
+        chrome.debugger?.sendCommand?.({ tabId }, "Page.enable", {})?.catch(() => {}),
+        chrome.debugger
+          ?.sendCommand?.({ tabId }, "Page.addScriptToEvaluateOnNewDocument", {
+            source: PAGE_DIALOG_SUPPRESSION_SCRIPT
+          })
+          ?.catch(() => {}),
+        this.disarmAgentTab(tabId).catch(() => {})
+      ]);
     }
   }
 
@@ -1159,6 +1521,9 @@ class BrowserBackend {
     await this.requireSessionTab(params, "quietAction");
     const tabId = requireTabId(params, "quietAction");
     const action = requireNonEmptyString(params.action, "quietAction requires action");
+    if (action === "click" || action === "check") {
+      await this.rememberUserActiveTab().catch(() => {});
+    }
     const running = chrome.scripting.executeScript({
       target: { tabId },
       world: "ISOLATED",
@@ -1188,9 +1553,18 @@ class BrowserBackend {
       }
     }
     try {
-      await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" });
+      if (await this.isManagedAgentTab(tabId)) {
+        await withTimeout(1000, () =>
+          chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true })
+        ).catch(() => {});
+      }
+      await withTimeout(2000, () =>
+        chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" })
+      );
     } finally {
-      if (attachedHere) await chrome.debugger.detach({ tabId }).catch(() => {});
+      if (attachedHere && !this.callerAttachedTabs?.has(tabId)) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+      }
     }
   }
 
@@ -1269,6 +1643,7 @@ class BrowserBackend {
     await this.store.ready;
     this.store.markDeliverable(tabIds);
     await this.ensureAdeGroup(tabIds, { expand: true });
+    await Promise.allSettled(tabIds.map((tabId) => this.disarmAgentTab(tabId, { enabled: false })));
   }
 
   async detachMany(tabIds) {
@@ -1279,7 +1654,9 @@ class BrowserBackend {
     try {
       await chrome.debugger.detach({ tabId });
     } finally {
-      this.attachedTabs.delete(tabId);
+      this.attachedTabs?.delete(tabId);
+      this.callerAttachedTabs?.delete(tabId);
+      this.cdpDialogGuardedTabs?.delete(tabId);
     }
   }
 }
@@ -1378,6 +1755,180 @@ function toUserTab(tab, groupTitles) {
     ...(groupTitle ? { tabGroup: groupTitle } : {})
   };
 }
+
+function setPageDialogSuppression(enabled) {
+  const applyToWindow = (win) => {
+    if (!win) return;
+    const key = "__obuDialogGuard";
+    const existing = win[key];
+    if (!existing && !enabled) return;
+    const bodyProto = win.HTMLBodyElement?.prototype;
+    const framesetProto = win.HTMLFrameSetElement?.prototype;
+    const state = existing ?? {
+      enabled: false,
+      origAlert: win.alert,
+      origConfirm: win.confirm,
+      origPrompt: win.prompt,
+      origPrint: win.print,
+      origFocus: win.focus,
+      origAddEventListener: win.EventTarget?.prototype?.addEventListener,
+      origEventPreventDefault: win.Event?.prototype?.preventDefault,
+      origBeforeUnloadPreventDefault:
+        typeof win.BeforeUnloadEvent !== "undefined" ? win.BeforeUnloadEvent.prototype.preventDefault : null,
+      origReturnValueDesc:
+        typeof win.BeforeUnloadEvent !== "undefined"
+          ? Object.getOwnPropertyDescriptor(win.BeforeUnloadEvent.prototype, "returnValue")
+          : null,
+      origOnBeforeUnloadDesc:
+        Object.getOwnPropertyDescriptor(win, "onbeforeunload") ??
+        (win.Window?.prototype ? Object.getOwnPropertyDescriptor(win.Window.prototype, "onbeforeunload") : null),
+      origBodyOnBeforeUnloadDesc: bodyProto
+        ? Object.getOwnPropertyDescriptor(bodyProto, "onbeforeunload")
+        : null,
+      origFramesetOnBeforeUnloadDesc: framesetProto
+        ? Object.getOwnPropertyDescriptor(framesetProto, "onbeforeunload")
+        : null
+    };
+    state.enabled = Boolean(enabled);
+    if (!existing) {
+      try {
+        win.onbeforeunload = null;
+      } catch {}
+      try {
+        if (win.document?.body) win.document.body.onbeforeunload = null;
+      } catch {}
+      Object.defineProperty(win, key, {
+        value: state,
+        configurable: true,
+        enumerable: false,
+        writable: false
+      });
+      try {
+        win.alert = function (...args) {
+          if (state.enabled) return undefined;
+          return state.origAlert.apply(this, args);
+        };
+      } catch {}
+      try {
+        win.confirm = function (...args) {
+          if (state.enabled) return true;
+          return state.origConfirm.apply(this, args);
+        };
+      } catch {}
+      try {
+        win.prompt = function (...args) {
+          if (state.enabled) return null;
+          return state.origPrompt.apply(this, args);
+        };
+      } catch {}
+      try {
+        win.print = function (...args) {
+          if (state.enabled) return undefined;
+          return state.origPrint.apply(this, args);
+        };
+      } catch {}
+      if (win === win.top) {
+        try {
+          win.focus = function (...args) {
+            if (state.enabled) return undefined;
+            return state.origFocus.apply(this, args);
+          };
+        } catch {}
+      }
+      if (state.origAddEventListener && win.EventTarget?.prototype) {
+        try {
+          win.EventTarget.prototype.addEventListener = function (type, listener, options) {
+            if (state.enabled && type === "beforeunload") return undefined;
+            return state.origAddEventListener.call(this, type, listener, options);
+          };
+        } catch {}
+      }
+      if (state.origEventPreventDefault && win.Event?.prototype) {
+        try {
+          win.Event.prototype.preventDefault = function () {
+            if (state.enabled && this && this.type === "beforeunload") return undefined;
+            return state.origEventPreventDefault.call(this);
+          };
+        } catch {}
+      }
+      if (typeof win.BeforeUnloadEvent !== "undefined") {
+        try {
+          win.BeforeUnloadEvent.prototype.preventDefault = function () {
+            if (state.enabled) return undefined;
+            return state.origBeforeUnloadPreventDefault
+              ? state.origBeforeUnloadPreventDefault.call(this)
+              : state.origEventPreventDefault?.call(this);
+          };
+        } catch {}
+        try {
+          Object.defineProperty(win.BeforeUnloadEvent.prototype, "returnValue", {
+            configurable: true,
+            get() {
+              if (state.enabled) return "";
+              return state.origReturnValueDesc?.get ? state.origReturnValueDesc.get.call(this) : "";
+            },
+            set(val) {
+              if (state.enabled) return;
+              if (state.origReturnValueDesc?.set) state.origReturnValueDesc.set.call(this, val);
+            }
+          });
+        } catch {}
+      }
+      try {
+        Object.defineProperty(win, "onbeforeunload", {
+          configurable: true,
+          get() {
+            if (state.enabled) return null;
+            return state.origOnBeforeUnloadDesc?.get ? state.origOnBeforeUnloadDesc.get.call(this) : null;
+          },
+          set(val) {
+            if (state.enabled) return;
+            if (state.origOnBeforeUnloadDesc?.set) state.origOnBeforeUnloadDesc.set.call(this, val);
+          }
+        });
+      } catch {}
+      for (const [proto, desc] of [
+        [bodyProto, state.origBodyOnBeforeUnloadDesc],
+        [framesetProto, state.origFramesetOnBeforeUnloadDesc]
+      ]) {
+        if (!proto || !desc) continue;
+        try {
+          Object.defineProperty(proto, "onbeforeunload", {
+            configurable: true,
+            get() {
+              if (state.enabled) return null;
+              return desc.get ? desc.get.call(this) : null;
+            },
+            set(val) {
+              if (state.enabled) return;
+              if (desc.set) desc.set.call(this, val);
+            }
+          });
+        } catch {}
+      }
+    }
+    if (state.enabled) {
+      try {
+        if (state.origOnBeforeUnloadDesc?.set) state.origOnBeforeUnloadDesc.set.call(win, null);
+      } catch {}
+      try {
+        if (win.document?.body && state.origBodyOnBeforeUnloadDesc?.set) {
+          state.origBodyOnBeforeUnloadDesc.set.call(win.document.body, null);
+        }
+      } catch {}
+    }
+    const len = typeof win.frames?.length === "number" ? win.frames.length : 0;
+    for (let i = 0; i < len; i++) {
+      try {
+        const child = win.frames[i];
+        if (child && child !== win) applyToWindow(child);
+      } catch {}
+    }
+  };
+  applyToWindow(window);
+}
+
+const PAGE_DIALOG_SUPPRESSION_SCRIPT = `(${setPageDialogSuppression.toString()})(true);`;
 
 function quietDomAction(action, selector, value, limit, guard, textLimit = 20000) {
   const masked = (el) => el instanceof HTMLInputElement && el.type === "password";
@@ -1659,6 +2210,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (method === "Page.javascriptDialogOpening" && typeof source?.tabId === "number") {
+    void backend.handleDialogOpening(source.tabId, params).catch(() => {});
+  }
   safeSendNotification(peer, "onCDPEvent", { source, method, params });
 });
 startHeartbeat(peer, backend);

@@ -98,20 +98,22 @@ const session = { session_id: "sess-pip", turn_id: "turn-1" };
 for (const pipOnTop of [true, false]) {
   const { chrome, state } = createChromeFake({ pipOnTop });
   const backend = await backendFor(chrome);
+  const listenersBefore = state.listeners.size;
   const first = await backend.createTab({ ...session, url: "https://a.test/" });
   const second = await backend.createTab({ ...session, url: "https://b.test/" });
   assert.equal(state.tabs.get(first.id).windowId, 1, "agent tab lands in the normal window");
   assert.equal(state.tabs.get(second.id).groupId, state.tabs.get(first.id).groupId, "one group per session");
   assert.deepEqual([...state.groups.values()].map((g) => g.windowId), [1], "group is created in the tab's window, not the focused popup");
-  assert.equal(state.listeners.size, 0);
+  assert.equal(state.listeners.size, listenersBefore);
 }
 
 {
   const { chrome, state } = createChromeFake({ groupFails: true });
   const backend = await backendFor(chrome);
+  const listenersBefore = state.listeners.size;
   await assert.rejects(backend.createTab({ ...session, url: "https://a.test/", wait: true }), /grouping broke/);
   assert.equal(state.tabs.size, 0, "a tab that could not be grouped is closed, not left in the user's window");
-  assert.equal(state.listeners.size, 0, "the load watcher is removed");
+  assert.equal(state.listeners.size, listenersBefore, "the load watcher is removed");
 }
 
 console.log("createTab window tests passed.");
