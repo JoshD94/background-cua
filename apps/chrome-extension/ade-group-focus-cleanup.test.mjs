@@ -361,3 +361,120 @@ test("claimed user tabs outside ADE stay in the user's group across takeover, de
   assert.equal(state.tabs.has(802), true, "ungrouped user tab survives disconnect");
   assert.equal(state.tabs.get(802).groupId, -1, "ungrouped user tab stays ungrouped after disconnect");
 });
+
+test("noopener popup spawned inside ADE (e.g. Google Docs Save as Google Docs) restores user tab, collapses ADE, and adopts into owning session", async () => {
+  const { backend, state } = await boot();
+  state.tabs.set(900, { id: 900, windowId: 1, groupId: -1, url: "https://gmail.test/", active: true });
+  await backend.seedActiveTabs();
+
+  const agentTab = await backend.createTab(call("cua-docs", { url: "https://docs.google.com/document/d/src/edit" }));
+  const ade = [...state.groups.values()].find((g) => g.title === "ADE");
+  assert.equal(ade.collapsed, true);
+
+  const popup = {
+    id: 901,
+    windowId: 1,
+    groupId: ade.id,
+    url: "https://docs.google.com/document/d/converted/edit",
+    active: true
+  };
+  state.tabs.get(900).active = false;
+  ade.collapsed = false;
+  state.tabs.set(901, popup);
+  for (const fn of state.onCreated) fn({ ...popup });
+  for (const fn of state.onActivated) fn({ tabId: 901, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(state.tabs.get(900).active, true, "user's active tab outside ADE must be restored");
+  assert.equal(state.tabs.get(901).active, false, "noopener Google Docs tab must stay inactive");
+  assert.equal(ade.collapsed, true, "ADE group must re-collapse");
+  const sessionTabs = await backend.getTabs(call("cua-docs"));
+  assert.equal(sessionTabs.some((t) => t.id === 901), true, "noopener popup must be adopted into owning session");
+  assert.equal(state.tabs.get(agentTab.id).groupId, ade.id);
+  await backend.finalizeTabs(call("cua-docs", { keep: [] }));
+  assert.equal(state.tabs.has(901), false, "adopted noopener popup closes on session finalize");
+});
+
+test("popup created inactive inside ADE that activates asynchronously is still bounced back to user tab", async () => {
+  const { backend, state } = await boot();
+  state.tabs.set(910, { id: 910, windowId: 1, groupId: -1, url: "https://gmail.test/", active: true });
+  await backend.seedActiveTabs();
+
+  const agentTab = await backend.createTab(call("cua-docs2", { url: "https://docs.google.com/document/d/src2/edit" }));
+  const ade = [...state.groups.values()].find((g) => g.title === "ADE");
+  const popup = {
+    id: 911,
+    windowId: 1,
+    groupId: ade.id,
+    url: "https://docs.google.com/document/d/late/edit",
+    active: false,
+    openerTabId: agentTab.id
+  };
+  state.tabs.set(911, popup);
+  for (const fn of state.onCreated) fn({ ...popup });
+  state.tabs.get(910).active = false;
+  state.tabs.get(911).active = true;
+  ade.collapsed = false;
+  for (const fn of state.onActivated) fn({ tabId: 911, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(state.tabs.get(910).active, true, "delayed activation of popup must restore user tab");
+  assert.equal(state.tabs.get(911).active, false);
+  assert.equal(ade.collapsed, true);
+});
+
+test("noopener link opened while user is viewing a deliverable tab inside ADE is not hijacked", async () => {
+  const { backend, state } = await boot();
+  state.tabs.set(920, { id: 920, windowId: 1, groupId: -1, url: "https://gmail.test/", active: true });
+  await backend.seedActiveTabs();
+
+  const deliv = await backend.createTab(call("cua-deliv", { url: "https://docs.google.com/document/d/deliv/edit" }));
+  const bgAgent = await backend.createTab(call("cua-bg", { url: "https://docs.google.com/document/d/bg/edit" }));
+  await backend.moveToDeliverables([deliv.id]);
+  const ade = [...state.groups.values()].find((g) => g.title === "ADE");
+
+  state.tabs.get(920).active = false;
+  state.tabs.get(deliv.id).active = true;
+  for (const fn of state.onActivated) fn({ tabId: deliv.id, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const userClickTab = {
+    id: 921,
+    windowId: 1,
+    groupId: ade.id,
+    url: "https://docs.google.com/document/d/clicked-by-user/edit",
+    active: true
+  };
+  state.tabs.get(deliv.id).active = false;
+  state.tabs.set(921, userClickTab);
+  for (const fn of state.onCreated) fn({ ...userClickTab });
+  for (const fn of state.onActivated) fn({ tabId: 921, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(state.tabs.get(921).active, true, "user-initiated tab from a deliverable must keep focus");
+  assert.equal(state.tabs.has(bgAgent.id), true);
+});
+
+test("manual chrome://newtab opened inside ADE is not hijacked", async () => {
+  const { backend, state } = await boot();
+  state.tabs.set(930, { id: 930, windowId: 1, groupId: -1, url: "https://gmail.test/", active: true });
+  await backend.seedActiveTabs();
+
+  await backend.createTab(call("cua-nt", { url: "https://docs.google.com/document/d/src/edit" }));
+  const ade = [...state.groups.values()].find((g) => g.title === "ADE");
+  const manualNewTab = {
+    id: 931,
+    windowId: 1,
+    groupId: ade.id,
+    pendingUrl: "chrome://newtab/",
+    url: "",
+    active: true
+  };
+  state.tabs.get(930).active = false;
+  state.tabs.set(931, manualNewTab);
+  for (const fn of state.onCreated) fn({ ...manualNewTab });
+  for (const fn of state.onActivated) fn({ tabId: 931, windowId: 1 });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(state.tabs.get(931).active, true, "manual newtab in ADE must keep focus");
+});

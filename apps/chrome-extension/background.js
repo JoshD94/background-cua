@@ -311,6 +311,7 @@ class BrowserBackend {
     this.connectedSessions = new Set();
     this.disconnectTimers = new Map();
     this.lastUserActiveTabByWindow = new Map();
+    this.lastAgentSessionByWindow = new Map();
     this.userActiveLoaded = null;
     this.pendingCapturedPopups = new Set();
     this.guardedAgentTabs = new Map();
@@ -409,7 +410,7 @@ class BrowserBackend {
       if (!hasTabId(tab) || typeof tab.windowId !== "number") continue;
       if (this.pendingCapturedPopups?.has(tab.id)) continue;
       if (this.hasTabMark("guardedAgentTabs", tab.id) || this.hasTabMark("closingAgentTabs", tab.id)) continue;
-      if (!(await this.isAgentOrOrphanTab(tab.id))) {
+      if (!(await this.isManagedAgentTab(tab.id))) {
         if (this.lastUserActiveTabByWindow.get(tab.windowId) !== tab.id) {
           this.lastUserActiveTabByWindow.set(tab.windowId, tab.id);
           changed = true;
@@ -651,33 +652,105 @@ class BrowserBackend {
       await this.restoreUserTab(windowId, tabId);
       return;
     }
-    if (!(await this.isAgentOrOrphanTab(tabId))) {
+    if (!(await this.isManagedAgentTab(tabId))) {
       await this.loadStoredUserActiveTabs();
       this.lastUserActiveTabByWindow.set(windowId, tabId);
       await this.persistUserActiveTabs();
     }
   }
 
+  async findAdeSessionOwner(windowId, groupTabs) {
+    const recentSessionId = this.lastAgentSessionByWindow?.get(windowId);
+    if (recentSessionId && this.store.state.sessions[recentSessionId]) {
+      return { sessionId: recentSessionId, session: this.store.state.sessions[recentSessionId] };
+    }
+    for (const peer of groupTabs) {
+      if (!hasTabId(peer) || this.store.isDeliverable(peer.id)) continue;
+      const found = await this.store.findSessionByTab(peer.id);
+      if (found && found.session.tabOrigins?.[String(peer.id)] === "agent") return found;
+    }
+    return null;
+  }
+
   async handleTabCreated(tab) {
-    if (!hasTabId(tab) || typeof tab.openerTabId !== "number") return;
+    if (!hasTabId(tab)) return;
+    const hasOpener = typeof tab.openerTabId === "number";
+    const hasGroup = typeof tab.groupId === "number" && tab.groupId !== -1;
+    if (!hasOpener && !hasGroup) return;
     this.pendingCapturedPopups.add(tab.id);
     try {
       await this.store.ready;
-      const owner = await this.store.findSessionByTab(tab.openerTabId);
-      const fromAgent = owner && owner.session.tabOrigins?.[String(tab.openerTabId)] === "agent";
-      const opener = fromAgent ? await chrome.tabs.get(tab.openerTabId).catch(() => null) : null;
-      if (!fromAgent || !opener || opener.active) {
+      let owner = null;
+      let fromAgent = false;
+      if (hasOpener) {
+        owner = await this.store.findSessionByTab(tab.openerTabId);
+        const openerManaged = await this.isManagedAgentTab(tab.openerTabId);
+        const opener = openerManaged ? await chrome.tabs.get(tab.openerTabId).catch(() => null) : null;
+        fromAgent = Boolean(openerManaged && opener && !opener.active);
+      }
+      if (!fromAgent && hasGroup && typeof tab.windowId === "number") {
+        // Why: sites like Google Docs open new tabs with rel=noopener (stripping openerTabId) while still inheriting the background ADE groupId and stealing focus.
+        const storedAdeId = this.store.state.adeGroupIds[String(tab.windowId)];
+        const isAdeGroup =
+          storedAdeId === tab.groupId ||
+          isManagedGroupTitle((await chrome.tabGroups?.get(tab.groupId).catch(() => null))?.title);
+        const initialUrl = tab.pendingUrl || tab.url || "";
+        const isNewTab = /^(chrome|brave):\/\/newtab\/?$/i.test(initialUrl);
+        if (isAdeGroup && !isNewTab) {
+          await this.loadStoredUserActiveTabs();
+          const lastUserId = this.lastUserActiveTabByWindow.get(tab.windowId);
+          const lastUserTab =
+            typeof lastUserId === "number" && lastUserId !== tab.id
+              ? await chrome.tabs.get(lastUserId).catch(() => null)
+              : null;
+          const userWasOutsideAde = !lastUserTab || lastUserTab.groupId !== tab.groupId;
+          if (userWasOutsideAde) {
+            const groupTabs = await chrome.tabs.query({ groupId: tab.groupId }).catch(() => []);
+            let hasInactiveAgentPeer = false;
+            for (const peer of groupTabs) {
+              if (hasTabId(peer) && peer.id !== tab.id && !peer.active && (await this.isManagedAgentTab(peer.id))) {
+                hasInactiveAgentPeer = true;
+                break;
+              }
+            }
+            if (hasInactiveAgentPeer) {
+              fromAgent = true;
+              owner = owner ?? (await this.findAdeSessionOwner(tab.windowId, groupTabs));
+            }
+          }
+        }
+      }
+      if (!fromAgent) {
         if (tab.active && typeof tab.windowId === "number") {
+          await this.loadStoredUserActiveTabs();
           this.lastUserActiveTabByWindow.set(tab.windowId, tab.id);
           await this.persistUserActiveTabs();
         }
         return;
       }
-      if (tab.active && typeof tab.windowId === "number") {
-        await this.restoreUserTab(tab.windowId, tab.id);
+      this.acquireTabMark("guardedAgentTabs", tab.id);
+      try {
+        const currentBefore = await chrome.tabs.get(tab.id).catch(() => tab);
+        if ((tab.active || currentBefore?.active) && typeof tab.windowId === "number") {
+          await this.restoreUserTab(tab.windowId, tab.id);
+        }
+        if (owner) {
+          await editTabs(() => this.ensureSessionGroup(owner.sessionId, tab.id, "agent")).catch(() => {});
+        } else {
+          this.store.state.orphanAgentTabs[String(tab.id)] = Date.now();
+          await this.store.save().catch(() => {});
+          await editTabs(() => this.ensureAdeGroup([tab.id], { expand: false })).catch(() => {});
+        }
+        await this.disarmAgentTab(tab.id).catch(() => {});
+        const currentAfter = await chrome.tabs.get(tab.id).catch(() => null);
+        if (currentAfter?.active && typeof tab.windowId === "number") {
+          await this.restoreUserTab(tab.windowId, tab.id);
+        } else if (typeof tab.windowId === "number") {
+          await this.syncAdeGroupCollapse(tab.windowId).catch(() => {});
+        }
+      } finally {
+        this.releaseTabMark("guardedAgentTabs", tab.id);
       }
-      await editTabs(() => this.ensureSessionGroup(owner.sessionId, tab.id, "agent")).catch(() => {});
-      await this.disarmAgentTab(tab.id).catch(() => {});
     } finally {
       this.pendingCapturedPopups.delete(tab.id);
     }
@@ -942,6 +1015,9 @@ class BrowserBackend {
       const preferredWindowId = await this.sessionWindowId(session.sessionId);
       await this.rememberUserActiveTab(preferredWindowId ?? undefined);
       chromeTab = await editTabs(() => createBackgroundTab(canDeferNavigate ? null : url, preferredWindowId));
+      if (typeof chromeTab.windowId === "number") {
+        this.lastAgentSessionByWindow.set(chromeTab.windowId, session.sessionId);
+      }
       await editTabs(() => this.ensureSessionGroup(session.sessionId, chromeTab.id, "agent"));
       guardedTabId = chromeTab.id;
       this.acquireTabMark("guardedAgentTabs", guardedTabId);
@@ -965,6 +1041,10 @@ class BrowserBackend {
     } finally {
       if (guardedTabId !== null) {
         this.releaseTabMark("guardedAgentTabs", guardedTabId);
+        const current = await chrome.tabs.get(guardedTabId).catch(() => null);
+        if (current?.active && typeof current.windowId === "number") {
+          await this.restoreUserTab(current.windowId, guardedTabId);
+        }
       }
     }
   }
@@ -978,6 +1058,9 @@ class BrowserBackend {
       await this.rememberUserActiveTab(before.windowId);
     }
     const isAgent = await this.isManagedAgentTab(tabId);
+    if (isAgent && typeof before.windowId === "number" && typeof params.sessionId === "string") {
+      this.lastAgentSessionByWindow.set(before.windowId, params.sessionId);
+    }
     const guardFocus = isAgent && !before.active;
     if (guardFocus) this.acquireTabMark("guardedAgentTabs", tabId);
     let attachedForNavigate = false;
@@ -1110,6 +1193,12 @@ class BrowserBackend {
       throw new Error("cdpBatch requires commands array");
     }
     await this.rememberUserActiveTab().catch(() => {});
+    if (typeof params.sessionId === "string" && (await this.isManagedAgentTab(tabId))) {
+      const targetTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (typeof targetTab?.windowId === "number") {
+        this.lastAgentSessionByWindow.set(targetTab.windowId, params.sessionId);
+      }
+    }
     const results = [];
     for (const command of params.commands) {
       if (!command || typeof command.method !== "string") {
@@ -1523,6 +1612,12 @@ class BrowserBackend {
     const action = requireNonEmptyString(params.action, "quietAction requires action");
     if (action === "click" || action === "check") {
       await this.rememberUserActiveTab().catch(() => {});
+      if (typeof params.sessionId === "string" && (await this.isManagedAgentTab(tabId))) {
+        const targetTab = await chrome.tabs.get(tabId).catch(() => null);
+        if (typeof targetTab?.windowId === "number") {
+          this.lastAgentSessionByWindow.set(targetTab.windowId, params.sessionId);
+        }
+      }
     }
     const running = chrome.scripting.executeScript({
       target: { tabId },
