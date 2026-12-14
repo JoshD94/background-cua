@@ -139,3 +139,21 @@ test("coordinate click and drag take their own screenshot and map from the image
     assert.match(text(r), /clicked at 7,9/);
   } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
 });
+
+test("app labels match loosely when one candidate is equal, and a miss lists the nearest", async () => {
+  const s = start({ CUA_RECIPES_FILE: "off" });
+  try {
+    await s.rpc("initialize", { protocolVersion: "2025-06-18" });
+    let r = await s.call("cua", { code: 'var rows = await cua.getApp("Rows", { initialState: false }); return await rows.click("item-7")' });
+    assert.equal(r.isError, false, text(r));
+    r = await s.call("cua", { code: 'await rows.click("Item 77")' });
+    assert.equal(r.isError, true);
+    assert.match(text(r), /No element labeled "Item 77"; similar: 7 row "Item 7"/);
+    assert.ok((text(r).split("similar: ")[1].match(/\d+ row/g) ?? []).length <= 5);
+    r = await s.call("cua", { code: 'await rows.click("Zebra")' });
+    assert.match(text(r), /No element labeled "Zebra"; read the state/);
+  } finally {
+    s.child.stdin.end();
+    await new Promise(r => s.child.once("exit", r));
+  }
+});

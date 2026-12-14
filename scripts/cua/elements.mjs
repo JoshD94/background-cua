@@ -27,15 +27,26 @@ const isFillable = e => isTextInput(e) || isPassword(e) || e.tag === "textarea" 
 const shown = e => e.visible !== false;
 const describe = e => `${e.index} ${tabRole(e)}${e.label ? ` "${clip(e.label, 50)}"` : ""}`;
 
-export function pickElement(elements, target, purpose = "click") {
+export function pickElement(elements, target, purpose = "click", { loose: useLoose = true } = {}) {
   const spec = typeof target === "string" ? { text: target } : target ?? {};
   const needle = norm(spec.text);
   if (!needle) throw new Error("Pass an element number from the latest state or its label text");
   let pool = elements.filter(e => purpose !== "fill" || isFillable(e));
   if (spec.role) pool = pool.filter(e => tabRole(e) === spec.role);
   const keys = e => [e.label, ...(purpose === "fill" ? [e.name, e.id] : [])].filter(Boolean).map(norm);
-  for (const tier of [k => k === needle, k => k.startsWith(needle), k => k.includes(needle)]) {
-    let found = pool.filter(e => keys(e).some(tier));
+  const exactTiers = [k => k === needle, k => k.startsWith(needle), k => k.includes(needle)];
+  const loose = looseText(spec.text);
+  const tokens = loose.split(" ").filter(Boolean);
+  const looseCache = new Map();
+  const looseKeys = e => { let k = looseCache.get(e); if (!k) looseCache.set(e, k = keys(e).map(looseText)); return k; };
+  const looseTiers = !loose || !useLoose ? [] : [
+    e => looseKeys(e).some(k => k === loose),
+    e => looseKeys(e).some(k => (` ${k} `).includes(` ${loose} `)),
+    e => tokens.length > 1 && looseKeys(e).some(k => { const have = new Set(k.split(" ")); return tokens.every(t => have.has(t)); }),
+  ];
+  const tiers = [...exactTiers.map(tier => e => keys(e).some(tier)), ...looseTiers];
+  for (const tier of tiers) {
+    let found = pool.filter(tier);
     if (!found.length) continue;
     if (found.some(shown)) found = found.filter(shown);
     if (spec.nth !== undefined) {
@@ -45,9 +56,53 @@ export function pickElement(elements, target, purpose = "click") {
     if (new Set(found.map(e => `${tabRole(e)}|${norm(e.label)}|${e.href ?? ""}`)).size === 1) return found[0];
     throw new Error(`"${spec.text}" matches ${found.length} elements: ${found.slice(0, 6).map(describe).join("; ")}. Pass the number or { text, role, nth }`);
   }
-  const words = needle.split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 3);
-  const near = words.length ? pool.filter(e => shown(e) && keys(e).some(k => words.some(w => k.includes(w)))).slice(0, 4) : [];
-  throw new Error(`No ${purpose === "fill" ? "field" : "element"} labeled "${spec.text}"${near.length ? `; similar: ${near.map(describe).join("; ")}` : ""}; read the state or tab.query("…")`);
+  const near = nearest(pool.filter(shown), stripRoleWords(spec.text) || spec.text, e => keys(e)).map(describe);
+  throw new Error(`No ${purpose === "fill" ? "field" : "element"} labeled "${spec.text}"${near.length ? `; similar: ${near.join("; ")}` : ""}; read the state or tab.query("…")`);
+}
+
+const ROLE_WORDS = /^(?:the\s+)?(?:(?:button|link|field|input|textbox|text box|checkbox|tab|menu ?item|icon|dropdown|combobox|search box)\s*[:\-]?\s+)|\s+(?:button|link|field|input|textbox|text box|checkbox|tab|menu ?item|icon|dropdown|combobox|search box)$/gi;
+const stripRoleWords = text => String(text ?? "").replace(ROLE_WORDS, "").trim();
+
+export function looseText(value) {
+  return String(value ?? "").normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function bigrams(text) {
+  const s = ` ${text} `;
+  const out = new Map();
+  for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); out.set(g, (out.get(g) ?? 0) + 1); }
+  return out;
+}
+
+function scorer(a) {
+  const x = looseText(a);
+  const gx = bigrams(x), sizeX = [...gx.values()].reduce((s, n) => s + n, 0);
+  const tx = [...new Set(x.split(" "))];
+  return b => {
+    const y = looseText(b);
+    if (!x || !y) return 0;
+    if (x === y) return 1;
+    const gy = bigrams(y);
+    let common = 0, total = sizeX;
+    for (const [g, n] of gx) common += Math.min(n, gy.get(g) ?? 0);
+    for (const n of gy.values()) total += n;
+    const dice = (2 * common) / total;
+    const ty = new Set(y.split(" "));
+    const words = tx.filter(t => t.length >= 2 && ty.has(t)).length / Math.max(1, Math.min(tx.length, ty.size));
+    return Math.max(dice, 0.5 * dice + 0.5 * words);
+  };
+}
+
+export const similarity = (a, b) => scorer(a)(b);
+
+export function nearest(candidates, text, keysOf, { limit = 5, min = 0.34 } = {}) {
+  const score = scorer(text);
+  return candidates
+    .map((item, order) => ({ item, order, score: Math.max(0, ...keysOf(item).filter(Boolean).map(score)) }))
+    .filter(r => r.score >= min)
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .slice(0, limit)
+    .map(r => r.item);
 }
 
 const fieldText = e => [e.label, e.name, e.id, e.autocomplete].filter(Boolean).join(" ");

@@ -47,6 +47,34 @@ export function renderTabParts(tabId, snap, options = {}) {
   return { state: [head, ...lines].join("\n"), display: [head, ...(text ? [`Text (untrusted): ${unfence(text)}`] : []), ...lines].join("\n") };
 }
 
+export function compactTabParts(tabId, snap, { limit = 25, textLimit = 300 } = {}) {
+  const visible = (snap.elements ?? []).filter(e => e.visible !== false);
+  const picked = visible.filter(e => e.inViewport !== false).slice(0, limit);
+  const { display } = renderTabParts(tabId, { ...snap, elements: picked }, { all: true, textLimit });
+  const more = visible.length - picked.length;
+  return more > 0 ? `${display}\n(${more} more elements: tab.getAXState() lists them)` : display;
+}
+
+const RUN_STEPS = new Set(["click", "fill", "select", "check", "press", "type", "clickAt", "goto", "waitFor", "sleep"]);
+const SPREAD_STEPS = new Set(["fill", "select", "check"]);
+const RUN_USAGE = 'tab.run takes a list of steps: [["click", "Compose"], ["fill", "To", "a@b.c"], { press: "Enter" }, { waitFor: "Sent" }]';
+
+export function runSteps(steps) {
+  if (!Array.isArray(steps) || !steps.length) throw new Error(RUN_USAGE);
+  return steps.map((step, i) => {
+    let name, args;
+    if (Array.isArray(step)) [name, ...args] = step;
+    else if (isObject(step) && Object.keys(step).length === 1) {
+      [[name, args]] = Object.entries(step);
+      args = SPREAD_STEPS.has(name) && Array.isArray(args) ? args : [args];
+    }
+    if (!RUN_STEPS.has(name)) throw new Error(`tab.run step ${i + 1} (${inspect(name)}): use one of ${[...RUN_STEPS].join(", ")}. ${RUN_USAGE}`);
+    return { name, args };
+  });
+}
+
+const stepLabel = ({ name, args }) => `${name}(${args.map((a, j) => (name === "fill" || name === "type") && j === (name === "fill" ? 1 : 0) ? '"…"' : inspect(a, { depth: 1, breakLength: Infinity })).join(", ")})`.slice(0, 120);
+
 export const renderTabSnapshot = (tabId, snap, options) => renderTabParts(tabId, snap, options).display;
 
 function resizeJpeg(bytes, maxEdge) {
@@ -189,10 +217,17 @@ export function createTabs(ctx) {
       if (line) return { index: Number(line[1]) };
       if (!isLabel(target)) throw new Error(`Pass an element number from the latest tab state or its label text, got ${target === undefined ? "undefined (a variable or property you passed has no value)" : inspect(target, { depth: 1 })}`);
       const first = (await snapshot(600, 0)).elements ?? [];
-      try { return pickElement(first, target, purpose); }
-      catch (error) {
-        if (first.length < 600 || /matches \d+ elements/.test(error.message)) throw error;
-        return pickElement((await snapshot(5000, 0)).elements ?? [], target, purpose);
+      try {
+        if (first.length < 600) return pickElement(first, target, purpose);
+        try { return pickElement(first, target, purpose, { loose: false }); }
+        catch (error) {
+          if (/matches \d+ elements/.test(error.message)) throw error;
+          return pickElement((await snapshot(5000, 0)).elements ?? [], target, purpose);
+        }
+      } catch (error) {
+        const learned = /^No (element|field) labeled/.test(error.message) ? ctx.recipes?.hint(known.url) : "";
+        if (learned) error.message = `${error.message} ${learned}`;
+        throw error;
       }
     }
     async function act(action, target, value, purpose = "click") {
@@ -201,6 +236,7 @@ export function createTabs(ctx) {
       ctx.dirty.add(binding);
       if (action !== "fill") settleNext = true;
       let result;
+      const learn = () => { if (isLabel(target) && element.label) ctx.recipes?.record(known.url, action, element); };
       try { result = await quiet(action, element.index, value); }
       catch (error) {
         if (action !== "fill" || !ILLEGAL_INVOCATION.test(String(error?.message))) throw error;
@@ -210,8 +246,10 @@ export function createTabs(ctx) {
           await press("cmd+a");
           await (value ? type(value, { insert: true }) : press("Backspace"));
         });
+        learn();
         return "ok";
       }
+      if (!result?.error) learn();
       return result?.clicked || result?.filled || result?.selected || result?.checked ? "ok" : result;
     }
     async function settled(options = {}) {
@@ -307,7 +345,8 @@ export function createTabs(ctx) {
       lastText = snap.text ?? "";
       lastUrl = snap.url;
       const extra = previousText != null && !full ? textChanges(previousText, lastText) : [];
-      return ctx.present(key, parts.state, { ...options, full, display: parts.display, extra });
+      const compact = options.compact ? compactTabParts(tabId, snap) : undefined;
+      return ctx.present(key, parts.state, { ...options, full, display: parts.display, extra, compact });
     }
     async function sendInput(commands) {
       if (!commands.length) return "ok";
@@ -517,6 +556,20 @@ export function createTabs(ctx) {
       },
       login,
       waitFor,
+      async run(steps, options = {}) {
+        const plan = runSteps(steps);
+        for (const [i, step] of plan.entries()) {
+          try { await (step.name === "sleep" ? sleep(Number(step.args[0]) || 0) : binding[step.name](...step.args)); }
+          catch (error) {
+            ctx.dirty.add(binding);
+            const done = i ? `steps 1–${i} ran; ` : "";
+            if (error instanceof Error) error.message = `tab.run step ${i + 1}/${plan.length} ${stepLabel(step)} failed (${done}state follows): ${error.message}`;
+            throw error;
+          }
+        }
+        if (options.state === false) return "ok";
+        return binding.getAXState({ auto: true, compact: options.state !== "full" });
+      },
       press,
       type,
       clickAt,
@@ -652,7 +705,10 @@ export function createTabs(ctx) {
       const { binding, baseline, download: wasDownload } = await created(url, options);
       if (wasDownload) return binding;
       if (options.state !== false) await binding.getAXState({ full: true, viewport: options.viewport });
-      else ctx.write((await baseline()).split("\n").filter((line, i) => i === 0 || line.startsWith("(bot check page")).join("\n"), "cua.state");
+      else {
+        const learned = ctx.recipes?.hint(binding.url);
+        ctx.write([...(await baseline()).split("\n").filter((line, i) => i === 0 || line.startsWith("(bot check page")), ...(learned ? [learned] : [])].join("\n"), "cua.state");
+      }
       if (options.text) await binding.read(typeof options.text === "string" ? options.text : null);
       if (options.shot) await binding.screenshot(isObject(options.shot) ? options.shot : { maxEdge: 800 });
       return binding;

@@ -4,7 +4,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createCua } from "../api.mjs";
-import { findSubmit, loginFields, pickElement, textChanges } from "../elements.mjs";
+import { findSubmit, loginFields, looseText, nearest, pickElement, similarity, textChanges } from "../elements.mjs";
+import { createRecipes } from "../recipes.mjs";
+import { runSteps } from "../tab.mjs";
 
 const PAGES = {
   "https://site.test/article": () => ({
@@ -45,6 +47,25 @@ const PAGES = {
     text: "Two-step verification",
   }),
   "https://site.test/wall": () => ({ title: "Just a moment...", elements: [], text: "Verify you are human by completing the action below." }),
+  "https://site.test/hub": () => ({
+    title: "Hub",
+    elements: [
+      { tag: "a", label: "Big list", href: "https://site.test/big", onClick: (page, browser) => browser.navigateLater("https://site.test/big", 10) },
+      { tag: "input", type: "text", label: "Search…" },
+      { tag: "button", label: "Sign-In" },
+      { tag: "button", label: "Créer un compte" },
+      { tag: "button", label: "Save draft" },
+      { tag: "button", label: "Delete" },
+      { tag: "button", label: "Delete all" },
+      { tag: "input", type: "email", label: "Email address" },
+    ],
+    text: "Hub",
+  }),
+  "https://site.test/big": () => ({
+    title: "Big",
+    elements: Array.from({ length: 60 }, (_, i) => ({ tag: "button", label: `Row ${i}`, inViewport: i < 40 })),
+    text: "Big page\n" + "lorem ipsum ".repeat(200),
+  }),
   "https://site.test/welcome": () => ({ title: "Welcome", elements: [{ tag: "a", label: "Sign out", href: "https://site.test/login" }], text: "Welcome back" }),
 };
 
@@ -138,8 +159,9 @@ function fakeBrowser() {
           return { url: tab.url, text: `${tab.page.text}\n\n\n\n${"word ".repeat(3000)}` };
         }
         const el = tab.page.elements[params.selector];
-        if (params.action === "click") { el.onClick?.(tab.page, browser); return { clicked: {} }; }
-        if (params.action === "fill" || params.action === "select") { tab.page.values[el.index] = params.value; return { filled: {} }; }
+        const described = { tag: el.tag, ...(el.type ? { type: el.type } : {}), label: el.label };
+        if (params.action === "click") { el.onClick?.(tab.page, browser); return { clicked: described }; }
+        if (params.action === "fill" || params.action === "select") { tab.page.values[el.index] = params.value; return { filled: described }; }
         if (params.action === "check") { el.checked = params.value; return { checked: {} }; }
       }
       throw new Error(`No handler registered for method: ${name}`);
@@ -164,11 +186,11 @@ function fakeBrowser() {
   return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, batches, set findSupported(v) { findSupported = v; } };
 }
 
-function harness({ budget } = {}) {
+function harness({ budget, recipes = createRecipes({ file: "off" }) } = {}) {
   const browser = fakeBrowser();
   let lines = [];
   const output = { write: value => lines.push(String(value)), emitImage: async () => lines.push("[image]") };
-  const { api: cua, flushDirty, beginCall, endCall } = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS", budget });
+  const { api: cua, flushDirty, beginCall, endCall } = createCua({ rpc: browser.rpc, output: () => output, documentation: "DOCS", budget, recipes });
   const call = async fn => {
     lines = [];
     beginCall();
@@ -540,4 +562,197 @@ test("snapshot and read recover from transient frame-not-ready, error pages, fro
   assert.deepEqual(inserted, ["hello custom textbox"]);
   await endCall();
   assert.equal(attached.size, 0);
+});
+
+const hubElements = () => PAGES["https://site.test/hub"]().elements.map((e, index) => ({ ...e, index, visible: true }));
+
+test("label matching ignores case, punctuation, accents, role words and word order, and only then", () => {
+  const els = hubElements();
+  assert.equal(pickElement(els, "sign in").index, 2);
+  assert.throws(() => pickElement(els, "SIGN-IN button"), /No element labeled "SIGN-IN button"; similar: 2 button "Sign-In"/);
+  assert.equal(pickElement(els, "creer un compte").index, 3);
+  assert.equal(pickElement(els, "draft save").index, 4);
+  assert.equal(pickElement(els, "search", "fill").index, 1);
+  assert.equal(pickElement(els, "email-address", "fill").index, 7);
+  assert.throws(() => pickElement(els, "Email address field", "fill"), /similar: 7 textbox "Email address"/);
+  assert.equal(pickElement(els, "Delete").index, 5);
+  assert.throws(() => pickElement(els, "Delete everything"), /No element labeled "Delete everything"; similar: 5 button "Delete"; 6 button "Delete all"/);
+});
+
+test("role words in a needle never redirect the click to a shorter label", () => {
+  const els = [{ index: 0, tag: "button", label: "Copy" }, { index: 1, tag: "button", label: "Delete" }, { index: 2, tag: "button", label: "Delete account" }, { index: 3, tag: "button", label: "Cancel" }].map(e => ({ ...e, visible: true }));
+  assert.throws(() => pickElement(els, "Copy link"), /No element labeled "Copy link"/);
+  assert.throws(() => pickElement(els, "Delete tab"), /No element labeled "Delete tab"/);
+  assert.throws(() => pickElement(els.filter(e => e.index !== 1), "Delete tab"), /No element labeled "Delete tab"/);
+});
+
+test("an exact match past the first 600 elements wins over a loose match inside them", async () => {
+  PAGES["https://site.test/long"] = () => ({ title: "Long", elements: Array.from({ length: 700 }, (_, i) => ({ tag: "button", label: i === 5 ? "Copy-link!" : i === 650 ? "Copy link" : `Filler ${i}` })), text: "Long" });
+  const { cua, browser } = harness();
+  const tab = await cua.open("https://site.test/long", { state: false });
+  const clicked = [];
+  browser.tabs.get(tab.id).page.elements.forEach(e => { e.onClick = () => clicked.push(e.index); });
+  await tab.click("Copy link");
+  assert.deepEqual(clicked, [650]);
+});
+
+test("previous exact matches keep the same element, and ambiguity still refuses", () => {
+  const els = hubElements();
+  for (const [needle, index] of [["Big list", 0], ["Sign-In", 2], ["Save draft", 4], ["Save", 4], ["Delete all", 6], ["Créer", 3]]) assert.equal(pickElement(els, needle).index, index, needle);
+  assert.throws(() => pickElement(els, "Del"), /matches 2 elements/);
+  const dup = [{ index: 0, tag: "button", label: "Sign-in" }, { index: 1, tag: "a", label: "Sign_in", href: "/x" }];
+  assert.throws(() => pickElement(dup, "sign in"), /matches 2 elements/);
+});
+
+test("a typo never acts and lists the top five nearest labels", () => {
+  const els = [...hubElements(), ...["Archive", "Archived", "Report spam", "Reply", "Reply all", "Forward"].map((label, i) => ({ index: 20 + i, tag: "button", label, visible: true }))];
+  assert.throws(() => pickElement(els, "Sigm in"), /No element labeled "Sigm in"; similar: 2 button "Sign-In"/);
+  const error = (() => { try { pickElement(els, "Repyl al"); } catch (e) { return e.message; } })();
+  assert.match(error, /similar: 24 button "Reply all"; 23 button "Reply"/);
+  assert.ok((error.match(/\d+ button/g) ?? []).length <= 5);
+  assert.throws(() => pickElement(els, "zzqx"), /^Error: No element labeled "zzqx"; read the state/);
+});
+
+test("similarity and nearest rank whole-word and bigram overlap", () => {
+  assert.equal(looseText("  Créer — un  Compte! "), "creer un compte");
+  assert.equal(similarity("Sign in", "sign-in"), 1);
+  assert.ok(similarity("Compose", "Compose email") > similarity("Compose", "Contacts"));
+  assert.deepEqual(nearest(["Inbox", "Sent", "Drafts", "Spam"], "draft", k => [k]), ["Drafts"]);
+});
+
+test("tab.run runs steps in order and returns one compact digest instead of the full re-read", async () => {
+  const { cua, call } = harness();
+  await call(async () => { globalThis.hub = await cua.open("https://site.test/hub", { state: false }); });
+  let value;
+  const out = await call(async () => { value = await globalThis.hub.run([["fill", "Search", "cats"], { click: "Big list" }, { waitFor: "Big page" }]); });
+  assert.equal(out, value);
+  assert.match(out, /^Tab 100 "Big" https:\/\/site\.test\/big/);
+  assert.match(out, /Text \(untrusted\): Big page/);
+  assert.equal((out.match(/^\d+ button "Row/gm) ?? []).length, 25);
+  assert.match(out, /\(35 more elements: tab\.getAXState\(\) lists them\)/);
+  assert.ok(out.length < 1200, `digest is ${out.length} chars`);
+  const again = await call(() => globalThis.hub.run([["click", "Row 3"]]));
+  assert.match(again, /^\(no change: 60 elements\)$/);
+  const full = await call(() => globalThis.hub.getAXState());
+  assert.match(full, /59 button "Row 59"/);
+  assert.doesNotMatch(full, /more elements/);
+  assert.match(await call(() => globalThis.hub.getAXState()), /^\(no change: 60 elements\)$/);
+});
+
+test("the default auto re-read after the same steps is unchanged (full state)", async () => {
+  const { cua, call } = harness();
+  await call(async () => { globalThis.hubB = await cua.open("https://site.test/hub", { state: false }); });
+  const out = await call(async () => { await globalThis.hubB.fill("Search", "cats"); await globalThis.hubB.click("Big list"); await globalThis.hubB.waitFor("Big page"); });
+  assert.match(out, /59 button "Row 59"/);
+  assert.doesNotMatch(out, /more elements/);
+});
+
+test("tab.run on an unchanged URL shows the diff and text changes, state:false returns ok", async () => {
+  const { cua, call } = harness();
+  await call(async () => { globalThis.art = await cua.open("https://site.test/article"); });
+  let out = await call(() => globalThis.art.run([["click", "Show details"]]));
+  assert.match(out, /\(elements unchanged\)/);
+  assert.match(out, /Text \+ Details shown: 42/);
+  let value;
+  out = await call(async () => { value = await globalThis.art.run([{ click: "Share" }], { state: false }); });
+  assert.equal(value, "ok");
+  out = await call(() => globalThis.art.run([["click", "Share"]], { state: "full" }));
+  assert.doesNotMatch(out, /more elements/);
+});
+
+test("tab.run names the failing step, hides filled values, and the end-of-call state follows", async () => {
+  const { cua, call } = harness();
+  await call(async () => { globalThis.hubC = await cua.open("https://site.test/hub", { state: false }); });
+  let error;
+  const out = await call(async () => { try { await globalThis.hubC.run([["fill", "Search", "secret words"], ["click", "Sign up now"]]); } catch (e) { error = e; } });
+  assert.match(error.message, /^tab\.run step 2\/2 click\('Sign up now'\) failed \(steps 1–1 ran; state follows\): No element labeled "Sign up now"/);
+  assert.doesNotMatch(error.message, /secret words/);
+  assert.match(out, /~ 1 textbox "Search…" value=/);
+  const fillFail = await call(async () => { try { await globalThis.hubC.run([["fill", "Nope", "secret words"]]); } catch (e) { error = e; } });
+  assert.match(error.message, /step 1\/1 fill\('Nope', "…"\) failed \(state follows\)/);
+  assert.match(fillFail, /no change|elements unchanged|diff/);
+});
+
+test("tab.run validates every step before running any", async () => {
+  assert.throws(() => runSteps([]), /tab\.run takes a list of steps/);
+  assert.throws(() => runSteps([["click", "a"], ["evaluate", "x"]]), /step 2 .*use one of click, fill/);
+  assert.throws(() => runSteps([{ click: "a", fill: "b" }]), /step 1/);
+  assert.deepEqual(runSteps([{ fill: ["To", "x"] }, { press: ["cmd+a", "Backspace"] }, ["press", "Enter", { repeat: 2 }], { check: "Agree" }, { sleep: 10 }]).map(s => [s.name, s.args]),
+    [["fill", ["To", "x"]], ["press", [["cmd+a", "Backspace"]]], ["press", ["Enter", { repeat: 2 }]], ["check", ["Agree"]], ["sleep", [10]]]);
+  const { cua, call, browser } = harness();
+  await call(async () => { globalThis.hubD = await cua.open("https://site.test/hub", { state: false }); });
+  const before = browser.calls.quietAction;
+  await assert.rejects(globalThis.hubD.run([["click", "Sign-In"], ["frobnicate"]]), /step 2/);
+  assert.equal(browser.calls.quietAction, before);
+});
+
+test("recipes learn targets per site, skip private labels, and hint on a miss and on a quiet open", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-recipes-"));
+  const file = path.join(dir, "recipes.json");
+  try {
+    const first = harness({ recipes: createRecipes({ file }) });
+    await first.call(async () => {
+      const tab = await first.cua.open("https://site.test/hub", { state: false });
+      await tab.click("Sign in");
+      await tab.click(2);
+      await tab.fill("Email address", "a@b.c");
+      await tab.click("Big list");
+    });
+    const store = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(Object.keys(store), ["https://site.test"]);
+    assert.deepEqual(Object.fromEntries(Object.entries(store["https://site.test"]).map(([k, v]) => [k, v.n])), { "click|button|Sign-In": 1, "fill|textbox|Email address": 1 });
+    assert.doesNotMatch(readFileSync(file, "utf8"), /Big list/);
+    assert.doesNotMatch(readFileSync(file, "utf8"), /a@b\.c/);
+
+    const second = harness({ recipes: createRecipes({ file }) });
+    let out = await second.call(async () => { globalThis.hubE = await second.cua.open("https://site.test/hub", { state: false }); });
+    assert.match(out, /\(worked here before: click button "Sign-In" ×1 · .*fill textbox "Email address" ×1/);
+    await assert.rejects(globalThis.hubE.click("Log out"), /No element labeled "Log out".*\(worked here before: click button "Sign-In"/);
+    out = await second.call(() => second.cua.recipe("site.test"));
+    assert.match(out, /^https:\/\/site\.test: (click button "Sign-In" ×1|fill textbox "Email address" ×1)( · |$)/);
+    out = await second.call(() => second.cua.recipe("nowhere.test"));
+    assert.equal(out, "(nothing learned for this site yet)");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("recipe saves merge counts from separate sessions and drop stale entries", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-recipes-merge-"));
+  const file = path.join(dir, "r.json");
+  try {
+    let t = 1_000;
+    const a = createRecipes({ file, now: () => t }), b = createRecipes({ file, now: () => t });
+    const save = { tag: "button", label: "Save" };
+    a.record("https://x.test/a", "click", save);
+    b.record("https://x.test/b", "click", save);
+    b.record("https://x.test/b", "click", { tag: "button", label: "Order 123456" });
+    b.record("https://x.test/b", "fill", { tag: "input", type: "password", label: "Secret" });
+    b.record("https://x.test/b", "fill", { tag: "input", type: "text", label: "Rent for March", value: "Rent for March" });
+    b.record("https://x.test/b", "click", { tag: "button", label: "one two three four five six" });
+    b.record("https://x.test/b", "click", { tag: "a", label: "Valencia Tan" });
+    b.record("https://x.test/b", "fill", { tag: "div", label: "Rent due Friday" });
+    b.record("about:blank", "click", save);
+    a.save(); b.save();
+    assert.deepEqual(a.list("https://x.test").map(s => s.targets), [[{ action: "click", role: "button", label: "Save", uses: 2 }]]);
+    t += 61 * 24 * 3600 * 1000;
+    a.record("https://y.test", "click", save);
+    a.save();
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, "utf8"))), ["https://y.test"]);
+    const off = createRecipes({ file: "off" });
+    off.record("https://y.test", "click", save);
+    off.save();
+    assert.deepEqual(off.list(), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("concurrent recipe saves from separate processes keep every count", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-recipes-race-"));
+  const file = path.join(dir, "r.json");
+  const script = `import { createRecipes } from ${JSON.stringify(new URL("../recipes.mjs", import.meta.url).href)};
+const r = createRecipes({ file: ${JSON.stringify(file)} });
+for (let i = 0; i < 100; i++) { r.record("https://race.test", "click", { tag: "button", label: "Go" }); r.save(); }`;
+  try {
+    const { spawn } = await import("node:child_process");
+    await Promise.all(Array.from({ length: 4 }, () => new Promise((res, rej) => spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" }).once("exit", c => c === 0 ? res() : rej(new Error(`exit ${c}`))))));
+    assert.equal(JSON.parse(readFileSync(file, "utf8"))["https://race.test"]["click|button|Go"].n, 400);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
