@@ -12,8 +12,18 @@ Claude ── stdio (or ssh from Yoga) ── cua-mcp.mjs
 ```
 
 - Every state read is numbered elements; re-reads are diffs; targets acted on are re-read at the end of a call.
-- Label targets (`tab.click("Save")`, `app.click("Send")`) throw with the candidates when ambiguous.
-- `cua.open`, `tab.login`, `tab.read`, `cua.use(module)` are the high-level helpers.
+- Label targets (`tab.click("Save")`, `app.click("Send")`) match exactly first, then ignoring case, punctuation, accents,
+  role words ("Save button") and word order; one match acts, several throw with the candidates, none throws with the
+  five nearest labels. A typo never acts.
+- `tab.run([...steps])` runs click/fill/select/check/press/type/clickAt/goto/waitFor/sleep in order and returns one
+  compact digest: the diff when the page stayed, else url, title, 300 chars of text and the first 25 visible elements
+  (the next `getAXState()` lists the rest). A failing step is named; the state follows at the end of the call.
+- `recipes.mjs`: labels that worked per site (`~/.local/share/cua/recipes.json`, `CUA_RECIPES_FILE=off` disables), learned
+  from successful clicks and fills; no values, links only when targeted by label, nothing with `@`, long digit runs or
+  password fields. Shown by `cua.recipe(url?)`, on a label miss and on `cua.open(url, { state: false })`.
+- `cua.open`, `tab.login`, `tab.read`, `tab.run`, `cua.use(module)` are the high-level helpers.
+- Yoga's relay probes the Mac's ssh port while ssh connects; no answer in 2.5 s (`CUA_RELAY_PROBE_MS`) fails the call
+  at once with a pointer to `yoga-browser` instead of waiting out two 10 s ssh timeouts.
 
 Tests: `node --test tests/*.test.mjs`. Lint: `node lint.mjs`. Bench: `bench/compare.sh`, `bench/footprint.mjs`.
 

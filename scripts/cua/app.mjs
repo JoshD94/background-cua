@@ -1,4 +1,5 @@
 import { inspect } from "node:util";
+import { looseText, nearest } from "./elements.mjs";
 import { imageSize, imagesOf, isLabel, isObject, pick, textOf } from "./util.mjs";
 
 const matchLine = m => `${m.element_index ?? m.index} ${m.role ?? ""} ${JSON.stringify(m.title ?? m.text ?? m.value ?? m.description ?? "")}`.trim();
@@ -42,7 +43,15 @@ export function createApps(ctx) {
         if (chosen) return String(chosen.element_index ?? chosen.index);
         throw new Error(`"${spec.text}" matches ${matches.length} elements: ${matches.slice(0, 6).map(matchLine).join("; ")}. Pass the number or { text, role, nth }`);
       }
-      throw new Error(`No element labeled "${spec.text}"; read the state or app.query("…")`);
+      const words = [...new Set(looseText(spec.text).split(" ").filter(w => w.length >= 3))].slice(0, 3);
+      const seen = new Map();
+      for (const word of words) for (const m of await query({ ...spec, text: word }, false, 20).catch(() => [])) seen.set(m.element_index ?? m.index, m);
+      const candidates = [...seen.values()];
+      const labelsOf = m => [m.title, m.text, m.value, m.description];
+      const same = candidates.filter(m => labelsOf(m).some(l => l && looseText(l) === looseText(spec.text)));
+      if (same.length === 1 && spec.nth === undefined) return String(same[0].element_index ?? same[0].index);
+      const near = nearest(candidates, spec.text, labelsOf).map(matchLine);
+      throw new Error(`No element labeled "${spec.text}"${near.length ? `; similar: ${near.join("; ")}` : ""}; read the state or app.query("…")`);
     }
     binding = Object.freeze({
       kind: "app",

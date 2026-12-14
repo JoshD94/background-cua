@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createApps } from "./app.mjs";
+import { createRecipes } from "./recipes.mjs";
 import { createTabs } from "./tab.mjs";
 import { diffStates } from "./tree-diff.mjs";
 import { imageSize, imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
 
 const BUNDLED_MODULES = fileURLToPath(new URL("./modules/", import.meta.url));
 const MODULE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const COMPACT_DIFF_LINES = 30;
 const userModulesDir = () => process.env.CUA_MODULES_DIR || path.join(os.homedir(), ".local/share/cua/modules");
 
 function checkModuleName(name) {
@@ -19,10 +21,11 @@ function windowTarget(target) {
   return { ...pick(target, ["app", "title", ["windowId", "window_id"], "window_id"]) };
 }
 
-export function createCua({ rpc, output, documentation, budget = () => Infinity }) {
+export function createCua({ rpc, output, documentation, budget = () => Infinity, recipes = createRecipes() }) {
   const lastState = new Map();
   const seen = new Set();
   const dirty = new Set();
+  const partial = new Set();
   const attached = new Set();
   const shots = new Map();
   let docsShown = false;
@@ -32,16 +35,21 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
 
   function present(key, text, options = {}) {
     const previous = lastState.get(key);
-    lastState.set(key, text);
     let shown = options.display ?? text;
-    if (!options.full && previous != null && (seen.has(key) || options.auto)) {
+    let full = true;
+    const unseen = partial.has(key) && !options.compact && !options.auto;
+    if (!options.full && !unseen && previous != null && (seen.has(key) || options.auto)) {
       const d = diffStates(previous, text);
+      full = d.full || (options.compact && d.text.split("\n").length > COMPACT_DIFF_LINES);
       shown = d.full ? shown : d.text;
       if (!d.full && options.extra?.length) {
         const untouched = d.stats.added + d.stats.removed + d.stats.changed === 0;
         shown = [untouched ? shown.replace(/^\(no change[^\n]*\)$/m, "(elements unchanged)") : shown, ...options.extra].join("\n");
       }
     }
+    if (full && options.compact) { shown = options.compact; partial.add(key); }
+    else if (full) partial.delete(key);
+    lastState.set(key, text);
     if (options.emit !== false) write(shown, "cua.state");
     if (!options.baseline) seen.add(key);
     return options.emit !== false ? echo(shown) : shown;
@@ -68,7 +76,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
   }
 
   const ctx = {
-    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots,
+    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots, recipes,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => { tabsUsed = true; return rpc(`obu:${method}`, params, timeoutMs); },
     host: (name, params, timeoutMs) => { if (name === "fillAppCredential") appsUsed = true; return rpc(`host:${name}`, params, timeoutMs); },
@@ -78,7 +86,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
       write(documentation, "cua.docs");
     },
     forget(prefix) {
-      for (const key of [...lastState.keys()]) if (key.startsWith(prefix)) { lastState.delete(key); seen.delete(key); }
+      for (const key of [...lastState.keys()]) if (key.startsWith(prefix)) { lastState.delete(key); seen.delete(key); partial.delete(key); }
     },
     async capture(target, options = {}) {
       return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), options);
@@ -168,6 +176,13 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
       writeFileSync(file, String(source));
       return file;
     },
+    recipe(site, options = {}) {
+      const where = site?.kind === "tab" ? site.url : site;
+      const sites = recipes.list(where ?? null).slice(0, where == null ? 15 : 3);
+      if (options.emit === false) return sites;
+      write(sites.map(s => `${s.origin}: ${recipes.line(s)}`).join("\n") || "(nothing learned for this site yet)", "cua.recipe");
+      return echo(sites);
+    },
     sleep,
     async waitFor(predicate, { timeout = 10_000, interval = 200 } = {}) {
       if (typeof predicate !== "function") throw new Error("cua.waitFor(fn) takes a function that returns a truthy value when done; for page text use tab.waitFor(\"text\")");
@@ -196,6 +211,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity 
   }
 
   async function endCall() {
+    recipes.save();
     const tabIds = [...attached];
     attached.clear();
     await Promise.all(tabIds.map(tabId => ctx.obu("detach", { tabId }, 5000).catch(() => {})));

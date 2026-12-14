@@ -18,7 +18,9 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   - `calllog.mjs` + `cua-report.mjs`: one JSONL line per call (method that threw, time per method, error source from
     `errors.mjs`); `janitor.mjs` closes agent tabs unused for 5 min; `app-lock.mjs` serializes concurrent native app sessions with a cross-process per-app FIFO lock.
   - `remote-relay.mjs`: Yoga's `cua-mcp` (stdio over ssh); a dropped link is reopened on the next call instead of
-    leaving the MCP server disconnected for the rest of the Claude session.
+    leaving the MCP server disconnected for the rest of the Claude session. A TCP probe of the Mac's ssh port fails a
+    sleeping Mac in 2.5 s with a `yoga-browser` hint.
+  - `recipes.mjs`: per-site labels that worked (`cua.recipe`), stored on the Mac in `~/.local/share/cua/recipes.json`.
   - `host-ops.mjs`: credential fills with guards and tab recording, on the host side of the REPL.
   - `modules/`: bundled `cua.use()` recipes. `bench/`: task bench and footprint. `tests/`: node tests.
 - `apps/OpenComputerUse` + `packages/OpenComputerUseKit`: the signed native app (accessibility tree, actions,

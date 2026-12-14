@@ -43,6 +43,12 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   if (name === "click") { selected = Number(a.element_index); return text("clicked"); }
   if (name === "window_capture") return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: png, mimeType: "image/png" }, { type: "text", text: `window 42 captured` }] } });
   if (name === "window_record") return text(JSON.stringify(a.action === "start" ? { id: "r1", path: "/tmp/r1.mp4" } : a.action === "list" ? [] : { id: a.id, path: "/tmp/r1.mp4", seconds: 1, bytes: 10 }));
+  if (name === "query" && a.app === "Rows") {
+    const all = [{ element_index: "31", role: "text field", title: "Name" }, { element_index: "32", role: "checkbox", title: "I agree" }, ...Array.from({ length: 30 }, (_, i) => ({ element_index: String(i + 1), role: "row", title: `Item ${i + 1}` }))];
+    const t = String(a.text ?? "").toLowerCase();
+    const matches = all.filter(m => a.exact ? m.title.toLowerCase() === t : m.title.toLowerCase().includes(t)).slice(0, a.limit ?? 50);
+    return text(JSON.stringify({ matches, truncated: false, stop_reason: "complete" }));
+  }
   if (name === "query") return text(JSON.stringify({ matches: [{ element_index: "7", role: "row", title: "Item 7" }], truncated: false, stop_reason: "complete" }));
   return text("ok");
 });
