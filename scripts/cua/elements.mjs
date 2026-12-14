@@ -27,7 +27,7 @@ const isFillable = e => isTextInput(e) || isPassword(e) || e.tag === "textarea" 
 const shown = e => e.visible !== false;
 const describe = e => `${e.index} ${tabRole(e)}${e.label ? ` "${clip(e.label, 50)}"` : ""}`;
 
-export function pickElement(elements, target, purpose = "click") {
+export function pickElement(elements, target, purpose = "click", { loose: useLoose = true } = {}) {
   const spec = typeof target === "string" ? { text: target } : target ?? {};
   const needle = norm(spec.text);
   if (!needle) throw new Error("Pass an element number from the latest state or its label text");
@@ -36,13 +36,12 @@ export function pickElement(elements, target, purpose = "click") {
   const keys = e => [e.label, ...(purpose === "fill" ? [e.name, e.id] : [])].filter(Boolean).map(norm);
   const exactTiers = [k => k === needle, k => k.startsWith(needle), k => k.includes(needle)];
   const loose = looseText(spec.text);
-  const bare = looseText(stripRoleWords(spec.text));
-  const tokens = bare.split(" ").filter(Boolean);
+  const tokens = loose.split(" ").filter(Boolean);
   const looseCache = new Map();
   const looseKeys = e => { let k = looseCache.get(e); if (!k) looseCache.set(e, k = keys(e).map(looseText)); return k; };
-  const looseTiers = !loose ? [] : [
-    e => looseKeys(e).some(k => k === loose || (bare && k === bare)),
-    e => looseKeys(e).some(k => (` ${k} `).includes(` ${loose} `) || (bare && (` ${k} `).includes(` ${bare} `))),
+  const looseTiers = !loose || !useLoose ? [] : [
+    e => looseKeys(e).some(k => k === loose),
+    e => looseKeys(e).some(k => (` ${k} `).includes(` ${loose} `)),
     e => tokens.length > 1 && looseKeys(e).some(k => { const have = new Set(k.split(" ")); return tokens.every(t => have.has(t)); }),
   ];
   const tiers = [...exactTiers.map(tier => e => keys(e).some(tier)), ...looseTiers];
@@ -57,7 +56,7 @@ export function pickElement(elements, target, purpose = "click") {
     if (new Set(found.map(e => `${tabRole(e)}|${norm(e.label)}|${e.href ?? ""}`)).size === 1) return found[0];
     throw new Error(`"${spec.text}" matches ${found.length} elements: ${found.slice(0, 6).map(describe).join("; ")}. Pass the number or { text, role, nth }`);
   }
-  const near = nearest(pool.filter(shown), spec.text, e => keys(e)).map(describe);
+  const near = nearest(pool.filter(shown), stripRoleWords(spec.text) || spec.text, e => keys(e)).map(describe);
   throw new Error(`No ${purpose === "fill" ? "field" : "element"} labeled "${spec.text}"${near.length ? `; similar: ${near.join("; ")}` : ""}; read the state or tab.query("…")`);
 }
 

@@ -68,7 +68,7 @@ export function runSteps(steps) {
       [[name, args]] = Object.entries(step);
       args = SPREAD_STEPS.has(name) && Array.isArray(args) ? args : [args];
     }
-    if (!RUN_STEPS.has(name)) throw new Error(`tab.run step ${i + 1} ${inspect(step, { depth: 2, breakLength: Infinity })}: use one of ${[...RUN_STEPS].join(", ")}. ${RUN_USAGE}`);
+    if (!RUN_STEPS.has(name)) throw new Error(`tab.run step ${i + 1} (${inspect(name)}): use one of ${[...RUN_STEPS].join(", ")}. ${RUN_USAGE}`);
     return { name, args };
   });
 }
@@ -218,9 +218,10 @@ export function createTabs(ctx) {
       if (!isLabel(target)) throw new Error(`Pass an element number from the latest tab state or its label text, got ${target === undefined ? "undefined (a variable or property you passed has no value)" : inspect(target, { depth: 1 })}`);
       const first = (await snapshot(600, 0)).elements ?? [];
       try {
-        try { return pickElement(first, target, purpose); }
+        if (first.length < 600) return pickElement(first, target, purpose);
+        try { return pickElement(first, target, purpose, { loose: false }); }
         catch (error) {
-          if (first.length < 600 || /matches \d+ elements/.test(error.message)) throw error;
+          if (/matches \d+ elements/.test(error.message)) throw error;
           return pickElement((await snapshot(5000, 0)).elements ?? [], target, purpose);
         }
       } catch (error) {
@@ -235,10 +236,7 @@ export function createTabs(ctx) {
       ctx.dirty.add(binding);
       if (action !== "fill") settleNext = true;
       let result;
-      const learn = done => {
-        const described = [done?.clicked, done?.filled, done?.selected, done?.checked].find(d => isObject(d) && d.label);
-        ctx.recipes?.record(known.url, action, described ?? element, isLabel(target));
-      };
+      const learn = () => { if (isLabel(target) && element.label) ctx.recipes?.record(known.url, action, element); };
       try { result = await quiet(action, element.index, value); }
       catch (error) {
         if (action !== "fill" || !ILLEGAL_INVOCATION.test(String(error?.message))) throw error;
@@ -248,10 +246,10 @@ export function createTabs(ctx) {
           await press("cmd+a");
           await (value ? type(value, { insert: true }) : press("Backspace"));
         });
-        learn(null);
+        learn();
         return "ok";
       }
-      if (!result?.error) learn(result);
+      if (!result?.error) learn();
       return result?.clicked || result?.filled || result?.selected || result?.checked ? "ok" : result;
     }
     async function settled(options = {}) {

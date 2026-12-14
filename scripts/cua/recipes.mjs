@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { tabRole } from "./elements.mjs";
@@ -17,13 +17,28 @@ export function originOf(url) {
   } catch { return null; }
 }
 
-export function learnable(element, viaLabel) {
+export function learnable(element) {
   const label = String(element?.label ?? "").replace(/\s+/g, " ").trim();
-  if (!label || label.length > 40 || PRIVATE.test(label)) return null;
+  if (!label || label.length > 40 || label.split(" ").length > 5 || PRIVATE.test(label)) return null;
+  if (element.value != null && String(element.value).replace(/\s+/g, " ").trim().slice(0, 120) === label.slice(0, 120)) return null;
   if (element.tag === "input" && String(element.type ?? "").toLowerCase() === "password") return null;
-  const role = tabRole(element);
-  if (!viaLabel && role === "link") return null;
-  return { label, role };
+  return { label, role: tabRole(element) };
+}
+
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function locked(file, fn) {
+  const lock = `${file}.lock`;
+  for (let i = 0; ; i++) {
+    try { mkdirSync(lock); break; }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      try { if (Date.now() - statSync(lock).mtimeMs > 5000) rmdirSync(lock); } catch {}
+      if (i >= 100) return false;
+      pause(5);
+    }
+  }
+  try { fn(); return true; } finally { try { rmdirSync(lock); } catch {} }
 }
 
 function readStore(file) {
@@ -38,10 +53,10 @@ export function createRecipes({ file = recipesFile(), now = () => Date.now() } =
   let pending = new Map();
   const keyOf = (action, role, label) => `${action}|${role}|${label}`;
 
-  function record(url, action, element, viaLabel) {
+  function record(url, action, element) {
     if (off) return;
     const origin = originOf(url);
-    const found = origin && learnable(element, viaLabel);
+    const found = origin && learnable(element);
     if (!found) return;
     const key = `${origin}\n${keyOf(action, found.role, found.label)}`;
     pending.set(key, (pending.get(key) ?? 0) + 1);
@@ -50,24 +65,25 @@ export function createRecipes({ file = recipesFile(), now = () => Date.now() } =
   function save() {
     if (off || !pending.size) return;
     const deltas = pending;
-    pending = new Map();
-    const store = readStore(file);
-    const t = now();
-    for (const [key, n] of deltas) {
-      const [origin, entry] = key.split("\n");
-      const site = (store[origin] ??= {});
-      const was = site[entry];
-      site[entry] = { n: (was?.n ?? 0) + n, last: t };
-    }
-    for (const [origin, site] of Object.entries(store)) {
-      const kept = Object.entries(site).filter(([, v]) => t - (v?.last ?? 0) < MAX_AGE_MS).sort((a, b) => b[1].n - a[1].n || b[1].last - a[1].last).slice(0, PER_SITE);
-      if (kept.length) store[origin] = Object.fromEntries(kept); else delete store[origin];
-    }
-    try {
-      mkdirSync(path.dirname(file), { recursive: true });
+    const write = () => {
+      const store = readStore(file);
+      const t = now();
+      for (const [key, n] of deltas) {
+        const [origin, entry] = key.split("\n");
+        const site = (store[origin] ??= {});
+        site[entry] = { n: (site[entry]?.n ?? 0) + n, last: t };
+      }
+      for (const [origin, site] of Object.entries(store)) {
+        const kept = Object.entries(site).filter(([, v]) => t - (v?.last ?? 0) < MAX_AGE_MS).sort((a, b) => b[1].n - a[1].n || b[1].last - a[1].last).slice(0, PER_SITE);
+        if (kept.length) store[origin] = Object.fromEntries(kept); else delete store[origin];
+      }
       const tmp = `${file}.${process.pid}.tmp`;
       writeFileSync(tmp, JSON.stringify(store));
       renameSync(tmp, file);
+    };
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      if (locked(file, write)) pending = new Map();
     } catch {}
   }
 

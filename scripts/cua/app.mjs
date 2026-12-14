@@ -45,7 +45,7 @@ export function createApps(ctx) {
       }
       const words = [...new Set(looseText(spec.text).split(" ").filter(w => w.length >= 3))].slice(0, 3);
       const seen = new Map();
-      for (const word of words) for (const m of await query({ ...spec, text: word }, false, 20).catch(() => [])) seen.set(m.element_index ?? m.index, m);
+      for (const word of words) for (const m of await query({ ...spec, text: word }, false, 50).catch(() => [])) seen.set(m.element_index ?? m.index, m);
       const candidates = [...seen.values()];
       const labelsOf = m => [m.title, m.text, m.value, m.description];
       const same = candidates.filter(m => labelsOf(m).some(l => l && looseText(l) === looseText(spec.text)));

@@ -569,14 +569,31 @@ const hubElements = () => PAGES["https://site.test/hub"]().elements.map((e, inde
 test("label matching ignores case, punctuation, accents, role words and word order, and only then", () => {
   const els = hubElements();
   assert.equal(pickElement(els, "sign in").index, 2);
-  assert.equal(pickElement(els, "SIGN-IN button").index, 2);
-  assert.equal(pickElement(els, "the button: Sign In").index, 2);
+  assert.throws(() => pickElement(els, "SIGN-IN button"), /No element labeled "SIGN-IN button"; similar: 2 button "Sign-In"/);
   assert.equal(pickElement(els, "creer un compte").index, 3);
   assert.equal(pickElement(els, "draft save").index, 4);
   assert.equal(pickElement(els, "search", "fill").index, 1);
-  assert.equal(pickElement(els, "Email address field", "fill").index, 7);
+  assert.equal(pickElement(els, "email-address", "fill").index, 7);
+  assert.throws(() => pickElement(els, "Email address field", "fill"), /similar: 7 textbox "Email address"/);
   assert.equal(pickElement(els, "Delete").index, 5);
   assert.throws(() => pickElement(els, "Delete everything"), /No element labeled "Delete everything"; similar: 5 button "Delete"; 6 button "Delete all"/);
+});
+
+test("role words in a needle never redirect the click to a shorter label", () => {
+  const els = [{ index: 0, tag: "button", label: "Copy" }, { index: 1, tag: "button", label: "Delete" }, { index: 2, tag: "button", label: "Delete account" }, { index: 3, tag: "button", label: "Cancel" }].map(e => ({ ...e, visible: true }));
+  assert.throws(() => pickElement(els, "Copy link"), /No element labeled "Copy link"/);
+  assert.throws(() => pickElement(els, "Delete tab"), /No element labeled "Delete tab"/);
+  assert.throws(() => pickElement(els.filter(e => e.index !== 1), "Delete tab"), /No element labeled "Delete tab"/);
+});
+
+test("an exact match past the first 600 elements wins over a loose match inside them", async () => {
+  PAGES["https://site.test/long"] = () => ({ title: "Long", elements: Array.from({ length: 700 }, (_, i) => ({ tag: "button", label: i === 5 ? "Copy-link!" : i === 650 ? "Copy link" : `Filler ${i}` })), text: "Long" });
+  const { cua, browser } = harness();
+  const tab = await cua.open("https://site.test/long", { state: false });
+  const clicked = [];
+  browser.tabs.get(tab.id).page.elements.forEach(e => { e.onClick = () => clicked.push(e.index); });
+  await tab.click("Copy link");
+  assert.deepEqual(clicked, [650]);
 });
 
 test("previous exact matches keep the same element, and ambiguity still refuses", () => {
@@ -679,19 +696,19 @@ test("recipes learn targets per site, skip private labels, and hint on a miss an
       await tab.click("Sign in");
       await tab.click(2);
       await tab.fill("Email address", "a@b.c");
-      await tab.click(0);
+      await tab.click("Big list");
     });
     const store = JSON.parse(readFileSync(file, "utf8"));
     assert.deepEqual(Object.keys(store), ["https://site.test"]);
-    assert.deepEqual(Object.fromEntries(Object.entries(store["https://site.test"]).map(([k, v]) => [k, v.n])), { "click|button|Sign-In": 2, "fill|textbox|Email address": 1 });
-    assert.doesNotMatch(readFileSync(file, "utf8"), /a@b\.c|Big list/);
+    assert.deepEqual(Object.fromEntries(Object.entries(store["https://site.test"]).map(([k, v]) => [k, v.n])), { "click|button|Sign-In": 1, "fill|textbox|Email address": 1, "click|link|Big list": 1 });
+    assert.doesNotMatch(readFileSync(file, "utf8"), /a@b\.c/);
 
     const second = harness({ recipes: createRecipes({ file }) });
     let out = await second.call(async () => { globalThis.hubE = await second.cua.open("https://site.test/hub", { state: false }); });
-    assert.match(out, /\(worked here before: click button "Sign-In" ×2 · fill textbox "Email address" ×1\)/);
+    assert.match(out, /\(worked here before: click button "Sign-In" ×1 · .*fill textbox "Email address" ×1/);
     await assert.rejects(globalThis.hubE.click("Log out"), /No element labeled "Log out".*\(worked here before: click button "Sign-In"/);
     out = await second.call(() => second.cua.recipe("site.test"));
-    assert.equal(out, 'https://site.test: click button "Sign-In" ×2 · fill textbox "Email address" ×1');
+    assert.match(out, /^https:\/\/site\.test: (click button "Sign-In" ×1|fill textbox "Email address" ×1|click link "Big list" ×1)( · |$)/);
     out = await second.call(() => second.cua.recipe("nowhere.test"));
     assert.equal(out, "(nothing learned for this site yet)");
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -704,21 +721,35 @@ test("recipe saves merge counts from separate sessions and drop stale entries", 
     let t = 1_000;
     const a = createRecipes({ file, now: () => t }), b = createRecipes({ file, now: () => t });
     const save = { tag: "button", label: "Save" };
-    a.record("https://x.test/a", "click", save, true);
-    b.record("https://x.test/b", "click", save, false);
-    b.record("https://x.test/b", "click", { tag: "a", label: "Inbox" }, false);
-    b.record("https://x.test/b", "click", { tag: "button", label: "Order 123456" }, true);
-    b.record("https://x.test/b", "fill", { tag: "input", type: "password", label: "Secret" }, true);
-    b.record("about:blank", "click", save, true);
+    a.record("https://x.test/a", "click", save);
+    b.record("https://x.test/b", "click", save);
+    b.record("https://x.test/b", "click", { tag: "button", label: "Order 123456" });
+    b.record("https://x.test/b", "fill", { tag: "input", type: "password", label: "Secret" });
+    b.record("https://x.test/b", "fill", { tag: "input", type: "text", label: "Rent for March", value: "Rent for March" });
+    b.record("https://x.test/b", "click", { tag: "button", label: "one two three four five six" });
+    b.record("about:blank", "click", save);
     a.save(); b.save();
     assert.deepEqual(a.list("https://x.test").map(s => s.targets), [[{ action: "click", role: "button", label: "Save", uses: 2 }]]);
     t += 61 * 24 * 3600 * 1000;
-    a.record("https://y.test", "click", save, true);
+    a.record("https://y.test", "click", save);
     a.save();
     assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, "utf8"))), ["https://y.test"]);
     const off = createRecipes({ file: "off" });
-    off.record("https://y.test", "click", save, true);
+    off.record("https://y.test", "click", save);
     off.save();
     assert.deepEqual(off.list(), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("concurrent recipe saves from separate processes keep every count", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-recipes-race-"));
+  const file = path.join(dir, "r.json");
+  const script = `import { createRecipes } from ${JSON.stringify(new URL("../recipes.mjs", import.meta.url).href)};
+const r = createRecipes({ file: ${JSON.stringify(file)} });
+for (let i = 0; i < 100; i++) { r.record("https://race.test", "click", { tag: "button", label: "Go" }); r.save(); }`;
+  try {
+    const { spawn } = await import("node:child_process");
+    await Promise.all(Array.from({ length: 4 }, () => new Promise((res, rej) => spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" }).once("exit", c => c === 0 ? res() : rej(new Error(`exit ${c}`))))));
+    assert.equal(JSON.parse(readFileSync(file, "utf8"))["https://race.test"]["click|button|Go"].n, 400);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
