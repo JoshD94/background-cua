@@ -700,7 +700,8 @@ test("recipes learn targets per site, skip private labels, and hint on a miss an
     });
     const store = JSON.parse(readFileSync(file, "utf8"));
     assert.deepEqual(Object.keys(store), ["https://site.test"]);
-    assert.deepEqual(Object.fromEntries(Object.entries(store["https://site.test"]).map(([k, v]) => [k, v.n])), { "click|button|Sign-In": 1, "fill|textbox|Email address": 1, "click|link|Big list": 1 });
+    assert.deepEqual(Object.fromEntries(Object.entries(store["https://site.test"]).map(([k, v]) => [k, v.n])), { "click|button|Sign-In": 1, "fill|textbox|Email address": 1 });
+    assert.doesNotMatch(readFileSync(file, "utf8"), /Big list/);
     assert.doesNotMatch(readFileSync(file, "utf8"), /a@b\.c/);
 
     const second = harness({ recipes: createRecipes({ file }) });
@@ -708,7 +709,7 @@ test("recipes learn targets per site, skip private labels, and hint on a miss an
     assert.match(out, /\(worked here before: click button "Sign-In" ×1 · .*fill textbox "Email address" ×1/);
     await assert.rejects(globalThis.hubE.click("Log out"), /No element labeled "Log out".*\(worked here before: click button "Sign-In"/);
     out = await second.call(() => second.cua.recipe("site.test"));
-    assert.match(out, /^https:\/\/site\.test: (click button "Sign-In" ×1|fill textbox "Email address" ×1|click link "Big list" ×1)( · |$)/);
+    assert.match(out, /^https:\/\/site\.test: (click button "Sign-In" ×1|fill textbox "Email address" ×1)( · |$)/);
     out = await second.call(() => second.cua.recipe("nowhere.test"));
     assert.equal(out, "(nothing learned for this site yet)");
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -727,6 +728,8 @@ test("recipe saves merge counts from separate sessions and drop stale entries", 
     b.record("https://x.test/b", "fill", { tag: "input", type: "password", label: "Secret" });
     b.record("https://x.test/b", "fill", { tag: "input", type: "text", label: "Rent for March", value: "Rent for March" });
     b.record("https://x.test/b", "click", { tag: "button", label: "one two three four five six" });
+    b.record("https://x.test/b", "click", { tag: "a", label: "Valencia Tan" });
+    b.record("https://x.test/b", "fill", { tag: "div", label: "Rent due Friday" });
     b.record("about:blank", "click", save);
     a.save(); b.save();
     assert.deepEqual(a.list("https://x.test").map(s => s.targets), [[{ action: "click", role: "button", label: "Save", uses: 2 }]]);

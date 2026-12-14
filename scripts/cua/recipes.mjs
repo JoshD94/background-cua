@@ -6,6 +6,7 @@ import { clip } from "./util.mjs";
 
 const PER_SITE = 30;
 const MAX_AGE_MS = 60 * 24 * 3600 * 1000;
+const CONTROL_TAGS = new Set(["button", "input", "select", "textarea"]);
 const PRIVATE = /@|\d{4,}|https?:|password|passcode|\bpin\b|\bssn\b/i;
 
 export const recipesFile = () => process.env.CUA_RECIPES_FILE || path.join(os.homedir(), ".local/share/cua/recipes.json");
@@ -21,6 +22,7 @@ export function learnable(element) {
   const label = String(element?.label ?? "").replace(/\s+/g, " ").trim();
   if (!label || label.length > 40 || label.split(" ").length > 5 || PRIVATE.test(label)) return null;
   if (element.value != null && String(element.value).replace(/\s+/g, " ").trim().slice(0, 120) === label.slice(0, 120)) return null;
+  if (!CONTROL_TAGS.has(element.tag)) return null;
   if (element.tag === "input" && String(element.type ?? "").toLowerCase() === "password") return null;
   return { label, role: tabRole(element) };
 }
