@@ -65,9 +65,12 @@ public enum ToolDefinitions {
                 properties: [
                     "app": stringProperty(description: "App name or bundle identifier"),
                     "element_index": stringProperty(description: "Element index to click"),
-                    "x": numberProperty(description: "X coordinate in screenshot pixel coordinates"),
-                    "y": numberProperty(description: "Y coordinate in screenshot pixel coordinates"),
-                    "click_count": integerProperty(description: "Number of clicks. Defaults to 1"),
+                    "x": numberProperty(description: "X coordinate in screenshot pixels or 0..1000 when normalized is true"),
+                    "y": numberProperty(description: "Y coordinate in screenshot pixels or 0..1000 when normalized is true"),
+                    "image_width": numberProperty(description: "Optional width of the screenshot x/y came from; skips get_app_state when set"),
+                    "image_height": numberProperty(description: "Optional height of the screenshot x/y came from; skips get_app_state when set"),
+                    "normalized": ["type": "boolean", "description": "If true, x/y are on a 0..1000 normalized window grid"],
+                    "click_count": integerProperty(description: "Number of clicks (1-3). Defaults to 1"),
                     "mouse_button": stringProperty(
                         description: "Mouse button to click. Defaults to left.",
                         enumValues: ["left", "right", "middle"]
@@ -81,8 +84,40 @@ public enum ToolDefinitions {
             )
         ),
         ToolDefinition(
+            name: "hover",
+            description: "Move the background SkyLight pointer over a window point without stealing focus or moving the real pointer. This tool is part of plugin `Computer Use`.",
+            annotations: defaultAnnotations(),
+            inputSchema: objectSchema(
+                properties: [
+                    "app": stringProperty(description: "App name or bundle identifier"),
+                    "x": numberProperty(description: "X coordinate"),
+                    "y": numberProperty(description: "Y coordinate"),
+                    "image_width": numberProperty(description: "Optional screenshot width"),
+                    "image_height": numberProperty(description: "Optional screenshot height"),
+                    "normalized": ["type": "boolean", "description": "If true, x/y are on a 0..1000 normalized grid"],
+                ],
+                required: ["app", "x", "y"]
+            )
+        ),
+        ToolDefinition(
+            name: "batch",
+            description: "Run a sequence of background input actions (click, hover, drag, scroll, type_text, press_key, sleep) in a single FocusGuard pass. This tool is part of plugin `Computer Use`.",
+            annotations: defaultAnnotations(),
+            inputSchema: objectSchema(
+                properties: [
+                    "app": stringProperty(description: "App name or bundle identifier"),
+                    "actions": [
+                        "type": "array",
+                        "description": "Ordered action objects with an 'action' key and action-specific parameters",
+                        "items": ["type": "object"],
+                    ],
+                ],
+                required: ["app", "actions"]
+            )
+        ),
+        ToolDefinition(
             name: "drag",
-            description: "Drag from one point to another using pixel coordinates. By default mouse events are posted directly to the target app and the system pointer does not move; that path cannot drive window-server drag sessions such as window moves, text selection, or Finder drag-and-drop. Those require OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 in the server process environment, which may move the real pointer. The result reports which path was used. This tool is part of plugin `Computer Use`.",
+            description: "Drag from one point to another using SkyLight background events (no focus or pointer change). This tool is part of plugin `Computer Use`.",
             annotations: defaultAnnotations(),
             inputSchema: objectSchema(
                 properties: [
@@ -91,6 +126,11 @@ public enum ToolDefinitions {
                     "from_y": numberProperty(description: "Start Y coordinate"),
                     "to_x": numberProperty(description: "End X coordinate"),
                     "to_y": numberProperty(description: "End Y coordinate"),
+                    "image_width": numberProperty(description: "Optional screenshot width"),
+                    "image_height": numberProperty(description: "Optional screenshot height"),
+                    "normalized": ["type": "boolean", "description": "If true, coordinates are on a 0..1000 normalized grid"],
+                    "mouse_button": stringProperty(description: "Mouse button: left, right, or middle", enumValues: ["left", "right", "middle"]),
+                    "steps": positiveIntegerProperty(description: "Optional interpolated drag steps"),
                 ],
                 required: ["app", "from_x", "from_y", "to_x", "to_y"]
             )
@@ -181,22 +221,28 @@ public enum ToolDefinitions {
                     "app": stringProperty(description: "App name or bundle identifier"),
                     "key": stringProperty(description: "Key or key combination to press"),
                     "key_method": keyMethodProperty(),
+                    "refresh": ["type": "boolean", "description": "Whether sky_key refreshes the AX snapshot afterwards (default true)"],
                 ],
                 required: ["app", "key"]
             )
         ),
         ToolDefinition(
             name: "scroll",
-            description: "Scroll an element in a direction by a number of pages. This tool is part of plugin `Computer Use`.",
+            description: "Scroll an element or window coordinate in a direction by a number of pages. This tool is part of plugin `Computer Use`.",
             annotations: defaultAnnotations(),
             inputSchema: objectSchema(
                 properties: [
                     "app": stringProperty(description: "App name or bundle identifier"),
                     "direction": stringProperty(description: "Scroll direction: up, down, left, or right"),
                     "element_index": stringProperty(description: "Element identifier"),
+                    "x": numberProperty(description: "Optional X coordinate for background SkyLight scroll"),
+                    "y": numberProperty(description: "Optional Y coordinate for background SkyLight scroll"),
+                    "image_width": numberProperty(description: "Optional screenshot width"),
+                    "image_height": numberProperty(description: "Optional screenshot height"),
+                    "normalized": ["type": "boolean", "description": "If true, x/y are on a 0..1000 normalized grid"],
                     "pages": numberProperty(description: "Number of pages to scroll. Fractional values are supported. Defaults to 1"),
                 ],
-                required: ["app", "element_index", "direction"]
+                required: ["app", "direction"]
             )
         ),
         ToolDefinition(
@@ -241,6 +287,7 @@ public enum ToolDefinitions {
                     "text": stringProperty(description: "Literal text to type"),
                     "element_index": stringProperty(description: "Text element to type into (inserted at its caret)"),
                     "key_method": keyMethodProperty(),
+                    "refresh": ["type": "boolean", "description": "Whether sky_key refreshes the AX snapshot afterwards (default true)"],
                 ],
                 required: ["app", "text"]
             )

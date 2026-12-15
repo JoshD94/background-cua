@@ -37,6 +37,8 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - `tab.read()` gives main-content text, 6000 chars per page (`{ from }` for more); `tab.query("text")` and
   `app.query("Send")` return single matches. Large native apps: `getApp(name, { initialState: false })` + `query`.
 - Screenshots cost ~0.5–1.5k tokens: only when visuals matter (`cua.open(url, { shot: true })` = 800 px).
+- Visual fast pilot (Skydive-speed, zero focus): `await app.pilot("goal", { maxSteps?, detail? })` or
+  `await tab.pilot("goal")` runs a tight Mac-local Gemini 4 Live WebSocket loop (~400 ms/step, SkyLight clicks/drags/scrolls/keys, no cursor move, stops before send/pay/delete/password prompts). Use for canvas/Electron/native UIs or multi-step clicks where AX/DOM labels are slow or missing.
 - Repeated recipes: `await cua.use("forms")`, `cua.modules()`, `cua.saveModule(name, source)`
   (`export default cua => ({ … })`, stored on the Mac in `~/.local/share/cua/modules`).
 
@@ -89,8 +91,9 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 - "Browser bridge is not running": `brave-agent relaunch` (ask first: it restarts Brave).
 - Every call is logged without values or page text (`~/Library/Logs/cua` on the Mac); `cua-report --days 3` (Mac or
   Yoga) summarizes failures.
-- `app.click([x, y])` / `app.drag(from, to)` take pixels from your latest screenshot of that app or window (any
-  `maxEdge`) and capture the fresh screenshot the click needs themselves; prefer labels and numbers when the element is in the tree.
+- `app.click([x, y], { button?, count?, method? })` / `app.hover([x, y])` / `app.drag(from, to)` / `app.scroll([x, y], "down")`
+  map pixels directly from your latest screenshot (or pass `{ normalized: true }` for 0..1000) via SkyLight without
+  an extra `get_app_state` round trip. `app.batch([...])` runs multiple actions in one FocusGuard pass. Prefer labels/numbers when in the AX tree.
 - "The link to the Mac dropped…" (Yoga): the next call reconnects with a fresh session, so earlier bindings are gone;
   check whether the cut-off call's action happened before repeating it.
 - "element N no longer has the identity…": state changed; read again. Long batches: `timeout_ms` (max 300000);

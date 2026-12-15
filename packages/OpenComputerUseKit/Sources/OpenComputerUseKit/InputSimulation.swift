@@ -30,6 +30,28 @@ enum MouseButtonKind: String {
         }
     }
 
+    var buttonNumber: Int64 {
+        switch self {
+        case .left:
+            return 0
+        case .right:
+            return 1
+        case .middle:
+            return 2
+        }
+    }
+
+    var draggedEvent: CGEventType {
+        switch self {
+        case .left:
+            return .leftMouseDragged
+        case .right:
+            return .rightMouseDragged
+        case .middle:
+            return .otherMouseDragged
+        }
+    }
+
     var upEvent: CGEventType {
         switch self {
         case .left:
@@ -88,6 +110,7 @@ enum InputSimulation {
         windowPoint: CGPoint,
         windowBounds: CGRect,
         windowID: CGWindowID,
+        button: MouseButtonKind = .left,
         clickCount: Int,
         pid: pid_t
     ) throws {
@@ -99,7 +122,81 @@ enum InputSimulation {
                 windowID: windowID,
                 pid: pid
             ),
+            button: button,
             clickCount: clickCount
+        )
+    }
+
+    static func hoverWithSkyLight(
+        at screenPoint: CGPoint,
+        windowPoint: CGPoint,
+        windowBounds: CGRect,
+        windowID: CGWindowID,
+        pid: pid_t
+    ) throws {
+        try SkyClickDispatcher.hover(
+            target: SkyClickTarget(
+                screenPoint: screenPoint,
+                windowPoint: windowPoint,
+                windowBounds: windowBounds,
+                windowID: windowID,
+                pid: pid
+            )
+        )
+    }
+
+    static func dragWithSkyLight(
+        from startScreen: CGPoint,
+        startWindow: CGPoint,
+        to endScreen: CGPoint,
+        endWindow: CGPoint,
+        windowBounds: CGRect,
+        windowID: CGWindowID,
+        button: MouseButtonKind = .left,
+        steps: Int? = nil,
+        pid: pid_t
+    ) throws {
+        let startTarget = SkyClickTarget(
+            screenPoint: startScreen,
+            windowPoint: startWindow,
+            windowBounds: windowBounds,
+            windowID: windowID,
+            pid: pid
+        )
+        let endTarget = SkyClickTarget(
+            screenPoint: endScreen,
+            windowPoint: endWindow,
+            windowBounds: windowBounds,
+            windowID: windowID,
+            pid: pid
+        )
+        try SkyClickDispatcher.drag(
+            from: startTarget,
+            to: endTarget,
+            button: button,
+            steps: steps ?? dragStepCount(from: startScreen, to: endScreen)
+        )
+    }
+
+    static func scrollWithSkyLight(
+        at screenPoint: CGPoint,
+        windowPoint: CGPoint,
+        windowBounds: CGRect,
+        windowID: CGWindowID,
+        direction: String,
+        pages: Double,
+        pid: pid_t
+    ) throws {
+        try SkyClickDispatcher.scroll(
+            target: SkyClickTarget(
+                screenPoint: screenPoint,
+                windowPoint: windowPoint,
+                windowBounds: windowBounds,
+                windowID: windowID,
+                pid: pid
+            ),
+            direction: direction,
+            pages: pages
         )
     }
 
@@ -420,7 +517,7 @@ enum InputSimulation {
         return value as? [AXUIElement]
     }
 
-    private static func wheel1(direction: String, pages: Double) -> Int32 {
+    static func wheel1(direction: String, pages: Double) -> Int32 {
         switch direction {
         case "up":
             return scrollWheelDelta(for: pages)
@@ -431,7 +528,7 @@ enum InputSimulation {
         }
     }
 
-    private static func wheel2(direction: String, pages: Double) -> Int32 {
+    static func wheel2(direction: String, pages: Double) -> Int32 {
         switch direction {
         case "left":
             return scrollWheelDelta(for: pages)

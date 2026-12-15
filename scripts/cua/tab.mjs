@@ -5,6 +5,7 @@ import path from "node:path";
 import { inspect } from "node:util";
 import { keyEvents, typingCommands } from "./keys.mjs";
 import { compactText, findSubmit, imageSize, loginFields, pickElement, tabRole, textChanges } from "./elements.mjs";
+import { runPilot } from "./pilot.mjs";
 import { clip, isLabel, isObject, sleep, waitBudget } from "./util.mjs";
 
 const BRAVE = "com.brave.Browser";
@@ -604,6 +605,72 @@ export function createTabs(ctx) {
       async screenshot(options = {}) {
         const window = options.cdp ? null : await visibleWindow();
         return window ? ctx.capture(window, options) : cdpShot(options);
+      },
+      async pilot(goal, options = {}) {
+        const capture = async () => withDebugger(tabId, async () => {
+          const metrics = await cdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null);
+          const vp = metrics?.cssVisualViewport ?? metrics?.visualViewport ?? { clientWidth: 1280, clientHeight: 800 };
+          const shot = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: Math.round((options.quality ?? 0.6) * 100) });
+          const bytes = Buffer.from(shot.data, "base64");
+          return { base64: shot.data, bytes, mimeType: "image/jpeg", width: vp.clientWidth || 1280, height: vp.clientHeight || 800 };
+        });
+        const mapPt = (x, y, shot) => [Math.round(Number(x) / 1000 * (shot?.width || 1280)), Math.round(Number(y) / 1000 * (shot?.height || 800))];
+        const execute = async (action, args, shot) => {
+          switch (action) {
+            case "click": {
+              const [x, y] = mapPt(args.x, args.y, shot);
+              return clickAt([x, y], { button: args.button ?? "left", count: Number(args.count ?? 1) });
+            }
+            case "hover": {
+              const [x, y] = mapPt(args.x, args.y, shot);
+              return sendInput([{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y } }]);
+            }
+            case "drag": {
+              const [x1, y1] = mapPt(args.from_x, args.from_y, shot);
+              const [x2, y2] = mapPt(args.to_x, args.to_y, shot);
+              const [button, buttons] = MOUSE_BUTTONS[args.button ?? "left"] ?? MOUSE_BUTTONS.left;
+              const cmds = [
+                { method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: x1, y: y1 } },
+                { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: x1, y: y1, button, buttons, clickCount: 1 } },
+              ];
+              for (let s = 1; s <= 6; s++) {
+                cmds.push({
+                  method: "Input.dispatchMouseEvent",
+                  params: { type: "mouseMoved", x: Math.round(x1 + (x2 - x1) * s / 6), y: Math.round(y1 + (y2 - y1) * s / 6), button, buttons },
+                  delayMs: 12,
+                });
+              }
+              cmds.push({ method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: x2, y: y2, button, buttons: 0, clickCount: 1 } });
+              return sendInput(cmds);
+            }
+            case "scroll": {
+              const [x, y] = mapPt(args.x, args.y, shot);
+              const pages = Number(args.pages ?? 1);
+              const delta = Math.round(480 * pages);
+              const dir = String(args.direction ?? "down").toLowerCase();
+              const deltaX = dir === "left" ? -delta : dir === "right" ? delta : 0;
+              const deltaY = dir === "up" ? -delta : dir === "down" ? delta : 0;
+              return sendInput([{ method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x, y, deltaX, deltaY } }]);
+            }
+            case "type_text":
+              return type(String(args.text ?? ""));
+            case "press_key": {
+              const k = String(args.key ?? "").replace(/\bsuper\+/gi, "cmd+").replace(/^Return$/i, "Enter").replace(/^BackSpace$/i, "Backspace");
+              return press(k);
+            }
+            default:
+              throw new Error(`Unsupported tab pilot action "${action}"`);
+          }
+        };
+        const result = await runPilot({ goal, capture, execute, options });
+        if (options.flushState !== true) ctx.dirty.delete(binding);
+        const summaryLine = `pilot [${result.status}] ${result.steps} steps in ${result.ms} ms — ${result.summary}`;
+        if (options.emit !== false) {
+          ctx.write(summaryLine, "cua.pilot");
+          if (result.lastShot?.bytes) await ctx.emitImage({ bytes: result.lastShot.bytes, mimeType: result.lastShot.mimeType });
+        }
+        const out = { ok: result.ok, status: result.status, summary: result.summary, steps: result.steps, ms: result.ms, trace: result.trace };
+        return options.emit !== false ? ctx.echo(out) : out;
       },
       async record(options = {}) {
         const window = options.cdp ? null : await visibleWindow();
