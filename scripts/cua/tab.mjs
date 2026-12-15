@@ -133,11 +133,13 @@ function pageLocate(spec) {
   if (!(r.width > 0 && r.height > 0)) return { box: false };
   const shown = () => {
     let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
-    for (let n = el.parentElement; n; n = n.parentElement) {
+    for (let n = el; n; n = n.parentElement) {
       const style = getComputedStyle(n);
-      if (!/auto|scroll/.test(style.overflowX + style.overflowY)) continue;
-      const b = n.getBoundingClientRect();
-      left = Math.max(left, b.left); top = Math.max(top, b.top); right = Math.min(right, b.right); bottom = Math.min(bottom, b.bottom);
+      if (n !== el && /auto|scroll/.test(style.overflowX + style.overflowY)) {
+        const b = n.getBoundingClientRect();
+        left = Math.max(left, b.left); top = Math.max(top, b.top); right = Math.min(right, b.right); bottom = Math.min(bottom, b.bottom);
+      }
+      if (style.position === "fixed") break;
     }
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     return cx >= left && cx <= right && cy >= top && cy <= bottom;
@@ -165,7 +167,7 @@ async function pageAim(timeoutMs, interactive) {
   const lands = hit => {
     for (let n = hit; n; n = n.parentNode || n.host) {
       if (n === el) return true;
-      if (n.nodeType === 1 && n.matches(interactive)) return false;
+      if (interactive && n.nodeType === 1 && n.matches(interactive)) return false;
     }
     return false;
   };
@@ -482,9 +484,9 @@ export function createTabs(ctx) {
       }
       return commands;
     }
-    async function hoverAndAim(point) {
+    async function hoverAndAim(point, nested) {
       await sendInput([{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: point[0], y: point[1] } }]);
-      const aim = await inPage(pageAim, AIM_MS, INTERACTIVE);
+      const aim = await inPage(pageAim, AIM_MS, nested);
       if (aim?.gone) return null;
       return { ...aim, hovered: Math.abs(aim.point[0] - point[0]) < 1 && Math.abs(aim.point[1] - point[1]) < 1 };
     }
@@ -496,7 +498,7 @@ export function createTabs(ctx) {
       const located = await inPage(pageLocate, { selector: target, scroll: true });
       if (!located) throw new Error(`tab.clickAt: no element matches ${JSON.stringify(target)}`);
       if (!located.point) throw new Error(`tab.clickAt: ${JSON.stringify(target)} has no size on the page (hidden, collapsed or display: none)`);
-      const aim = await hoverAndAim(located.point);
+      const aim = await hoverAndAim(located.point, "");
       if (!aim) throw new Error(`tab.clickAt: ${JSON.stringify(target)} left the page when hovered`);
       await sendInput(mouseClick(aim.point, { ...options, hovered: aim.hovered }));
       if (aim.hit) return "ok";
@@ -509,7 +511,7 @@ export function createTabs(ctx) {
       if (!spec?.tag || NATIVE_CLICK.has(spec.tag)) return false;
       const located = await inPage(pageLocate, { index: spec.index, tag: spec.tag, label: spec.label ?? "", interactive: INTERACTIVE, scroll: false }).catch(() => null);
       if (!located?.point) return false;
-      const aim = await hoverAndAim(located.point).catch(() => null);
+      const aim = await hoverAndAim(located.point, INTERACTIVE).catch(() => null);
       if (!aim?.hit) return false;
       await sendInput(mouseClick(aim.point, { hovered: aim.hovered }));
       return true;
