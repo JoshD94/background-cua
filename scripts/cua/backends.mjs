@@ -127,7 +127,7 @@ export function socketCandidates(env = process.env) {
   const active = path.join(dir, "active.json");
   let record = null;
   if (existsSync(active)) { try { record = JSON.parse(readFileSync(active, "utf8")).socketPath; } catch {} }
-  if (record && !socks.includes(record)) socks.push(record);
+  if (record) socks = [record, ...socks.filter(s => s !== record)];
   return socks;
 }
 
@@ -140,11 +140,12 @@ export function isIdempotentObu(method, params) {
 }
 
 export class ObuBackend {
-  constructor({ sessionId = `cua-${process.pid}`, env = process.env, retryDelayMs = 150 } = {}) {
+  constructor({ sessionId = `cua-${process.pid}`, env = process.env, retryDelayMs = 150, connectRetryMs = 2000 } = {}) {
     this.env = env;
     this.sessionId = sessionId;
     this.turnId = `turn-${Date.now()}`;
     this.retryDelayMs = retryDelayMs;
+    this.connectRetryMs = connectRetryMs;
     this.socket = null;
     this.socketPath = null;
     this.buffer = Buffer.alloc(0);
@@ -162,10 +163,17 @@ export class ObuBackend {
   #connect() {
     if (this.socket && !this.socket.destroyed) return Promise.resolve(this.socket);
     this.connecting ??= (async () => {
-      for (const candidate of socketCandidates(this.env)) {
-        try { return await this.#open(candidate); } catch {}
+      const deadline = Date.now() + Math.max(0, this.connectRetryMs);
+      for (;;) {
+        for (const candidate of socketCandidates(this.env)) {
+          try { return await this.#open(candidate); } catch {}
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error("Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension).");
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(150, remaining)));
       }
-      throw new Error("Browser bridge is not running: no live Open Browser Use host socket (Brave with the extension).");
     })().finally(() => { this.connecting = null; });
     return this.connecting;
   }
