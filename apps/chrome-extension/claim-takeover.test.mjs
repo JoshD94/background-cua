@@ -145,3 +145,27 @@ test("reloadExtension refuses while another session holds live tabs unless force
   await new Promise((r) => setTimeout(r, 140));
   assert.equal(state.reloaded, 2);
 });
+
+test("idle user tabs outside ADE yield automatically on takeOverIdle without moving or closing, and allowUserTabs closes when approved", async () => {
+  const { b, state } = await backend();
+  const mainGroupId = 300;
+  state.groups.set(mainGroupId, { id: mainGroupId, windowId: 1, title: "Main", color: "grey", collapsed: false });
+  state.tabs.set(601, { id: 601, windowId: 1, groupId: mainGroupId, url: "https://docs.google.com/document/d/abc", status: "complete" });
+
+  await b.claimUserTab(call("cua-a", { tabId: 601 }));
+  await assert.rejects(
+    b.claimUserTab(call("cua-b", { tabId: 601, takeOverIdle: true })),
+    /already part of browser session cua-a/
+  );
+
+  b.store.state.sessions["cua-a"].lastActivityAt = Date.now() - 20_000;
+  await b.claimUserTab(call("cua-b", { tabId: 601, takeOverIdle: true }));
+  assert.equal(state.tabs.get(601).groupId, mainGroupId, "claimed user tab stays in its user group");
+
+  await b.finalizeTabs(call("cua-b", { keep: [] }));
+  assert.equal(state.tabs.has(601), true, "finalize never closes a claimed user tab");
+
+  const closed = await b.closeTabs(call("cua-b", { tabIds: [601], allowUserTabs: true }));
+  assert.deepEqual([...closed.closed], [601]);
+  assert.equal(state.tabs.has(601), false);
+});

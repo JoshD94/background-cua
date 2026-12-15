@@ -41,7 +41,8 @@ gofmt, go vet, go test, `node --check`, `bash -n`, whitespace, extension tests. 
   `chrome.runtime.reload()` (`disable_reasons: [16777216]`), killing the bridge until Brave restarts or Developer
   mode is enabled.
 - Brave must run with `--silent-debugger-extension-api` (brave-agent), or CDP calls show the debugging bar.
-- Never act on the user's visible tab; quiet actions only in agent tabs.
+- Agents may work in-place on any existing user tab outside ADE via `claimUserTab` (never move it into ADE,
+  never steal focus, never close it unless the user explicitly asks via `allowUserTabs: true`).
 - `downloads.onDeterminingFilename` cancels and erases downloads started by agent tabs before Brave can show a save
   sheet on the user's window; `navigate`/`createTab` report them as `download` and cua fetches the file instead.
 - No comments in code. A rare weird decision may stay as a comment that starts with `Why:` (agent groups stay

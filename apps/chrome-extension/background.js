@@ -17,6 +17,7 @@ const LEGACY_GROUP_TITLES = new Set(["Task - OBU", "✅ Open Browser Use"]);
 const LEGACY_SESSION_GROUP_TITLE_PATTERN = /^(?:Open Browser Use [0-9a-f]{8}|.+ - OBU)$/i;
 const DISCONNECT_GRACE_MS = 2_000;
 const ORPHAN_SESSION_IDLE_MS = 120_000;
+const USER_TAB_IDLE_TAKEOVER_MS = 15_000;
 const REFUSED_CDP_METHODS = new Set(["Page.bringToFront", "Target.activateTarget", "Browser.setWindowBounds"]);
 
 function isManagedGroupTitle(title) {
@@ -1082,7 +1083,7 @@ class BrowserBackend {
     if (isAgent && typeof before.windowId === "number" && typeof params.sessionId === "string") {
       this.lastAgentSessionByWindow.set(before.windowId, params.sessionId);
     }
-    const guardFocus = isAgent && !before.active;
+    const guardFocus = !before.active;
     if (guardFocus) this.acquireTabMark("guardedAgentTabs", tabId);
     let attachedForNavigate = false;
     let watch = null;
@@ -1280,7 +1281,11 @@ class BrowserBackend {
     const owner = await this.store.findSessionByTab(tabId);
     const origin = owner?.session.tabOrigins?.[String(tabId)] === "agent" ? "agent" : "user";
     if (owner && owner.sessionId !== session.sessionId) {
-      if (params.takeOver !== owner.sessionId) {
+      const idleTakeOver =
+        origin === "user" &&
+        params.takeOverIdle === true &&
+        Date.now() - Number(owner.session.lastActivityAt ?? 0) >= USER_TAB_IDLE_TAKEOVER_MS;
+      if (params.takeOver !== owner.sessionId && !idleTakeOver) {
         throw new Error(`Tab ${tabId} is already part of browser session ${owner.sessionId}`);
       }
       delete owner.session.tabOrigins?.[String(tabId)];
@@ -1433,6 +1438,7 @@ class BrowserBackend {
     const ownersByTab = new Map();
     const affectedWindows = new Set();
 
+    const allowUserTabs = params.allowUserTabs === true;
     for (const tabId of ids) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       const owner = await this.store.findSessionByTab(tabId);
@@ -1452,7 +1458,7 @@ class BrowserBackend {
         const group = await chrome.tabGroups.get(tab.groupId).catch(() => null);
         inManagedGroup = Boolean(group && isManagedGroupTitle(group.title));
       }
-      if (!ownedAsAgent && !isDeliverable && !isOrphan && !inManagedGroup) {
+      if (!allowUserTabs && !ownedAsAgent && !isDeliverable && !isOrphan && !inManagedGroup) {
         throw new Error(`Refused: tab ${tabId} is a user tab outside ADE and cannot be closed by cua`);
       }
       toClose.push(tabId);
