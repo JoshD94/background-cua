@@ -109,6 +109,83 @@ function pageError(details) {
 const INPUT_BATCH = 400;
 const FOCUS_FRAME = { method: "Runtime.evaluate", params: { expression: "(() => { const a = document.activeElement; if (a && a.tagName === 'IFRAME') { try { a.contentWindow.focus(); } catch {} } return true; })()" } };
 const MOUSE_BUTTONS = { left: ["left", 1], right: ["right", 2], middle: ["middle", 4] };
+const INTERACTIVE = "a[href],button,input,select,textarea,[contenteditable=''],[contenteditable='true'],[role=button],[role=link],[role=checkbox],[role=textbox]";
+const NATIVE_CLICK = new Set(["a", "button", "input", "select", "textarea", "label", "summary", "option"]);
+const AIM_MS = 400;
+
+function pageLocate(spec) {
+  const key = Symbol.for("cua.clickTarget");
+  const nativeDisabled = e => {
+    for (const C of [HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, HTMLFieldSetElement, HTMLOptionElement, HTMLOptGroupElement]) {
+      if (e instanceof C) return Object.getOwnPropertyDescriptor(C.prototype, "disabled").get.call(e);
+    }
+    return false;
+  };
+  let el = typeof spec.selector === "string" ? document.querySelector(spec.selector) : [...document.querySelectorAll(spec.interactive)].filter(e => !nativeDisabled(e))[spec.index] ?? null;
+  if (el && spec.tag !== undefined) {
+    const value = el instanceof HTMLInputElement && el.type === "password" ? "" : el.value;
+    const label = String(el.getAttribute("aria-label") || (el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute("placeholder") || el.innerText || value || "").trim().slice(0, 120);
+    if (el.tagName.toLowerCase() !== spec.tag || label !== spec.label || el.isContentEditable) el = null;
+  }
+  globalThis[key] = el;
+  if (!el) return null;
+  let r = el.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return { box: false };
+  const shown = () => {
+    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
+    for (let n = el; n; n = n.parentElement) {
+      const style = getComputedStyle(n);
+      if (n !== el && /auto|scroll/.test(style.overflowX + style.overflowY)) {
+        const b = n.getBoundingClientRect();
+        left = Math.max(left, b.left); top = Math.max(top, b.top); right = Math.min(right, b.right); bottom = Math.min(bottom, b.bottom);
+      }
+      if (style.position === "fixed") break;
+    }
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    return cx >= left && cx <= right && cy >= top && cy <= bottom;
+  };
+  if (!shown()) {
+    if (!spec.scroll) return { offscreen: true };
+    el.scrollIntoView({ block: "center", inline: "nearest" });
+    r = el.getBoundingClientRect();
+  }
+  return { point: [r.left + r.width / 2, r.top + r.height / 2] };
+}
+
+async function pageAim(timeoutMs, interactive) {
+  const el = globalThis[Symbol.for("cua.clickTarget")];
+  if (!el || !el.isConnected) return { gone: true };
+  const deepHit = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const lands = hit => {
+    for (let n = hit; n; n = n.parentNode || n.host) {
+      if (n === el) return true;
+      if (interactive && n.nodeType === 1 && n.matches(interactive)) return false;
+    }
+    return false;
+  };
+  const name = n => n ? `<${n.tagName.toLowerCase()}${n.id ? `#${n.id}` : ""}${typeof n.className === "string" && n.className.trim() ? `.${n.className.trim().split(/\s+/).slice(0, 2).join(".")}` : ""}>` : "nothing";
+  const frame = () => new Promise(done => { requestAnimationFrame(() => done()); setTimeout(done, 50); });
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    await frame();
+    const r = el.getBoundingClientRect();
+    const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth), top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight);
+    const center = [right > left ? (left + right) / 2 : r.left + r.width / 2, bottom > top ? (top + bottom) / 2 : r.top + r.height / 2];
+    const points = [center];
+    for (const fy of [0.5, 0.2, 0.8]) for (const fx of [0.5, 0.2, 0.8]) if (fx !== 0.5 || fy !== 0.5) points.push([left + (right - left) * fx, top + (bottom - top) * fy]);
+    const point = points.find(([x, y]) => lands(deepHit(x, y)));
+    if (point) return { point, hit: true };
+    if (performance.now() > deadline) return { point: center, hit: false, cover: name(deepHit(...center)) };
+  }
+}
 const MODIFIER_BITS = { alt: 1, option: 1, opt: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
 
 const TYPE_EXTENSIONS = { "text/html": ".html", "text/plain": ".txt", "text/csv": ".csv", "application/pdf": ".pdf", "application/json": ".json", "application/zip": ".zip", "image/png": ".png", "image/jpeg": ".jpg" };
@@ -242,6 +319,7 @@ export function createTabs(ctx) {
       if (action !== "fill") settleNext = true;
       let result;
       const learn = () => { if (isLabel(target) && element.label) ctx.recipes?.record(known.url, action, element); };
+      if (action === "click" && await trustedClick(element)) { learn(); return "ok"; }
       try { result = await quiet(action, element.index, value); }
       catch (error) {
         if (action !== "fill" || !ILLEGAL_INVOCATION.test(String(error?.message))) throw error;
@@ -389,29 +467,54 @@ export function createTabs(ctx) {
       const commands = options.insert ? [{ method: "Input.insertText", params: { text: String(text) } }] : typingCommands(String(text));
       return sendInput(paced(commands, options.delayMs ?? 0));
     }
-    async function pointOf(target) {
-      if (Array.isArray(target)) return target;
-      if (isObject(target) && Number.isFinite(target.x)) return [target.x, target.y];
-      if (typeof target !== "string") throw new Error(`tab.clickAt takes a CSS selector, [x, y] or { x, y } in page pixels, got ${inspect(target, { depth: 1 })}`);
-      const point = await withDebugger(tabId, async () => (await cdp(tabId, "Runtime.evaluate", {
-        expression: `(() => { const el = document.querySelector(${JSON.stringify(target)}); if (!el) return null; el.scrollIntoView({ block: "center", inline: "center" }); const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`,
-        returnByValue: true,
-      }))?.result?.value);
-      if (!point) throw new Error(`tab.clickAt: no element matches ${JSON.stringify(target)}`);
-      return point;
+    async function inPage(fn, ...args) {
+      const result = await withDebugger(tabId, () => cdp(tabId, "Runtime.evaluate", { expression: `(${fn})(...${JSON.stringify(args)})`, returnByValue: true, awaitPromise: true }));
+      if (result?.exceptionDetails) throw pageError(result.exceptionDetails);
+      return result?.result?.value;
     }
-    async function clickAt(target, options = {}) {
-      const [x, y] = await pointOf(target);
+    function mouseClick([x, y], options = {}) {
       const [button, pressed] = MOUSE_BUTTONS[options.button ?? "left"] ?? [];
       if (!button) throw new Error(`tab.clickAt button is left, right or middle, got ${options.button}`);
       const count = options.count ?? 1;
       const modifiers = mouseModifiers(options.modifiers);
-      const commands = [{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, modifiers } }];
+      const commands = options.hovered ? [] : [{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, modifiers } }];
       for (let clickCount = 1; clickCount <= count; clickCount++) {
         commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x, y, button, buttons: pressed, clickCount, modifiers } });
         commands.push({ method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x, y, button, buttons: 0, clickCount, modifiers } });
       }
-      return sendInput(commands);
+      return commands;
+    }
+    async function hoverAndAim(point, nested) {
+      await sendInput([{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: point[0], y: point[1] } }]);
+      const aim = await inPage(pageAim, AIM_MS, nested);
+      if (aim?.gone) return null;
+      return { ...aim, hovered: Math.abs(aim.point[0] - point[0]) < 1 && Math.abs(aim.point[1] - point[1]) < 1 };
+    }
+    async function clickAt(target, options = {}) {
+      if (Array.isArray(target)) return sendInput(mouseClick(target, options));
+      if (isObject(target) && Number.isFinite(target.x)) return sendInput(mouseClick([target.x, target.y], options));
+      if (typeof target !== "string") throw new Error(`tab.clickAt takes a CSS selector, [x, y] or { x, y } in page pixels, got ${inspect(target, { depth: 1 })}`);
+      if (!MOUSE_BUTTONS[options.button ?? "left"]) throw new Error(`tab.clickAt button is left, right or middle, got ${options.button}`);
+      const located = await inPage(pageLocate, { selector: target, scroll: true });
+      if (!located) throw new Error(`tab.clickAt: no element matches ${JSON.stringify(target)}`);
+      if (!located.point) throw new Error(`tab.clickAt: ${JSON.stringify(target)} has no size on the page (hidden, collapsed or display: none)`);
+      const aim = await hoverAndAim(located.point, "");
+      if (!aim) throw new Error(`tab.clickAt: ${JSON.stringify(target)} left the page when hovered`);
+      await sendInput(mouseClick(aim.point, { ...options, hovered: aim.hovered }));
+      if (aim.hit) return "ok";
+      const [x, y] = aim.point.map(Math.round);
+      return `clicked (${x}, ${y}), but ${aim.cover} is on top of ${JSON.stringify(target)} there: check that the click landed`;
+    }
+    async function trustedClick(element) {
+      let spec = element;
+      if (spec.tag === undefined) spec = (await snapshot(600, 0).catch(() => null))?.elements?.find(e => e.index === element.index);
+      if (!spec?.tag || NATIVE_CLICK.has(spec.tag)) return false;
+      const located = await inPage(pageLocate, { index: spec.index, tag: spec.tag, label: spec.label ?? "", interactive: INTERACTIVE, scroll: false }).catch(() => null);
+      if (!located?.point) return false;
+      const aim = await hoverAndAim(located.point, INTERACTIVE).catch(() => null);
+      if (!aim?.hit) return false;
+      await sendInput(mouseClick(aim.point, { hovered: aim.hovered }));
+      return true;
     }
     async function cdpShot(options) {
       return withDebugger(tabId, async () => {
