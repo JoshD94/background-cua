@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { ObuBackend, isIdempotentObu } from "../backends.mjs";
+import { ObuBackend, isIdempotentObu, socketCandidates } from "../backends.mjs";
 
 function frame(message) {
   const payload = Buffer.from(JSON.stringify(message), "utf8");
@@ -69,6 +69,35 @@ test("ObuBackend reconnects and retries idempotent reads once on socket close, b
   } finally {
     obu.close();
     await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("socketCandidates puts active.json first and ObuBackend waits through a brief bridge restart", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-obu-retry-"));
+  const staleSock = path.join(dir, "stale.sock");
+  const liveSock = path.join(dir, "live.sock");
+  writeFileSync(staleSock, "");
+  writeFileSync(path.join(dir, "active.json"), JSON.stringify({ socketPath: liveSock }));
+  assert.equal(socketCandidates({ OPEN_BROWSER_USE_SOCKET_DIR: dir })[0], liveSock);
+
+  let server = null;
+  const obu = new ObuBackend({ sessionId: "cua-test", env: { OPEN_BROWSER_USE_SOCKET_DIR: dir }, connectRetryMs: 1200 });
+  const startTimer = setTimeout(() => {
+    server = createServer(socket => {
+      readFrames(socket, msg => {
+        socket.write(frame({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+      });
+    });
+    server.listen(liveSock);
+  }, 180);
+  try {
+    const res = await obu.request("getInfo", {}, 2000);
+    assert.equal(res.ok, true);
+  } finally {
+    clearTimeout(startTimer);
+    obu.close();
+    if (server) await new Promise(resolve => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
   }
 });
