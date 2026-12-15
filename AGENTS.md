@@ -26,13 +26,20 @@ gofmt, go vet, go test, `node --check`, `bash -n`, whitespace, extension tests. 
 ## Install (from Yoga)
 
 - Extension only: rsync `apps/chrome-extension/` to the Mac's `~/Library/Application Support/OpenBrowserUse/extension/`
-  (excluding tests), set the manifest `key` (see `stage-mac.sh`), then call `reloadExtension` over the host socket.
+  (excluding tests) and set the manifest `key` (see `stage-mac.sh`). Only call `reloadExtension` over the host
+  socket if Brave's `Secure Preferences` has `extensions.ui.developer_mode === true` AND no other agent sessions
+  hold open tabs (`reloadExtension` refuses active sessions unless `force: true`). If Developer mode is off,
+  leave the staged files for the next Brave launch — calling `chrome.runtime.reload()` while Developer mode is
+  off makes Brave disable the `--load-extension` extension (`DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION`).
   Never reload through the Brave UI.
 - Host and extension: `scripts/joshd/stage-mac.sh`.
 
 ## Landmines
 
 - The manifest `key` pins the extension id `pnbmoicbkopffjjgfgfglopechaiemkp`; without it the native host refuses it.
+- Never call `reloadExtension` when Brave's `Developer mode` is off: Chromium disables `--load-extension` on
+  `chrome.runtime.reload()` (`disable_reasons: [16777216]`), killing the bridge until Brave restarts or Developer
+  mode is enabled.
 - Brave must run with `--silent-debugger-extension-api` (brave-agent), or CDP calls show the debugging bar.
 - Never act on the user's visible tab; quiet actions only in agent tabs.
 - `downloads.onDeterminingFilename` cancels and erases downloads started by agent tabs before Brave can show a save

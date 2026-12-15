@@ -977,7 +977,28 @@ class BrowserBackend {
     return "pong";
   }
 
-  reloadExtension() {
+  async reloadExtension(params = {}) {
+    await this.store.ready;
+    const callerId = typeof params.session_id === "string"
+      ? params.session_id
+      : typeof params.sessionId === "string"
+        ? params.sessionId
+        : null;
+    if (params.force !== true) {
+      const activeSessions = [];
+      for (const [sid, session] of Object.entries(this.store.state.sessions)) {
+        if (sid === callerId) continue;
+        const heldIds = [...new Set([...(session.agentTabs ?? []), ...(session.claimedTabs ?? [])])];
+        if (heldIds.length === 0) continue;
+        const alive = await Promise.all(heldIds.map((id) => chrome.tabs.get(id).catch(() => null)));
+        if (alive.some(Boolean)) activeSessions.push(sid);
+      }
+      if (activeSessions.length > 0) {
+        throw new Error(
+          `Refused: active browser sessions (${activeSessions.join(", ")}) hold open tabs; wait until idle or pass force: true`
+        );
+      }
+    }
     setTimeout(() => chrome.runtime.reload(), 100);
     return { reloading: true };
   }

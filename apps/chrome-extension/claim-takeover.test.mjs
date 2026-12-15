@@ -8,7 +8,7 @@ import vm from "node:vm";
 const BG_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "background.js");
 
 function fakeChrome() {
-  const state = { nextTabId: 1000, nextGroupId: 100, tabs: new Map(), groups: new Map(), storage: {}, busy: 0, failRemove: new Set() };
+  const state = { nextTabId: 1000, nextGroupId: 100, tabs: new Map(), groups: new Map(), storage: {}, busy: 0, failRemove: new Set(), reloaded: 0 };
   const prune = () => { for (const [id] of state.groups) if (![...state.tabs.values()].some((t) => t.groupId === id)) state.groups.delete(id); };
   const listener = { addListener() {}, removeListener() {} };
   const chrome = {
@@ -37,7 +37,12 @@ function fakeChrome() {
     },
     windows: { async getAll() { return [{ id: 1, focused: true, type: "normal" }]; }, onRemoved: listener },
     debugger: { async attach() {}, async detach() {}, onEvent: listener, onDetach: listener },
-    runtime: { onInstalled: listener, onMessage: listener, connectNative: () => ({ onMessage: listener, onDisconnect: listener, postMessage() {} }) },
+    runtime: {
+      onInstalled: listener,
+      onMessage: listener,
+      reload() { state.reloaded += 1; },
+      connectNative: () => ({ onMessage: listener, onDisconnect: listener, postMessage() {} })
+    },
     alarms: { create: () => Promise.resolve(), onAlarm: listener }
   };
   return { chrome, state };
@@ -118,4 +123,25 @@ test("closeTabs closes handed-off deliverable and ADE tabs while refusing user t
   const res2 = await b.closeTabs(call("cua-2", { tabId: adeOrphan.id }));
   assert.deepEqual([...res2.closed], [adeOrphan.id]);
   assert.equal(state.tabs.has(adeOrphan.id), false);
+});
+
+test("reloadExtension refuses while another session holds live tabs unless forced", async () => {
+  const { b, state } = await backend();
+  await b.createTab(call("cua-live", { url: "https://docs.google.com/document/d/1" }));
+  await assert.rejects(
+    b.reloadExtension(call("cua-admin")),
+    /Refused: active browser sessions \(cua-live\) hold open tabs/
+  );
+  assert.equal(state.reloaded, 0);
+
+  const forced = await b.reloadExtension(call("cua-admin", { force: true }));
+  assert.equal(forced.reloading, true);
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(state.reloaded, 1);
+
+  await b.finalizeTabs(call("cua-live", { keep: [] }));
+  const idle = await b.reloadExtension(call("cua-admin"));
+  assert.equal(idle.reloading, true);
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(state.reloaded, 2);
 });
