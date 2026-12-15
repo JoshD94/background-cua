@@ -117,7 +117,7 @@ function fakeBrowser() {
           if (expression.includes("THROW")) return { exceptionDetails: { text: "Uncaught", exception: { description: "TypeError: Cannot read properties of null (reading 'textContent')\n    at <anonymous>:1:30" } } };
           if (expression.includes("HANG")) throw new Error("Timed out after 10000ms waiting for CDP command.");
           const script = Object.keys(pageScripts).find(key => expression.includes(`function ${key}(`));
-          if (script) return { result: { value: pageScripts[script](JSON.parse(expression.slice(expression.lastIndexOf("})(") + 3, -1))) } };
+          if (script) return { result: { value: pageScripts[script](...JSON.parse(expression.slice(expression.lastIndexOf("})(...") + 6, -1))) } };
           return { result: { value: `eval:${expression}` } };
         }
         return {};

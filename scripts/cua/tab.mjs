@@ -115,18 +115,34 @@ const AIM_MS = 400;
 
 function pageLocate(spec) {
   const key = Symbol.for("cua.clickTarget");
-  let el = typeof spec.selector === "string" ? document.querySelector(spec.selector) : [...document.querySelectorAll(spec.interactive)].filter(e => !e.disabled)[spec.index] ?? null;
+  const nativeDisabled = e => {
+    for (const C of [HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, HTMLFieldSetElement, HTMLOptionElement, HTMLOptGroupElement]) {
+      if (e instanceof C) return Object.getOwnPropertyDescriptor(C.prototype, "disabled").get.call(e);
+    }
+    return false;
+  };
+  let el = typeof spec.selector === "string" ? document.querySelector(spec.selector) : [...document.querySelectorAll(spec.interactive)].filter(e => !nativeDisabled(e))[spec.index] ?? null;
   if (el && spec.tag !== undefined) {
     const value = el instanceof HTMLInputElement && el.type === "password" ? "" : el.value;
     const label = String(el.getAttribute("aria-label") || (el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute("placeholder") || el.innerText || value || "").trim().slice(0, 120);
-    if (el.tagName.toLowerCase() !== spec.tag || label !== spec.label) el = null;
+    if (el.tagName.toLowerCase() !== spec.tag || label !== spec.label || el.isContentEditable) el = null;
   }
   globalThis[key] = el;
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return { box: false };
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) {
+  const shown = () => {
+    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
+    for (let n = el.parentElement; n; n = n.parentElement) {
+      const style = getComputedStyle(n);
+      if (!/auto|scroll/.test(style.overflowX + style.overflowY)) continue;
+      const b = n.getBoundingClientRect();
+      left = Math.max(left, b.left); top = Math.max(top, b.top); right = Math.min(right, b.right); bottom = Math.min(bottom, b.bottom);
+    }
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    return cx >= left && cx <= right && cy >= top && cy <= bottom;
+  };
+  if (!shown()) {
     if (!spec.scroll) return { offscreen: true };
     el.scrollIntoView({ block: "center", inline: "nearest" });
     r = el.getBoundingClientRect();
@@ -134,7 +150,7 @@ function pageLocate(spec) {
   return { point: [r.left + r.width / 2, r.top + r.height / 2] };
 }
 
-async function pageAim(timeoutMs) {
+async function pageAim(timeoutMs, interactive) {
   const el = globalThis[Symbol.for("cua.clickTarget")];
   if (!el || !el.isConnected) return { gone: true };
   const deepHit = (x, y) => {
@@ -146,7 +162,13 @@ async function pageAim(timeoutMs) {
     }
     return hit;
   };
-  const inside = hit => { for (let n = hit; n; n = n.parentNode || n.host) if (n === el) return true; return false; };
+  const lands = hit => {
+    for (let n = hit; n; n = n.parentNode || n.host) {
+      if (n === el) return true;
+      if (n.nodeType === 1 && n.matches(interactive)) return false;
+    }
+    return false;
+  };
   const name = n => n ? `<${n.tagName.toLowerCase()}${n.id ? `#${n.id}` : ""}${typeof n.className === "string" && n.className.trim() ? `.${n.className.trim().split(/\s+/).slice(0, 2).join(".")}` : ""}>` : "nothing";
   const frame = () => new Promise(done => { requestAnimationFrame(() => done()); setTimeout(done, 50); });
   const deadline = performance.now() + timeoutMs;
@@ -154,10 +176,12 @@ async function pageAim(timeoutMs) {
     await frame();
     const r = el.getBoundingClientRect();
     const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth), top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight);
-    const x = right > left ? (left + right) / 2 : r.left + r.width / 2, y = bottom > top ? (top + bottom) / 2 : r.top + r.height / 2;
-    const hit = deepHit(x, y);
-    if (inside(hit)) return { point: [x, y], hit: true };
-    if (performance.now() > deadline) return { point: [x, y], hit: false, cover: name(hit) };
+    const center = [right > left ? (left + right) / 2 : r.left + r.width / 2, bottom > top ? (top + bottom) / 2 : r.top + r.height / 2];
+    const points = [center];
+    for (const fy of [0.5, 0.2, 0.8]) for (const fx of [0.5, 0.2, 0.8]) if (fx !== 0.5 || fy !== 0.5) points.push([left + (right - left) * fx, top + (bottom - top) * fy]);
+    const point = points.find(([x, y]) => lands(deepHit(x, y)));
+    if (point) return { point, hit: true };
+    if (performance.now() > deadline) return { point: center, hit: false, cover: name(deepHit(...center)) };
   }
 }
 const MODIFIER_BITS = { alt: 1, option: 1, opt: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
@@ -441,8 +465,8 @@ export function createTabs(ctx) {
       const commands = options.insert ? [{ method: "Input.insertText", params: { text: String(text) } }] : typingCommands(String(text));
       return sendInput(paced(commands, options.delayMs ?? 0));
     }
-    async function inPage(fn, arg) {
-      const result = await withDebugger(tabId, () => cdp(tabId, "Runtime.evaluate", { expression: `(${fn})(${JSON.stringify(arg)})`, returnByValue: true, awaitPromise: true }));
+    async function inPage(fn, ...args) {
+      const result = await withDebugger(tabId, () => cdp(tabId, "Runtime.evaluate", { expression: `(${fn})(...${JSON.stringify(args)})`, returnByValue: true, awaitPromise: true }));
       if (result?.exceptionDetails) throw pageError(result.exceptionDetails);
       return result?.result?.value;
     }
@@ -460,7 +484,7 @@ export function createTabs(ctx) {
     }
     async function hoverAndAim(point) {
       await sendInput([{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: point[0], y: point[1] } }]);
-      const aim = await inPage(pageAim, AIM_MS);
+      const aim = await inPage(pageAim, AIM_MS, INTERACTIVE);
       if (aim?.gone) return null;
       return { ...aim, hovered: Math.abs(aim.point[0] - point[0]) < 1 && Math.abs(aim.point[1] - point[1]) < 1 };
     }
@@ -481,11 +505,11 @@ export function createTabs(ctx) {
     }
     async function trustedClick(element) {
       let spec = element;
-      if (spec.tag === undefined) spec = (await snapshot(600, 0)).elements?.find(e => e.index === element.index);
+      if (spec.tag === undefined) spec = (await snapshot(600, 0).catch(() => null))?.elements?.find(e => e.index === element.index);
       if (!spec?.tag || NATIVE_CLICK.has(spec.tag)) return false;
       const located = await inPage(pageLocate, { index: spec.index, tag: spec.tag, label: spec.label ?? "", interactive: INTERACTIVE, scroll: false }).catch(() => null);
       if (!located?.point) return false;
-      const aim = await hoverAndAim(located.point);
+      const aim = await hoverAndAim(located.point).catch(() => null);
       if (!aim?.hit) return false;
       await sendInput(mouseClick(aim.point, { hovered: aim.hovered }));
       return true;
