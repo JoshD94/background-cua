@@ -607,10 +607,17 @@ export function createTabs(ctx) {
         return window ? ctx.capture(window, options) : cdpShot(options);
       },
       async pilot(goal, options = {}) {
+        const maxEdge = options.maxEdge ?? 768;
         const capture = async () => withDebugger(tabId, async () => {
           const metrics = await cdp(tabId, "Page.getLayoutMetrics", {}).catch(() => null);
           const vp = metrics?.cssVisualViewport ?? metrics?.visualViewport ?? { clientWidth: 1280, clientHeight: 800 };
-          const shot = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: Math.round((options.quality ?? 0.6) * 100) });
+          const dpr = metrics?.contentSize?.width && metrics?.cssContentSize?.width ? metrics.contentSize.width / metrics.cssContentSize.width : 1;
+          const params = { format: "jpeg", quality: Math.round((options.quality ?? 0.6) * 100), captureBeyondViewport: false };
+          if (vp?.clientWidth && vp?.clientHeight) {
+            const longest = Math.max(vp.clientWidth, vp.clientHeight) * dpr;
+            if (longest > maxEdge) params.clip = { x: vp.pageX ?? 0, y: vp.pageY ?? 0, width: vp.clientWidth, height: vp.clientHeight, scale: maxEdge / longest };
+          }
+          const shot = await cdp(tabId, "Page.captureScreenshot", params);
           const bytes = Buffer.from(shot.data, "base64");
           return { base64: shot.data, bytes, mimeType: "image/jpeg", width: vp.clientWidth || 1280, height: vp.clientHeight || 800 };
         });

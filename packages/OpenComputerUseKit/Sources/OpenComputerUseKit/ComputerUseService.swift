@@ -1063,9 +1063,22 @@ public final class ComputerUseService {
                 style: .actionResult
             )
         }
+        if keyMethod == .auto, snapshotsByApp[query.lowercased()] == nil, SkyLightSPI.shared.capability.isAvailable {
+            let win = try resolveFastWindow(for: query)
+            if let focused = Self.focusedElement(pid: win.pid),
+               isSecureTextField(subrole: stringValue(of: focused, attribute: kAXSubroleAttribute)) {
+                throw ComputerUseError.permissionDenied("type_text refuses password fields. Ask the user to enter it.")
+            }
+            try InputSimulation.typeTextWithSkyLight(text, windowID: win.windowID, pid: win.pid)
+            return .text("ok")
+        }
         let snapshot = try currentSnapshot(for: query)
 
         guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
+            if keyMethod == .auto, SkyLightSPI.shared.capability.isAvailable, let windowID = snapshot.targetWindowID {
+                try InputSimulation.typeTextWithSkyLight(text, windowID: windowID, pid: snapshot.app.pid)
+                return .text("ok")
+            }
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
         }
         try requireFocusInTargetWindow(focused, snapshot: snapshot, tool: "type_text")
@@ -1157,6 +1170,11 @@ public final class ComputerUseService {
                 for: try refreshSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
                 style: .actionResult
             )
+        }
+        if keyMethod == .auto, snapshotsByApp[query.lowercased()] == nil, SkyLightSPI.shared.capability.isAvailable {
+            let win = try resolveFastWindow(for: query)
+            try InputSimulation.pressKeyWithSkyLight(key, windowID: win.windowID, pid: win.pid)
+            return .text("ok")
         }
         let snapshot = try currentSnapshot(for: query)
 

@@ -233,6 +233,10 @@ public final class ComputerUseToolDispatcher {
         }
     }
 
+    private static let batchActions: Set<String> = [
+        "click", "drag", "hover", "press_key", "scroll", "select_text", "set_value", "sleep", "type_text",
+    ]
+
     private func dispatchBatch(arguments: [String: Any]) throws -> ToolCallResult {
         let app = try requireString("app", in: arguments)
         guard let rawActions = arguments["actions"] as? [[String: Any]], !rawActions.isEmpty else {
@@ -244,6 +248,9 @@ public final class ComputerUseToolDispatcher {
         for (index, item) in rawActions.enumerated() {
             guard let action = item["action"] as? String, !action.isEmpty else {
                 throw ComputerUseError.invalidArguments("batch action #\(index + 1) requires an action name")
+            }
+            guard Self.batchActions.contains(action) else {
+                throw ComputerUseError.invalidArguments("batch action #\(index + 1) '\(action)' is not allowed in batch")
             }
             if action == "sleep" {
                 let ms = min(max(0, optionalDouble("ms", in: item) ?? 50), 5000)

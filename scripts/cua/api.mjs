@@ -119,9 +119,25 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
     return null;
   }
 
+  async function pilotTarget(target) {
+    const existing = await bindingFor(target);
+    if (existing) return existing;
+    if (typeof target === "string") {
+      if (/^https?:/i.test(target.trim())) return tabs.open(target, { state: false });
+      return apps.getApp(target, { initialState: false });
+    }
+    if (target?.app) return apps.getApp(target.app, { ...target, initialState: false });
+    throw new Error('cua.pilot(target, goal) expects an app name, URL, app/tab binding, or { app, windowId } / { tab }');
+  }
+
   const api = Object.freeze({
     ...apps,
     ...tabs,
+    async pilot(target, goal, options = {}) {
+      ctx.showDocs();
+      const binding = await pilotTarget(target);
+      return binding.pilot(goal, options);
+    },
     async finalize(options = {}) {
       let done = "ok";
       try {
