@@ -66,6 +66,14 @@ const PAGES = {
     elements: Array.from({ length: 60 }, (_, i) => ({ tag: "button", label: `Row ${i}`, inViewport: i < 40 })),
     text: "Big page\n" + "lorem ipsum ".repeat(200),
   }),
+  "https://site.test/menu": () => ({
+    title: "Menu",
+    elements: [
+      { tag: "div", role: "button", label: "More options", onClick: page => { page.text += "\nquiet click"; } },
+      { tag: "button", label: "Save", onClick: page => { page.text += "\nsaved"; } },
+    ],
+    text: "Menu",
+  }),
   "https://site.test/welcome": () => ({ title: "Welcome", elements: [{ tag: "a", label: "Sign out", href: "https://site.test/login" }], text: "Welcome back" }),
 };
 
@@ -81,6 +89,7 @@ function fakeBrowser() {
   const claimed = [];
   const closedCalls = [];
   const batches = [];
+  const pageScripts = {};
   const browser = {
     navigateLater(url, ms) { const tab = browser.current; tab.status = "loading"; setTimeout(() => { load(tab, url); }, ms); },
   };
@@ -107,6 +116,8 @@ function fakeBrowser() {
           const expression = params.commandParams.expression;
           if (expression.includes("THROW")) return { exceptionDetails: { text: "Uncaught", exception: { description: "TypeError: Cannot read properties of null (reading 'textContent')\n    at <anonymous>:1:30" } } };
           if (expression.includes("HANG")) throw new Error("Timed out after 10000ms waiting for CDP command.");
+          const script = Object.keys(pageScripts).find(key => expression.includes(`function ${key}(`));
+          if (script) return { result: { value: pageScripts[script](JSON.parse(expression.slice(expression.lastIndexOf("})(") + 3, -1))) } };
           return { result: { value: `eval:${expression}` } };
         }
         return {};
@@ -198,7 +209,7 @@ function fakeBrowser() {
     }
     throw new Error(`unexpected ${method}`);
   }
-  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, set findSupported(v) { findSupported = v; } };
+  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, pageScripts, set findSupported(v) { findSupported = v; } };
 }
 
 function harness({ budget, recipes = createRecipes({ file: "off" }) } = {}) {
@@ -468,6 +479,57 @@ test("tab.clickAt sends a trusted mouse click at a point", async () => {
   await call(async () => { await tab.clickAt([40, 60], { count: 2, modifiers: "shift" }); });
   const [clicks] = browser.batches.map(b => b.filter(c => c.method !== "Runtime.evaluate"));
   assert.deepEqual(clicks.map(c => [c.params.type, c.params.clickCount ?? 0, c.params.modifiers]), [["mouseMoved", 0, 8], ["mousePressed", 1, 8], ["mouseReleased", 1, 8], ["mousePressed", 2, 8], ["mouseReleased", 2, 8]]);
+});
+
+const mouse = batches => batches.map(b => b.filter(c => c.method === "Input.dispatchMouseEvent").map(c => [c.params.type, c.params.x, c.params.y]));
+
+test("tab.clickAt(selector) hovers first, then presses where the target is after the hover", async () => {
+  const { cua, call, browser } = harness();
+  const seen = [];
+  browser.pageScripts.pageLocate = spec => { seen.push(spec); return { point: [100, 50] }; };
+  browser.pageScripts.pageAim = () => ({ point: [83, 50], hit: true });
+  const tab = await cua.open("https://site.test/article", { state: false });
+  let result;
+  await call(async () => { result = await tab.clickAt(".menu-button"); });
+  assert.equal(result, "ok");
+  assert.deepEqual(seen, [{ selector: ".menu-button", scroll: true }]);
+  assert.deepEqual(mouse(browser.batches), [[["mouseMoved", 100, 50]], [["mouseMoved", 83, 50], ["mousePressed", 83, 50], ["mouseReleased", 83, 50]]]);
+});
+
+test("tab.clickAt(selector) says what covers the target and refuses elements without a box", async () => {
+  const { cua, call, browser } = harness();
+  browser.pageScripts.pageLocate = spec => spec.selector === ".gone" ? null : spec.selector === ".collapsed" ? { box: false } : { point: [40, 40] };
+  browser.pageScripts.pageAim = () => ({ point: [40, 40], hit: false, cover: "<div.card>" });
+  const tab = await cua.open("https://site.test/article", { state: false });
+  let result;
+  await call(async () => { result = await tab.clickAt(".covered"); });
+  assert.match(result, /clicked \(40, 40\), but <div\.card> is on top of "\.covered" there/);
+  assert.deepEqual(mouse(browser.batches).at(-1), [["mousePressed", 40, 40], ["mouseReleased", 40, 40]]);
+  await assert.rejects(tab.clickAt(".gone"), /no element matches "\.gone"/);
+  await assert.rejects(tab.clickAt(".collapsed"), /has no size on the page/);
+  await assert.rejects(tab.clickAt(".covered", { button: "side" }), /left, right or middle/);
+});
+
+test("tab.click sends a trusted click to a role-only control it can hit, and a DOM click otherwise", async () => {
+  const { cua, call, browser } = harness();
+  const located = [];
+  let hit = true;
+  browser.pageScripts.pageLocate = spec => { located.push(spec); return { point: [10, 20] }; };
+  browser.pageScripts.pageAim = () => ({ point: [10, 20], hit });
+  const tab = await cua.open("https://site.test/menu", { state: false });
+  await call(async () => { await tab.click(0); });
+  assert.deepEqual(located.map(({ index, tag, label, scroll }) => ({ index, tag, label, scroll })), [{ index: 0, tag: "div", label: "More options", scroll: false }]);
+  assert.deepEqual(mouse(browser.batches).at(-1), [["mousePressed", 10, 20], ["mouseReleased", 10, 20]]);
+  assert.doesNotMatch(browser.tabs.get(tab.id).page.text, /quiet click/);
+  hit = false;
+  const sent = browser.batches.length;
+  await call(async () => { await tab.click("More options"); });
+  assert.match(browser.tabs.get(tab.id).page.text, /quiet click/);
+  assert.equal(mouse(browser.batches.slice(sent)).flat().filter(([type]) => type === "mousePressed").length, 0);
+  located.length = 0;
+  await call(async () => { await tab.click("Save"); });
+  assert.equal(located.length, 0);
+  assert.match(browser.tabs.get(tab.id).page.text, /saved/);
 });
 
 test("cua.download saves the bytes without a browser download, never overwrites, and fails loudly on HTTP errors", async () => {

@@ -53,6 +53,11 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
   `tab.type("any text, with: (punctuation);\nnew line")` and `tab.clickAt(selector | [x, y], { count?, modifiers? })` send
   trusted keys and clicks to your hidden agent tab. Never `getApp("Brave Browser").pressKey/typeText` for a page: it
   drives his visible window. A fresh Docs doc may need one `tab.clickAt(".kix-appview-editor")` before typing.
+- Menus and hover-only buttons (Docs toolbar palettes, a comment's "More options", its Delete confirm):
+  `tab.clickAt(selector)` hovers, then presses where the element sits after the hover; `tab.click` on a
+  `div`/`span` control sends the same real click when it can reach it. If it returns `clicked (x, y), but <…> is on
+  top`, it missed: read the state again. Don't fake `mousedown`/`mouseup` with `tab.evaluate`. Use exact selectors:
+  Docs Highlight colour is `#bgColorButton` (`.docs-textcolormenubutton` matches Text colour first).
 - Files: `await cua.download(url, { to?, name?, text? })` (or `tab.download(url?)`) fetches with his Brave cookies and
   saves to the Mac's `~/Downloads/cua/` with no save dialog → `{ path, size, contentType }` (`text: true` adds the
   text; from Yoga `scp mac:'<path>' .`). A `goto`/`open` that lands on a download is stopped before any dialog and
