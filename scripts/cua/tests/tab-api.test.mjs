@@ -143,6 +143,19 @@ function fakeBrowser() {
       if (name === "tabStatus") return { status: tabs.get(params.tabId).status, active: false };
       if (name === "getUserTabs" || name === "getTabs") return [...tabs.values()].filter(t => name === "getUserTabs" || !owners.has(t.id)).map(t => ({ id: t.id, url: t.url, title: t.page.title }));
       if (name === "finalizeTabs") { tabs.clear(); attached.clear(); return {}; }
+      if (name === "closeTabs") {
+        const ids = params.tabIds ?? (params.tabId != null ? [params.tabId] : []);
+        for (const id of ids) {
+          const owner = owners.get(id);
+          if (owner && params.takeOver !== owner) throw new Error(`Tab ${id} is already part of browser session ${owner}`);
+        }
+        const closed = [], skipped = [];
+        for (const id of ids) {
+          if (tabs.delete(id)) { owners.delete(id); attached.delete(id); closed.push(id); }
+          else skipped.push(id);
+        }
+        return { closed, skipped };
+      }
       if (name === "quietAction") {
         const tab = tabs.get(params.tabId);
         browser.current = tab;
@@ -755,4 +768,25 @@ for (let i = 0; i < 100; i++) { r.record("https://race.test", "click", { tag: "b
     await Promise.all(Array.from({ length: 4 }, () => new Promise((res, rej) => spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" }).once("exit", c => c === 0 ? res() : rej(new Error(`exit ${c}`))))));
     assert.equal(JSON.parse(readFileSync(file, "utf8"))["https://race.test"]["click|button|Go"].n, 400);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tab.close and cua.closeTabs close ADE/deliverable tabs and take over dead-session tabs without touching running ones", async () => {
+  const { cua, browser: b } = harness();
+  const t1 = await cua.open("https://site.test/article", { state: false });
+  const t2 = await cua.open("https://site.test/hub", { state: false });
+  const r1 = await t1.close();
+  assert.deepEqual(r1.closed, [t1.id]);
+  assert.equal(b.tabs.has(t1.id), false);
+  assert.equal(b.tabs.has(t2.id), true);
+
+  b.owners.set(t2.id, "cua-88");
+  const r2 = await cua.closeTabs([t2, 9999]);
+  assert.deepEqual(r2.closed, [t2.id]);
+  assert.deepEqual(r2.skipped, [9999]);
+
+  const t3 = await cua.open("https://site.test/article", { state: false });
+  b.owners.set(t3.id, "cua-99");
+  b.alive.add("cua-99");
+  await assert.rejects(() => cua.closeTabs(t3.id), /belongs to another agent's running cua session \(cua-99\)/);
+  assert.equal(b.tabs.has(t3.id), true);
 });

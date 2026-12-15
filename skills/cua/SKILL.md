@@ -28,7 +28,7 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
 5. Clean up (hard rule): `await cua.finalize()` the moment a tab's or app's work is done, not at session end; it closes every
    tab you spawned (`{ keep: [id] }` keeps it in the collapsed "ADE" group, which he can't see; when he asks to see or
    use an agent tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside the single "ADE" group and expands
-   "ADE" without switching his tab; say so, close it later). Claimed user tabs outside "ADE" (Joshua's `Main`/`Grad`/`Dev`/ungrouped
+   "ADE" without switching his tab; say so, close it later). To close handed-off deliverable or other tabs inside "ADE" once he is done with them, use `await tab.close()` or `await cua.closeTabs([id1, id2, …])` (it safely closes agent/deliverable/ADE tabs and refuses his own tabs outside "ADE"). Claimed user tabs outside "ADE" (Joshua's `Main`/`Grad`/`Dev`/ungrouped
    tabs) are NEVER closed, moved into "ADE", or ungrouped by `cua.finalize()` — it only detaches and releases them. It also quits
    apps cua opened, releases per-app native locks, and closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
 
