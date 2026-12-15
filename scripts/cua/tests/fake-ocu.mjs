@@ -12,7 +12,7 @@ const sizedPng = (width, height) => {
 };
 const tree = () => ["App=com.example.fake (pid 1)", 'Window: "Fake", App: Fake.', "0 standard window Fake",
   "\t31 text field Name", "\t32 checkbox I agree", ...Array.from({ length: 30 }, (_, i) => `\t${i + 1} row${i + 1 === selected ? " (selected)" : ""} Item ${i + 1}`)].join("\n");
-const tools = ["list_apps", "get_app_state", "click", "set_value", "type_text", "press_key", "query", "window_capture", "window_list", "window_record", "release_apps", "drag"];
+const tools = ["list_apps", "get_app_state", "click", "hover", "scroll", "batch", "set_value", "type_text", "press_key", "query", "window_capture", "window_list", "window_record", "release_apps", "drag"];
 const send = m => process.stdout.write(JSON.stringify(m) + "\n");
 readline.createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
@@ -37,8 +37,19 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     launched = false;
     return text(done);
   }
-  if (name === "click" && a.x !== undefined) return text(`clicked at ${a.x},${a.y}`);
-  if (name === "drag") return text(`dragged ${a.from_x},${a.from_y} to ${a.to_x},${a.to_y}`);
+  if (name === "click" && a.x !== undefined) {
+    const scaleX = a.image_width ? 2000 / a.image_width : 1;
+    const scaleY = a.image_height ? 1000 / a.image_height : 1;
+    return text(`clicked at ${Math.round(a.x * scaleX)},${Math.round(a.y * scaleY)}`);
+  }
+  if (name === "hover") return text(`hovered at ${a.x},${a.y}`);
+  if (name === "scroll" && a.x !== undefined) return text(`scrolled ${a.direction} at ${a.x},${a.y}`);
+  if (name === "batch") return text(`batched ${a.actions?.length ?? 0}`);
+  if (name === "drag") {
+    const scaleX = a.image_width ? 2000 / a.image_width : 1;
+    const scaleY = a.image_height ? 1000 / a.image_height : 1;
+    return text(`dragged ${Math.round(a.from_x * scaleX)},${Math.round(a.from_y * scaleY)} to ${Math.round(a.to_x * scaleX)},${Math.round(a.to_y * scaleY)}`);
+  }
   if (name === "window_capture" && a.max_edge) return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: sizedPng(a.max_edge, a.max_edge / 2), mimeType: "image/png" }, { type: "text", text: `window ${windowId} Fake "${windowId === 43 ? "B" : "A"}" 1000x500 pt; image ${a.max_edge}x${a.max_edge / 2} px` }] } });
   if (name === "click") { selected = Number(a.element_index); return text("clicked"); }
   if (name === "window_capture") return send({ jsonrpc: "2.0", id, result: { content: [{ type: "image", data: png, mimeType: "image/png" }, { type: "text", text: `window 42 captured` }] } });

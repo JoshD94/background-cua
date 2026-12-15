@@ -137,6 +137,11 @@ test("coordinate click and drag take their own screenshot and map from the image
     assert.match(text(r), /clicked at 200,100/);
     r = await s.call("cua", { code: 'var other = await cua.getApp("Other", { windowId: 99, initialState: false }); return await other.click({ x: 7, y: 9 })' });
     assert.match(text(r), /clicked at 7,9/);
+    r = await s.call("cua", { code: 'return [await app.hover([10, 20]), await app.scroll([30, 40], "down", 2), await app.batch([{ action: "click", x: 10, y: 10, normalized: true }, { action: "press_key", key: "Return", key_method: "sky_key" }])]' });
+    assert.match(text(r), /hovered at 10,20[\s\S]*scrolled down at 30,40[\s\S]*batched 2/);
+    r = await s.call("cua", { code: 'await cua.pilot("Fake", "")' });
+    assert.equal(r.isError, true);
+    assert.match(text(r), /requires a non-empty goal string/);
   } finally { s.child.stdin.end(); await new Promise(r => s.child.once("exit", r)); }
 });
 

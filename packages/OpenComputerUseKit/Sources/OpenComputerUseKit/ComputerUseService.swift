@@ -79,17 +79,51 @@ func validateSkyClickArguments(
         return
     }
 
-    guard mouseButton.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == MouseButtonKind.left.rawValue else {
+    let normalizedButton = mouseButton.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard MouseButtonKind(rawValue: normalizedButton) != nil else {
         throw ComputerUseError.message(
-            "click_method 'sky_click' only supports mouse_button 'left'"
+            "click_method 'sky_click' requires mouse_button left, right, or middle"
         )
     }
 
-    guard (1...2).contains(clickCount) else {
+    guard (1...3).contains(clickCount) else {
         throw ComputerUseError.message(
-            "click_method 'sky_click' supports click_count 1 or 2"
+            "click_method 'sky_click' supports click_count 1 to 3"
         )
     }
+}
+
+func mapCoordinateToWindowPoint(
+    x: Double,
+    y: Double,
+    imageWidth: Double?,
+    imageHeight: Double?,
+    normalized: Bool,
+    windowBounds: CGRect
+) throws -> CGPoint {
+    guard x.isFinite, y.isFinite else {
+        throw ComputerUseError.invalidArguments("Coordinates must be finite numbers")
+    }
+    guard windowBounds.width > 0, windowBounds.height > 0 else {
+        throw ComputerUseError.stateUnavailable("Target window has empty bounds")
+    }
+    let scaleWidth: Double
+    let scaleHeight: Double
+    if normalized {
+        scaleWidth = 1000
+        scaleHeight = 1000
+    } else if let imageWidth, let imageHeight, imageWidth > 0, imageHeight > 0 {
+        scaleWidth = imageWidth
+        scaleHeight = imageHeight
+    } else {
+        scaleWidth = Double(windowBounds.width)
+        scaleHeight = Double(windowBounds.height)
+    }
+    let maxX = max(0, Double(windowBounds.width) - 1)
+    let maxY = max(0, Double(windowBounds.height) - 1)
+    let mappedX = min(max(0, x / scaleWidth * Double(windowBounds.width)), maxX)
+    let mappedY = min(max(0, y / scaleHeight * Double(windowBounds.height)), maxY)
+    return CGPoint(x: mappedX, y: mappedY)
 }
 
 func inputFallbackDebugEnabled(environment: [String: String]) -> Bool {
@@ -115,16 +149,22 @@ func globalPointerFallbacksEnabled(environment: [String: String]) -> Bool {
 }
 
 enum DragDeliveryPath: String, CaseIterable {
+    case skyDrag = "sky_drag"
     case appPost = "app_post"
     case global
 }
 
-func dragDeliveryPath(environment: [String: String]) -> DragDeliveryPath {
-    globalPointerFallbacksEnabled(environment: environment) ? .global : .appPost
+func dragDeliveryPath(environment: [String: String], skyLightAvailable: Bool = true) -> DragDeliveryPath {
+    if globalPointerFallbacksEnabled(environment: environment) {
+        return .global
+    }
+    return skyLightAvailable ? .skyDrag : .appPost
 }
 
 func dragDeliveryNote(for path: DragDeliveryPath) -> String {
     switch path {
+    case .skyDrag:
+        return "Drag delivered via sky_drag (SkyLight background window path; no focus or pointer change)."
     case .appPost:
         return "Drag delivered via app_post: mouse events were posted directly to the target process and the system pointer did not move. This path cannot drive window-server drag sessions such as window moves, text selection, or Finder drag-and-drop. If the drag had no effect, set OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 in the server process environment to use the global pointer path, which may move the real pointer and change foreground focus."
     case .global:
@@ -614,6 +654,23 @@ public final class ComputerUseService {
         return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, window: placed), style: .fullState)
     }
 
+    private func resolveFastWindow(for query: String) throws -> (pid: pid_t, windowID: CGWindowID, windowBounds: CGRect) {
+        try requireUsableComputerUseSession()
+        let app = try AppDiscovery.resolveRunning(query)
+        let windows = AgentCapture.windows(pid: app.pid)
+        if let pinnedID = windowTargets[app.pid], let match = windows.first(where: { $0.id == pinnedID }) {
+            return (app.pid, match.id, match.bounds)
+        }
+        if let cached = snapshotsByApp[query.lowercased()], let wid = cached.targetWindowID,
+           let match = windows.first(where: { $0.id == wid }) {
+            return (app.pid, match.id, match.bounds)
+        }
+        if let first = windows.first(where: \.onScreen) ?? windows.first {
+            return (app.pid, first.id, first.bounds)
+        }
+        throw ComputerUseError.stateUnavailable("\(app.name) has no capturable windows")
+    }
+
     public func click(
         app query: String,
         elementIndex: String?,
@@ -621,7 +678,10 @@ public final class ComputerUseService {
         y: Double?,
         clickCount: Int,
         mouseButton: String,
-        clickMethod: ClickMethod = .auto
+        clickMethod: ClickMethod = .auto,
+        imageWidth: Double? = nil,
+        imageHeight: Double? = nil,
+        normalized: Bool = false
     ) throws -> ToolCallResult {
         try validateClickMethod(
             clickMethod,
@@ -634,9 +694,49 @@ public final class ComputerUseService {
             clickCount: clickCount
         )
 
-        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
         pendingClickDeliveryNote = nil
+
+        if elementIndex == nil, let x, let y, normalized || (imageWidth != nil && imageHeight != nil) {
+            let win = try resolveFastWindow(for: query)
+            let windowPoint = try mapCoordinateToWindowPoint(
+                x: x,
+                y: y,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                normalized: normalized,
+                windowBounds: win.windowBounds
+            )
+            let screenPoint = CGPoint(x: win.windowBounds.minX + windowPoint.x, y: win.windowBounds.minY + windowPoint.y)
+            switch clickMethod {
+            case .accessibility:
+                throw ComputerUseError.message("click_method 'accessibility' requires element_index")
+            case .appPost:
+                try InputSimulation.clickTargeted(at: screenPoint, button: button, clickCount: clickCount, pid: win.pid)
+            case .global:
+                guard globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) else {
+                    throw ComputerUseError.message("click_method 'global' requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1")
+                }
+                try InputSimulation.clickGlobally(at: screenPoint, button: button, clickCount: clickCount)
+            case .auto, .skyClick:
+                if SkyLightSPI.shared.capability.isAvailable {
+                    try InputSimulation.clickWithSkyLight(
+                        at: screenPoint,
+                        windowPoint: windowPoint,
+                        windowBounds: win.windowBounds,
+                        windowID: win.windowID,
+                        button: button,
+                        clickCount: clickCount,
+                        pid: win.pid
+                    )
+                } else {
+                    try InputSimulation.clickTargeted(at: screenPoint, button: button, clickCount: clickCount, pid: win.pid)
+                }
+            }
+            return ToolCallResult.text("ok")
+        }
+
+        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         if elementIndex == nil, !snapshot.observation.includeScreenshot {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
         }
@@ -766,20 +866,89 @@ public final class ComputerUseService {
         return .text("ok")
     }
 
-    public func scroll(app query: String, direction: String, elementIndex: String, pages: Double) throws -> ToolCallResult {
-        let normalized = direction.lowercased()
-        guard ["up", "down", "left", "right"].contains(normalized) else {
+    public func hover(
+        app query: String,
+        x: Double,
+        y: Double,
+        imageWidth: Double? = nil,
+        imageHeight: Double? = nil,
+        normalized: Bool = false
+    ) throws -> ToolCallResult {
+        let win = try resolveFastWindow(for: query)
+        let windowPoint = try mapCoordinateToWindowPoint(
+            x: x,
+            y: y,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            normalized: normalized,
+            windowBounds: win.windowBounds
+        )
+        let screenPoint = CGPoint(x: win.windowBounds.minX + windowPoint.x, y: win.windowBounds.minY + windowPoint.y)
+        try InputSimulation.hoverWithSkyLight(
+            at: screenPoint,
+            windowPoint: windowPoint,
+            windowBounds: win.windowBounds,
+            windowID: win.windowID,
+            pid: win.pid
+        )
+        return .text("ok")
+    }
+
+    public func scroll(
+        app query: String,
+        direction: String,
+        elementIndex: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        imageWidth: Double? = nil,
+        imageHeight: Double? = nil,
+        normalized: Bool = false,
+        pages: Double
+    ) throws -> ToolCallResult {
+        let normalizedDir = direction.lowercased()
+        guard ["up", "down", "left", "right"].contains(normalizedDir) else {
             throw ComputerUseError.message("Invalid scroll direction: \(direction)")
         }
         guard pages.isFinite, pages > 0 else {
             throw ComputerUseError.message("pages must be > 0")
         }
 
+        if elementIndex == nil, let x, let y {
+            let win = try resolveFastWindow(for: query)
+            let windowPoint = try mapCoordinateToWindowPoint(
+                x: x,
+                y: y,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                normalized: normalized,
+                windowBounds: win.windowBounds
+            )
+            let screenPoint = CGPoint(x: win.windowBounds.minX + windowPoint.x, y: win.windowBounds.minY + windowPoint.y)
+            if SkyLightSPI.shared.capability.isAvailable {
+                try InputSimulation.scrollWithSkyLight(
+                    at: screenPoint,
+                    windowPoint: windowPoint,
+                    windowBounds: win.windowBounds,
+                    windowID: win.windowID,
+                    direction: normalizedDir,
+                    pages: pages,
+                    pid: win.pid
+                )
+            } else {
+                try InputSimulation.scrollTargeted(at: screenPoint, direction: normalizedDir, pages: pages, pid: win.pid)
+            }
+            return .text("ok")
+        }
+
+        guard let elementIndex else {
+            throw ComputerUseError.invalidArguments("scroll requires element_index or x/y coordinates")
+        }
+
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
         if let repeatCount = integralScrollPageCount(pages),
-           let rawAction = record.rawActions.first(where: { $0.caseInsensitiveCompare("AXScroll\(normalized.capitalized)ByPage") == .orderedSame }),
+           let rawAction = record.rawActions.first(where: { $0.caseInsensitiveCompare("AXScroll\(normalizedDir.capitalized)ByPage") == .orderedSame }),
            let element = record.element {
             for _ in 0..<repeatCount {
                 try requireUsableComputerUseSession()
@@ -789,7 +958,7 @@ public final class ComputerUseService {
         } else if let point = try globalPoint(for: record, snapshot: snapshot) {
             try performScrollEvent(
                 at: point,
-                direction: normalized,
+                direction: normalizedDir,
                 pages: pages,
                 targetDescription: "element_index=\(elementIndex)",
                 snapshot: snapshot
@@ -801,7 +970,64 @@ public final class ComputerUseService {
         return .text("ok")
     }
 
-    public func drag(app query: String, fromX: Double, fromY: Double, toX: Double, toY: Double) throws -> ToolCallResult {
+    public func drag(
+        app query: String,
+        fromX: Double,
+        fromY: Double,
+        toX: Double,
+        toY: Double,
+        imageWidth: Double? = nil,
+        imageHeight: Double? = nil,
+        normalized: Bool = false,
+        mouseButton: String = "left",
+        steps: Int? = nil
+    ) throws -> ToolCallResult {
+        let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
+        if normalized || (imageWidth != nil && imageHeight != nil) {
+            let win = try resolveFastWindow(for: query)
+            let startWindow = try mapCoordinateToWindowPoint(
+                x: fromX,
+                y: fromY,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                normalized: normalized,
+                windowBounds: win.windowBounds
+            )
+            let endWindow = try mapCoordinateToWindowPoint(
+                x: toX,
+                y: toY,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                normalized: normalized,
+                windowBounds: win.windowBounds
+            )
+            let startScreen = CGPoint(x: win.windowBounds.minX + startWindow.x, y: win.windowBounds.minY + startWindow.y)
+            let endScreen = CGPoint(x: win.windowBounds.minX + endWindow.x, y: win.windowBounds.minY + endWindow.y)
+            let path = dragDeliveryPath(
+                environment: ProcessInfo.processInfo.environment,
+                skyLightAvailable: SkyLightSPI.shared.capability.isAvailable
+            )
+            switch path {
+            case .skyDrag:
+                try InputSimulation.dragWithSkyLight(
+                    from: startScreen,
+                    startWindow: startWindow,
+                    to: endScreen,
+                    endWindow: endWindow,
+                    windowBounds: win.windowBounds,
+                    windowID: win.windowID,
+                    button: button,
+                    steps: steps,
+                    pid: win.pid
+                )
+            case .appPost:
+                try InputSimulation.dragTargeted(from: startScreen, to: endScreen, pid: win.pid)
+            case .global:
+                try InputSimulation.dragGlobally(from: startScreen, to: endScreen)
+            }
+            return appendingDragDeliveryNote(to: .text("ok"), path: path)
+        }
+
         let snapshot = try currentSnapshot(for: query)
         guard snapshot.observation.includeScreenshot else {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
@@ -811,6 +1037,8 @@ public final class ComputerUseService {
         let path = try performDragEvent(
             from: start,
             to: end,
+            button: button,
+            steps: steps,
             targetDescription: "from=(\(Int(fromX)), \(Int(fromY))) to=(\(Int(toX)), \(Int(toY)))",
             snapshot: snapshot
         )
@@ -820,23 +1048,37 @@ public final class ComputerUseService {
         )
     }
 
-    public func typeText(app query: String, text: String, keyMethod: KeyMethod = .auto, elementIndex: String? = nil) throws -> ToolCallResult {
+    public func typeText(app query: String, text: String, keyMethod: KeyMethod = .auto, elementIndex: String? = nil, refresh: Bool = true) throws -> ToolCallResult {
         if let elementIndex, keyMethod == .auto {
             return try typeText(app: query, text: text, intoElement: elementIndex)
         }
-        let snapshot = try currentSnapshot(for: query)
         if text.isEmpty { return .text("ok") }
 
         if keyMethod == .skyKey {
-            let target = try skyKeyTarget(for: snapshot)
-            try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid)
+            let win = try resolveFastWindow(for: query)
+            try InputSimulation.typeTextWithSkyLight(text, windowID: win.windowID, pid: win.pid)
+            if !refresh { return .text("ok") }
             return snapshotResult(
                 for: try refreshSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
                 style: .actionResult
             )
         }
+        if keyMethod == .auto, snapshotsByApp[query.lowercased()] == nil, SkyLightSPI.shared.capability.isAvailable {
+            let win = try resolveFastWindow(for: query)
+            if let focused = Self.focusedElement(pid: win.pid),
+               isSecureTextField(subrole: stringValue(of: focused, attribute: kAXSubroleAttribute)) {
+                throw ComputerUseError.permissionDenied("type_text refuses password fields. Ask the user to enter it.")
+            }
+            try InputSimulation.typeTextWithSkyLight(text, windowID: win.windowID, pid: win.pid)
+            return .text("ok")
+        }
+        let snapshot = try currentSnapshot(for: query)
 
         guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
+            if keyMethod == .auto, SkyLightSPI.shared.capability.isAvailable, let windowID = snapshot.targetWindowID {
+                try InputSimulation.typeTextWithSkyLight(text, windowID: windowID, pid: snapshot.app.pid)
+                return .text("ok")
+            }
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
         }
         try requireFocusInTargetWindow(focused, snapshot: snapshot, tool: "type_text")
@@ -919,16 +1161,22 @@ public final class ComputerUseService {
         return (focused as! AXUIElement)
     }
 
-    public func pressKey(app query: String, key: String, keyMethod: KeyMethod = .auto) throws -> ToolCallResult {
-        let snapshot = try currentSnapshot(for: query)
+    public func pressKey(app query: String, key: String, keyMethod: KeyMethod = .auto, refresh: Bool = true) throws -> ToolCallResult {
         if keyMethod == .skyKey {
-            let target = try skyKeyTarget(for: snapshot)
-            try InputSimulation.pressKeyWithSkyLight(key, windowID: target.windowID, pid: target.pid)
+            let win = try resolveFastWindow(for: query)
+            try InputSimulation.pressKeyWithSkyLight(key, windowID: win.windowID, pid: win.pid)
+            if !refresh { return .text("ok") }
             return snapshotResult(
                 for: try refreshSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
                 style: .actionResult
             )
         }
+        if keyMethod == .auto, snapshotsByApp[query.lowercased()] == nil, SkyLightSPI.shared.capability.isAvailable {
+            let win = try resolveFastWindow(for: query)
+            try InputSimulation.pressKeyWithSkyLight(key, windowID: win.windowID, pid: win.pid)
+            return .text("ok")
+        }
+        let snapshot = try currentSnapshot(for: query)
 
         if windowTargets[snapshot.app.pid] != nil, let target = snapshot.targetWindowID,
            FocusGuard.keyWindowID(of: snapshot.app.pid) != target {
@@ -2279,14 +2527,35 @@ public final class ComputerUseService {
     private func performDragEvent(
         from start: CGPoint,
         to end: CGPoint,
+        button: MouseButtonKind = .left,
+        steps: Int? = nil,
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws -> DragDeliveryPath {
         let eventStart = start
         let eventEnd = end
-        let path = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)
+        let skyAvailable = SkyLightSPI.shared.capability.isAvailable && snapshot.windowBounds != nil && snapshot.targetWindowID != nil
+        let path = dragDeliveryPath(environment: ProcessInfo.processInfo.environment, skyLightAvailable: skyAvailable)
 
         switch path {
+        case .skyDrag:
+            if let bounds = snapshot.windowBounds, let windowID = snapshot.targetWindowID {
+                let startWindow = CGPoint(x: eventStart.x - bounds.minX, y: eventStart.y - bounds.minY)
+                let endWindow = CGPoint(x: eventEnd.x - bounds.minX, y: eventEnd.y - bounds.minY)
+                try InputSimulation.dragWithSkyLight(
+                    from: eventStart,
+                    startWindow: startWindow,
+                    to: eventEnd,
+                    endWindow: endWindow,
+                    windowBounds: bounds,
+                    windowID: windowID,
+                    button: button,
+                    steps: steps,
+                    pid: snapshot.app.pid
+                )
+            } else {
+                try InputSimulation.dragTargeted(from: eventStart, to: eventEnd, pid: snapshot.app.pid)
+            }
         case .global:
             debugInputFallback(
                 tool: "drag",
@@ -2320,6 +2589,25 @@ public final class ComputerUseService {
             InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
             try InputSimulation.clickGlobally(at: eventPoint, button: button, clickCount: clickCount)
             return
+        }
+
+        if SkyLightSPI.shared.capability.isAvailable,
+           let bounds = snapshot.windowBounds,
+           let windowID = snapshot.targetWindowID,
+           (1...3).contains(clickCount) {
+            let windowPoint = CGPoint(x: eventPoint.x - bounds.minX, y: eventPoint.y - bounds.minY)
+            if CGRect(origin: .zero, size: bounds.size).contains(windowPoint) {
+                try InputSimulation.clickWithSkyLight(
+                    at: eventPoint,
+                    windowPoint: windowPoint,
+                    windowBounds: bounds,
+                    windowID: windowID,
+                    button: button,
+                    clickCount: clickCount,
+                    pid: snapshot.app.pid
+                )
+                return
+            }
         }
 
         do {
@@ -2371,6 +2659,7 @@ public final class ComputerUseService {
                 windowPoint: windowPoint,
                 windowBounds: windowBounds,
                 windowID: windowID,
+                button: button,
                 clickCount: clickCount,
                 pid: snapshot.app.pid
             )

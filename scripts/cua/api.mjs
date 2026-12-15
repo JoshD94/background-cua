@@ -28,6 +28,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
   const partial = new Set();
   const attached = new Set();
   const shots = new Map();
+  const appShots = new Map();
   let docsShown = false;
 
   const write = (value, id) => output().write(value, id);
@@ -69,14 +70,18 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
     const bytes = Buffer.from(image.data, "base64");
     const shot = { bytes, mimeType: image.mimeType, note: textOf(result), ...imageSize(bytes) };
     const windowId = /(?:^|\n)(?:window |window_id=)(\d+)/.exec(shot.note)?.[1];
-    if (windowId && shot.width) shots.set(windowId, { width: shot.width, height: shot.height });
+    if (windowId && shot.width) {
+      const meta = { windowId: Number(windowId), width: shot.width, height: shot.height };
+      shots.set(windowId, meta);
+      if (options.appName) appShots.set(options.appName.toLowerCase(), meta);
+    }
     if (options.emit === false) return shot;
     await output().emitImage({ bytes, mimeType: image.mimeType });
     return echo(shot);
   }
 
   const ctx = {
-    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots, recipes,
+    rpc, write, echo, present, dirty, attached, ocu, emitScreenshot, budget, shots, appShots, recipes,
     emitImage: image => output().emitImage(image),
     obu: (method, params, timeoutMs) => { tabsUsed = true; return rpc(`obu:${method}`, params, timeoutMs); },
     host: (name, params, timeoutMs) => { if (name === "fillAppCredential") appsUsed = true; return rpc(`host:${name}`, params, timeoutMs); },
@@ -89,7 +94,8 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
       for (const key of [...lastState.keys()]) if (key.startsWith(prefix)) { lastState.delete(key); seen.delete(key); partial.delete(key); }
     },
     async capture(target, options = {}) {
-      return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), options);
+      const appName = options.appName ?? target?.app;
+      return emitScreenshot(await ocu("window_capture", { ...target, ...pick(options, [["maxEdge", "max_edge"], "format", "quality"]) }), { ...options, appName });
     },
     async recordWindow(target, options = {}) {
       const started = JSON.parse(textOf(await ocu("window_record", { action: "start", ...target, ...pick(options, ["fps", ["maxSeconds", "max_seconds"], ["maxMB", "max_mb"], ["maxEdge", "max_edge"], "path"]) })));
@@ -113,9 +119,25 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
     return null;
   }
 
+  async function pilotTarget(target) {
+    const existing = await bindingFor(target);
+    if (existing) return existing;
+    if (typeof target === "string") {
+      if (/^https?:/i.test(target.trim())) return tabs.open(target, { state: false });
+      return apps.getApp(target, { initialState: false });
+    }
+    if (target?.app) return apps.getApp(target.app, { ...target, initialState: false });
+    throw new Error('cua.pilot(target, goal) expects an app name, URL, app/tab binding, or { app, windowId } / { tab }');
+  }
+
   const api = Object.freeze({
     ...apps,
     ...tabs,
+    async pilot(target, goal, options = {}) {
+      ctx.showDocs();
+      const binding = await pilotTarget(target);
+      return binding.pilot(goal, options);
+    },
     async finalize(options = {}) {
       let done = "ok";
       try {

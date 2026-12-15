@@ -1,44 +1,51 @@
 ---
 name: cua
-description: Operate the user's Mac apps and Brave tabs in the background (no focus steal, no pointer moves, no window raising, no tab switching) through the `cua` MCP server; log in with the password vault without seeing secrets; take screenshots or recordings of any window or tab. Use whenever a task needs a native Mac app, a logged-in Brave tab, a login or 2FA code, a screenshot of something on the Mac, or a recording. Not for public web pages (use web fetch or headless Playwright) or apps with a CLI/API.
+description: Operate Joshua's Mac apps and logged-in Brave tabs in the background via `cua` MCP (Skydive-speed visual pilot + SkyLight background input, logins/2FA via vault, screenshots, recordings). Not for public web pages or apps with a CLI/API.
 ---
 
 # cua: background computer use on the user's Mac
 
-One MCP server, `cua`: native apps (accessibility), Brave tabs, the password vault, screenshots and
-recordings. Nothing activates an app, raises a window, moves the pointer or switches the user's tabs, so
-background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_status`, `cua_reset`.
+One MCP server, `cua`: native apps (SkyLight fast visual pilot + accessibility), Brave tabs, the password vault,
+screenshots and recordings. Nothing activates an app, raises a window, moves the pointer or switches the user's
+tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_status`, `cua_reset`.
 
-## Loop
+## Default loop (Skydive-speed)
 
-1. `var tab = await cua.open("https://…")` (your own tab in a collapsed agent group) or
-   `var app = await cua.getApp("Notes")`. The first call prints the API (~430 tokens).
-2. Act by label or number and batch the steps in one call: `await tab.fill("Email", "x"); await tab.click("Save")`.
-   A label must match one element; otherwise the error lists the candidates with their numbers.
-3. Targets you act on are re-read at the end of the call (after the page settles) and come back as a diff:
-   `~` changed, `+` added, `-` removed, `Text +` new page text. Re-read after navigation before using numbers.
+1. **Native Mac apps & visual/canvas/multi-step UIs (default):** run the Mac-local Gemini 4 Live visual pilot directly:
+   `await cua.pilot("Notes", "Create a note titled Hello")` (or `app.pilot("goal")` / `tab.pilot("goal")`).
+   It captures 768 px frames directly from WindowServer/CDP (~24 ms), streams them over WebSocket (~400 ms/step),
+   drives SkyLight background clicks/right-clicks/drags/scrolls/hover/keys with zero focus steal, verifies the final
+   frame, and automatically stops (`status: "stuck"`) before send/post/pay/delete/password/2FA/CAPTCHA prompts.
+2. **Structured Brave web pages (forms, tables, reading):** open your own tab in a collapsed agent group:
+   `var tab = await cua.open("https://…")` and batch DOM actions in one call:
+   `await tab.run([["fill", "Email", "x"], ["click", "Save"]])` (returns a compact digest; ~83% fewer tokens).
+   Drop into `await tab.pilot("goal")` whenever a page is canvas-heavy, visual, or has missing DOM labels.
+3. **Direct native actions:** when you already have coordinates or AX labels, `app.click([x, y], { button?, count?, normalized? })`,
+   `app.hover([x, y])`, `app.drag(from, to)`, `app.scroll([x, y], "down")`, `app.typeText(...)`, `app.pressKey(...)`,
+   and `app.batch([...])` all use SkyLight background paths by default with zero extra `get_app_state` round trip.
 4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
    `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
-5. Clean up (hard rule): `await cua.finalize()` the moment a tab's work is done, not at session end; it closes every
+5. Clean up (hard rule): `await cua.finalize()` the moment a tab's or app's work is done, not at session end; it closes every
    tab you spawned (`{ keep: [id] }` keeps it in the collapsed "ADE" group, which he can't see; when he asks to see or
-   use a tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside the single "ADE" group and expands
-   "ADE" without switching his tab; say so, close it later). It also quits apps cua opened, releases per-app native
-   locks, and closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
+   use an agent tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside the single "ADE" group and expands
+   "ADE" without switching his tab; say so, close it later). Claimed user tabs outside "ADE" (Joshua's `Main`/`Grad`/`Dev`/ungrouped
+   tabs) are NEVER closed, moved into "ADE", or ungrouped by `cua.finalize()` — it only detaches and releases them. It also quits
+   apps cua opened, releases per-app native locks, and closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
 
 ## Cheap and fast
 
 - Brave pages: always tabs, never `getApp("Brave")` (tab state ~50 ms and ~1–2k tokens; Brave AX ~8k).
-- When you know what to do: `cua.open(url, { state: false })` prints one line, then act by label.
+- Native apps: prefer `cua.pilot("App", "goal")` or `cua.getApp(name, { initialState: false })` + `app.pilot` / `app.query` — skip full AX dumps unless you specifically need the tree.
+- When you know what to do in a tab: `cua.open(url, { state: false })` prints one line, then act by label or `tab.pilot`.
 - Never `cua.sleep` for a page: `cua.open`/`tab.goto` wait for load; for content that renders later,
   `await tab.waitFor("Inbox")` (text), `tab.waitFor({ selector: "tr.zA" })`, `tab.waitFor({ text: "Saving", gone: true })`,
   `{ timeout }` in ms (default 15000; a timeout throws with the URL).
 - Many `tab.evaluate` calls in one cua call are cheap (one debugger attach per call); batch them. It takes a string or a
   function plus arguments (`tab.evaluate(sel => document.querySelector(sel)?.textContent, "h1")`); it runs in the page.
 - `tab.read()` gives main-content text, 6000 chars per page (`{ from }` for more); `tab.query("text")` and
-  `app.query("Send")` return single matches. Large native apps: `getApp(name, { initialState: false })` + `query`.
-- Screenshots cost ~0.5–1.5k tokens: only when visuals matter (`cua.open(url, { shot: true })` = 800 px).
-- Repeated recipes: `await cua.use("forms")`, `cua.modules()`, `cua.saveModule(name, source)`
-  (`export default cua => ({ … })`, stored on the Mac in `~/.local/share/cua/modules`).
+  `app.query("Send")` return single matches.
+- Screenshots cost ~0.5–1.5k tokens: only when visuals matter (`cua.open(url, { shot: true })` = 800 px; `pilot` returns its final verified frame automatically).
+- Repeated recipes & compact batches: `await tab.run([["fill","Email","x"],["click","Save"]])` returns a compact post-action digest; `await cua.recipe(name, tab)` uses cached site selectors with automatic fallback; custom modules via `await cua.use("forms")`, `cua.modules()`, `cua.saveModule(name, source)` (`~/.local/share/cua/modules`).
 
 ## Keyboard, editors and files in a tab
 
@@ -68,9 +75,12 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 ## Hard rules
 
 - Joshua's iPhone is the `iphone` skill's job. Never open or drive iPhone Mirroring with cua (it breaks that tool).
-- Work in your own agent tab or window. `cua.listTabs()` marks each window's visible tab with `*`: read those only
-  when the task is about them, never act on them unless asked. Pin app windows with `cua.getApp(app, { windowId })`
-  (`cua.listWindows(app)`).
+- Tabs outside "ADE" (Joshua's own `Main`/`Grad`/`Dev`/ungrouped tabs): use `cua.listTabs()` + `cua.getTab(id)` whenever
+  collaborating with him on a tab he already has open. `cua.getTab(id)` leaves it in his group (never moves it into "ADE"),
+  and `await cua.finalize()` detaches & releases it without closing or ungrouping it. For self-contained agent work that you
+  spawn and close afterward, open your own tab with `cua.open(url)` (goes into the collapsed "ADE" group and closes on finalize).
+  `cua.listTabs()` marks each window's visible tab with `*`; never act on his tabs unless the task is about them. Pin app windows
+  with `cua.getApp(app, { windowId })` (`cua.listWindows(app)`).
 - Covered or other-Space app windows hide web content: `app.getAXState({ windowPlacement: "agent_display" })`, then `"restore"`
   as soon as you are done. Parking ends by itself after 30 s without cua calls, or at once if the user's pointer reaches it.
 - Avoid menus, popups and `<select>` in native apps (an open menu holds the keyboard); use `setValue`.
@@ -86,11 +96,13 @@ background-only work needs no permission ask. Tools: `cua` (JavaScript), `cua_st
 
 - `tab.screenshot()`, `app.screenshot()`, `cua.screenshot({ app, title } | { windowId } | { tab })`; recordings:
   `var rec = await tab.record({ fps: 8 }); …; await rec.stop()` → MP4 in `~/Library/Caches/cua/recordings/` on the Mac.
-- "Browser bridge is not running": `brave-agent relaunch` (ask first: it restarts Brave).
+- "Browser bridge is not running": `mac-term -- brave-agent relaunch` (ask first: it restarts Brave). Never kill Brave or
+  start its binary from a shell or ssh: it then can't read its keychain key and logs Joshua out of every site.
 - Every call is logged without values or page text (`~/Library/Logs/cua` on the Mac); `cua-report --days 3` (Mac or
   Yoga) summarizes failures.
-- `app.click([x, y])` / `app.drag(from, to)` take pixels from your latest screenshot of that app or window (any
-  `maxEdge`) and capture the fresh screenshot the click needs themselves; prefer labels and numbers when the element is in the tree.
+- `app.click([x, y], { button?, count?, normalized?, method? })` / `app.hover([x, y])` / `app.drag(from, to)` / `app.scroll([x, y], "down")`
+  map pixels directly from your latest screenshot (or pass `{ normalized: true }` for 0..1000) via SkyLight without
+  an extra `get_app_state` round trip. `app.batch([...])` runs multiple actions in one FocusGuard pass.
 - "The link to the Mac dropped…" (Yoga): the next call reconnects with a fresh session, so earlier bindings are gone;
   check whether the cut-off call's action happened before repeating it.
 - "element N no longer has the identity…": state changed; read again. Long batches: `timeout_ms` (max 300000);

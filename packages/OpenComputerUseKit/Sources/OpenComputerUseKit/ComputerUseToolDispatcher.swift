@@ -52,7 +52,7 @@ public final class ComputerUseToolDispatcher {
     }
 
     static let inputTools: Set<String> = [
-        "click", "drag", "perform_secondary_action", "press_key", "scroll", "set_value", "select_text", "type_text",
+        "batch", "click", "drag", "hover", "perform_secondary_action", "press_key", "scroll", "set_value", "select_text", "type_text",
     ]
 
     private func dispatchTool(name: String, arguments: [String: Any]) throws -> ToolCallResult {
@@ -136,7 +136,19 @@ public final class ComputerUseToolDispatcher {
                 y: optionalDouble("y", in: arguments),
                 clickCount: Int(optionalDouble("click_count", in: arguments) ?? 1),
                 mouseButton: optionalString("mouse_button", in: arguments) ?? "left",
-                clickMethod: try parseClickMethod(optionalString("click_method", in: arguments))
+                clickMethod: try parseClickMethod(optionalString("click_method", in: arguments)),
+                imageWidth: optionalDouble("image_width", in: arguments),
+                imageHeight: optionalDouble("image_height", in: arguments),
+                normalized: optionalBool("normalized", in: arguments) ?? false
+            )
+        case "hover":
+            return try service.hover(
+                app: requireString("app", in: arguments),
+                x: requireDouble("x", in: arguments),
+                y: requireDouble("y", in: arguments),
+                imageWidth: optionalDouble("image_width", in: arguments),
+                imageHeight: optionalDouble("image_height", in: arguments),
+                normalized: optionalBool("normalized", in: arguments) ?? false
             )
         case "perform_secondary_action":
             return try service.performSecondaryAction(
@@ -148,7 +160,12 @@ public final class ComputerUseToolDispatcher {
             return try service.scroll(
                 app: requireString("app", in: arguments),
                 direction: requireString("direction", in: arguments),
-                elementIndex: requireElementIndex(in: arguments),
+                elementIndex: optionalElementIndex(in: arguments),
+                x: optionalDouble("x", in: arguments),
+                y: optionalDouble("y", in: arguments),
+                imageWidth: optionalDouble("image_width", in: arguments),
+                imageHeight: optionalDouble("image_height", in: arguments),
+                normalized: optionalBool("normalized", in: arguments) ?? false,
                 pages: optionalDouble("pages", in: arguments) ?? 1
             )
         case "drag":
@@ -157,21 +174,30 @@ public final class ComputerUseToolDispatcher {
                 fromX: requireDouble("from_x", in: arguments),
                 fromY: requireDouble("from_y", in: arguments),
                 toX: requireDouble("to_x", in: arguments),
-                toY: requireDouble("to_y", in: arguments)
+                toY: requireDouble("to_y", in: arguments),
+                imageWidth: optionalDouble("image_width", in: arguments),
+                imageHeight: optionalDouble("image_height", in: arguments),
+                normalized: optionalBool("normalized", in: arguments) ?? false,
+                mouseButton: optionalString("mouse_button", in: arguments) ?? "left",
+                steps: try optionalPositiveInt("steps", in: arguments)
             )
         case "type_text":
             return try service.typeText(
                 app: requireString("app", in: arguments),
                 text: requireString("text", in: arguments),
                 keyMethod: try parseKeyMethod(optionalString("key_method", in: arguments)),
-                elementIndex: optionalElementIndex(in: arguments)
+                elementIndex: optionalElementIndex(in: arguments),
+                refresh: optionalBool("refresh", in: arguments) ?? true
             )
         case "press_key":
             return try service.pressKey(
                 app: requireString("app", in: arguments),
                 key: requireString("key", in: arguments),
-                keyMethod: try parseKeyMethod(optionalString("key_method", in: arguments))
+                keyMethod: try parseKeyMethod(optionalString("key_method", in: arguments)),
+                refresh: optionalBool("refresh", in: arguments) ?? true
             )
+        case "batch":
+            return try dispatchBatch(arguments: arguments)
         case "set_value":
             return try service.setValue(
                 app: requireString("app", in: arguments),
@@ -205,6 +231,40 @@ public final class ComputerUseToolDispatcher {
             let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             return ToolCallResult.text(message, isError: true)
         }
+    }
+
+    private static let batchActions: Set<String> = [
+        "click", "drag", "hover", "press_key", "scroll", "select_text", "set_value", "sleep", "type_text",
+    ]
+
+    private func dispatchBatch(arguments: [String: Any]) throws -> ToolCallResult {
+        let app = try requireString("app", in: arguments)
+        guard let rawActions = arguments["actions"] as? [[String: Any]], !rawActions.isEmpty else {
+            throw ComputerUseError.invalidArguments("batch requires a non-empty actions array")
+        }
+        guard rawActions.count <= 50 else {
+            throw ComputerUseError.invalidArguments("batch supports at most 50 actions per call")
+        }
+        for (index, item) in rawActions.enumerated() {
+            guard let action = item["action"] as? String, !action.isEmpty else {
+                throw ComputerUseError.invalidArguments("batch action #\(index + 1) requires an action name")
+            }
+            guard Self.batchActions.contains(action) else {
+                throw ComputerUseError.invalidArguments("batch action #\(index + 1) '\(action)' is not allowed in batch")
+            }
+            if action == "sleep" {
+                let ms = min(max(0, optionalDouble("ms", in: item) ?? 50), 5000)
+                if ms > 0 { Thread.sleep(forTimeInterval: ms / 1000) }
+                continue
+            }
+            var stepArgs = item
+            stepArgs["app"] = app
+            if stepArgs["refresh"] == nil, action == "type_text" || action == "press_key" {
+                stepArgs["refresh"] = false
+            }
+            _ = try dispatchUnguarded(name: action, arguments: stepArgs)
+        }
+        return .text("ok (\(rawActions.count) actions)")
     }
 
     private func requireString(_ key: String, in arguments: [String: Any], allowEmpty: Bool = false) throws -> String {
