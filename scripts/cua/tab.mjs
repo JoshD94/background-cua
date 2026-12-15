@@ -94,7 +94,7 @@ const CLOSED = /is not part of browser session|No tab with id/;
 const closedTab = (error, tabId) => CLOSED.test(String(error?.message)) ? new Error(`Tab ${tabId} is closed or no longer in this cua session (agent tabs close when their session ends); cua.listTabs() shows open tabs, cua.open(url) starts a new one`) : error;
 const UNATTACHED = /Debugger unattached|not attached|Detached while handling/i;
 const FRAME_TRANSIENT = /Frame with ID \d+ is not ready|Cannot access contents of url "about:blank"/i;
-const ERROR_PAGE = /error page/i;
+const ERROR_PAGE = /error page|Cannot access contents of (url|the page)|Cannot access a chrome-extension:\/\//i;
 const QUIET_TIMEOUT = /Browser bridge quietAction timed out/i;
 const ILLEGAL_INVOCATION = /Illegal invocation/i;
 const TRANSIENT_DELAYS = [150, 300, 500, 700];
@@ -209,7 +209,11 @@ export function createTabs(ctx) {
       catch (error) {
         if (!ERROR_PAGE.test(String(error?.message))) throw error;
         const st = await status();
-        return { url: st?.url ?? info.url ?? "", title: st?.title ?? "", visibility: "hidden", readyState: "complete", elements: [], text: "(browser error page: the site did not load)" };
+        const pageUrl = st?.url ?? info.url ?? "";
+        const msg = /error page/i.test(String(error?.message))
+          ? "(browser error page: the site did not load)"
+          : `(restricted or blank page: ${pageUrl || "no URL"}; navigate with tab.goto(url))`;
+        return { url: pageUrl, title: st?.title ?? "", visibility: "hidden", readyState: "complete", elements: [], text: msg };
       }
     }
     async function resolve(target, purpose) {
@@ -685,7 +689,7 @@ export function createTabs(ctx) {
         const started = await ctx.host("startTabRecording", { tabId, fps: options.fps ?? 8, maxSeconds: options.maxSeconds ?? 120, maxEdge: options.maxEdge ?? 1280, maxMB: options.maxMB ?? 100 });
         return Object.freeze({ id: started.id, path: started.path, stop: () => ctx.host("stopTabRecording", { id: started.id }, 120_000) });
       },
-      close: () => closeTabs([tabId]),
+      close: options => closeTabs([tabId], options),
     });
     return { binding, baseline: () => pageState({ full: true, emit: false, baseline: true }) };
   }
@@ -710,13 +714,35 @@ export function createTabs(ctx) {
   }
 
   async function claim(info) {
-    try { return await onTab("claimUserTab", { tabId: info.id }); }
+    try { return await onTab("claimUserTab", { tabId: info.id, takeOverIdle: true }); }
     catch (error) {
       const owner = /already part of browser session (cua-\d+)/.exec(error.message)?.[1];
       if (!owner) throw error;
       if (await ctx.host("sessionAlive", { session: owner })) throw new Error(`Tab ${info.id} belongs to another agent's running cua session (${owner}); leave it alone and open your own: cua.open(${JSON.stringify(info.url ?? "")})`);
       return onTab("claimUserTab", { tabId: info.id, takeOver: owner });
     }
+  }
+
+  function normUrl(raw) {
+    try {
+      const u = new URL(raw);
+      const p = u.pathname.replace(/\/+$/, "") || "/";
+      return { exact: `${u.origin}${p}${u.search}`, path: `${u.origin}${p}` };
+    } catch { return null; }
+  }
+
+  async function findReusableTabs(url) {
+    const want = normUrl(url);
+    if (!want) return [];
+    const tabs = await userTabs();
+    const exact = [], samePath = [];
+    for (const t of tabs) {
+      const got = normUrl(t.url ?? "");
+      if (!got) continue;
+      if (got.exact === want.exact) exact.push(t);
+      else if (got.path === want.path) samePath.push(t);
+    }
+    return [...exact, ...samePath];
   }
 
   const formatTab = t => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.tabGroup ? ` [group ${t.tabGroup}]` : ""}`;
@@ -768,17 +794,18 @@ export function createTabs(ctx) {
     throw new Error(`closeTabs expects a tab, tab id, or array of them, got ${inspect(entry, { depth: 1 })}`);
   }
 
-  async function closeTabs(targets) {
+  async function closeTabs(targets, options = {}) {
     const list = Array.isArray(targets) ? targets : [targets];
     if (!list.length) return { closed: [], skipped: [] };
     const tabIds = [...new Set(list.map(tabIdOf))];
+    const extra = options?.userApproved === true ? { allowUserTabs: true } : {};
     let result;
-    try { result = await ctx.obu("closeTabs", { tabIds }); }
+    try { result = await ctx.obu("closeTabs", { tabIds, ...extra }); }
     catch (error) {
       const owner = /already part of browser session (cua-\d+)/.exec(String(error?.message))?.[1];
       if (!owner) throw error;
       if (await ctx.host("sessionAlive", { session: owner })) throw new Error(`Tab belongs to another agent's running cua session (${owner}); leave it alone`);
-      result = await ctx.obu("closeTabs", { tabIds, takeOver: owner });
+      result = await ctx.obu("closeTabs", { tabIds, takeOver: owner, ...extra });
     }
     const gone = new Set([...(result?.closed ?? tabIds), ...(result?.skipped ?? [])]);
     for (const id of gone) {
@@ -787,6 +814,50 @@ export function createTabs(ctx) {
       for (const binding of [...ctx.dirty]) if (binding.kind === "tab" && binding.id === id) ctx.dirty.delete(binding);
     }
     return result ?? { closed: tabIds, skipped: [] };
+  }
+
+  async function finishOpen(binding, baseline, options = {}) {
+    if (options.state !== false) await binding.getAXState({ full: true, viewport: options.viewport });
+    else {
+      const learned = ctx.recipes?.hint(binding.url);
+      ctx.write([...(await baseline()).split("\n").filter((line, i) => i === 0 || line.startsWith("(bot check page")), ...(learned ? [learned] : [])].join("\n"), "cua.state");
+    }
+    if (options.text) await binding.read(typeof options.text === "string" ? options.text : null);
+    if (options.shot) await binding.screenshot(isObject(options.shot) ? options.shot : { maxEdge: 800 });
+    return binding;
+  }
+
+  async function openNew(url, options = {}) {
+    const { binding, baseline, download: wasDownload } = await created(url, options);
+    if (wasDownload) return binding;
+    return finishOpen(binding, baseline, options);
+  }
+
+  async function useTab(reference, options = {}) {
+    ctx.showDocs();
+    if (typeof reference === "string" && /^https?:/i.test(reference.trim())) {
+      const candidates = await findReusableTabs(reference.trim());
+      if (candidates.length) {
+        const own = new Set(((await ctx.obu("getTabs", {})) ?? []).map(t => t.id));
+        for (const info of candidates) {
+          if (!own.has(info.id)) {
+            try { await claim(info); }
+            catch (error) {
+              if (/belongs to another agent's running cua session/.test(String(error?.message))) continue;
+              throw error;
+            }
+          }
+          const { binding, baseline } = bind(info);
+          return finishOpen(binding, baseline, options);
+        }
+      }
+      return openNew(reference.trim(), options);
+    }
+    const info = await findTab(reference);
+    const own = new Set(((await ctx.obu("getTabs", {})) ?? []).map(t => t.id));
+    if (!own.has(info.id)) await claim(info);
+    const { binding, baseline } = bind(info);
+    return finishOpen(binding, baseline, options);
   }
 
   return {
@@ -805,17 +876,10 @@ export function createTabs(ctx) {
       return binding;
     },
     async open(url, options = {}) {
-      const { binding, baseline, download: wasDownload } = await created(url, options);
-      if (wasDownload) return binding;
-      if (options.state !== false) await binding.getAXState({ full: true, viewport: options.viewport });
-      else {
-        const learned = ctx.recipes?.hint(binding.url);
-        ctx.write([...(await baseline()).split("\n").filter((line, i) => i === 0 || line.startsWith("(bot check page")), ...(learned ? [learned] : [])].join("\n"), "cua.state");
-      }
-      if (options.text) await binding.read(typeof options.text === "string" ? options.text : null);
-      if (options.shot) await binding.screenshot(isObject(options.shot) ? options.shot : { maxEdge: 800 });
-      return binding;
+      if (options.reuse === true) return useTab(url, options);
+      return openNew(url, options);
     },
+    useTab,
     download,
     closeTabs,
     async listTabs(options = {}) {

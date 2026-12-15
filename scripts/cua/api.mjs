@@ -119,11 +119,11 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
     return null;
   }
 
-  async function pilotTarget(target) {
+  async function pilotTarget(target, options = {}) {
     const existing = await bindingFor(target);
     if (existing) return existing;
     if (typeof target === "string") {
-      if (/^https?:/i.test(target.trim())) return tabs.open(target, { state: false });
+      if (/^https?:/i.test(target.trim())) return options.newTab ? tabs.open(target, { state: false }) : tabs.useTab(target, { state: false });
       return apps.getApp(target, { initialState: false });
     }
     if (target?.app) return apps.getApp(target.app, { ...target, initialState: false });
@@ -135,7 +135,7 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
     ...tabs,
     async pilot(target, goal, options = {}) {
       ctx.showDocs();
-      const binding = await pilotTarget(target);
+      const binding = await pilotTarget(target, options);
       return binding.pilot(goal, options);
     },
     async finalize(options = {}) {

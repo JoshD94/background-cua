@@ -16,21 +16,21 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
    It captures 768 px frames directly from WindowServer/CDP (~24 ms), streams them over WebSocket (~400 ms/step),
    drives SkyLight background clicks/right-clicks/drags/scrolls/hover/keys with zero focus steal, verifies the final
    frame, and automatically stops (`status: "stuck"`) before send/post/pay/delete/password/2FA/CAPTCHA prompts.
-2. **Structured Brave web pages (forms, tables, reading):** open your own tab in a collapsed agent group:
-   `var tab = await cua.open("https://…")` and batch DOM actions in one call:
-   `await tab.run([["fill", "Email", "x"], ["click", "Save"]])` (returns a compact digest; ~83% fewer tokens).
-   Drop into `await tab.pilot("goal")` whenever a page is canvas-heavy, visual, or has missing DOM labels.
+2. **Brave web pages (any group — inside or outside "ADE", zero focus steal):**
+   - **Prefer reusing tabs Joshua already has open:** `var tab = await cua.useTab("https://…")` (or `cua.useTab("title")` / `cua.getTab(id)`). It works in-place in the background on tabs in `Main`/`Grad`/`Dev`/ungrouped without moving them into "ADE" or stealing focus, and `cua.finalize()` releases them **without closing them**.
+   - **New pages he doesn't have open:** `var tab = await cua.open("https://…")` (or `cua.useTab(url)` which falls back to `open`) spawns a background tab in collapsed "ADE" and closes it on `cua.finalize()`.
+   - Batch DOM actions with `await tab.run([["fill", "Email", "x"], ["click", "Save"]])` (compact digest; ~83% fewer tokens), or drop into `await tab.pilot("goal")` for canvas-heavy/visual pages.
 3. **Direct native actions:** when you already have coordinates or AX labels, `app.click([x, y], { button?, count?, normalized? })`,
    `app.hover([x, y])`, `app.drag(from, to)`, `app.scroll([x, y], "down")`, `app.typeText(...)`, `app.pressKey(...)`,
    and `app.batch([...])` all use SkyLight background paths by default with zero extra `get_app_state` round trip.
 4. Output: `return x` (or `console.log`/`print`) shows a value; the last expression's value shows too. Never
    `throw` to get output. Bindings (`var`, `let`, `const`) persist across calls and can be redeclared.
 5. Clean up (hard rule): `await cua.finalize()` the moment a tab's or app's work is done, not at session end; it closes every
-   tab you spawned (`{ keep: [id] }` keeps it in the collapsed "ADE" group, which he can't see; when he asks to see or
-   use an agent tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside the single "ADE" group and expands
-   "ADE" without switching his tab; say so, close it later). To close handed-off deliverable or other tabs inside "ADE" once he is done with them, use `await tab.close()` or `await cua.closeTabs([id1, id2, …])` (it safely closes agent/deliverable/ADE tabs and refuses his own tabs outside "ADE"). Claimed user tabs outside "ADE" (Joshua's `Main`/`Grad`/`Dev`/ungrouped
-   tabs) are NEVER closed, moved into "ADE", or ungrouped by `cua.finalize()` — it only detaches and releases them. It also quits
-   apps cua opened, releases per-app native locks, and closes windows it opened. Restore parked windows. Only your own: never close, reload or regroup his tabs or another agent's.
+   tab you spawned (`{ keep: [id] }` keeps it in the collapsed "ADE" group; when he asks to see or
+   use an agent tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside "ADE" and expands
+   "ADE" without switching his tab). To close handed-off deliverable or ADE tabs once done, use `await tab.close()` or `await cua.closeTabs([id1, id2, …])`.
+   User tabs outside "ADE" (`Main`/`Grad`/`Dev`/ungrouped) that you reused via `cua.useTab`/`cua.getTab` are **NEVER** closed, moved into "ADE", or ungrouped by `cua.finalize()` — it only detaches and releases them (close one ONLY if Joshua explicitly tells you to, via `tab.close({ userApproved: true })` / `cua.closeTabs(ids, { userApproved: true })`). It also quits
+   apps cua opened, releases per-app native locks, and closes windows it opened. Restore parked windows.
 
 ## Cheap and fast
 
@@ -75,12 +75,12 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
 ## Hard rules
 
 - Joshua's iPhone is the `iphone` skill's job. Never open or drive iPhone Mirroring with cua (it breaks that tool).
-- Tabs outside "ADE" (Joshua's own `Main`/`Grad`/`Dev`/ungrouped tabs): use `cua.listTabs()` + `cua.getTab(id)` whenever
-  collaborating with him on a tab he already has open. `cua.getTab(id)` leaves it in his group (never moves it into "ADE"),
-  and `await cua.finalize()` detaches & releases it without closing or ungrouping it. For self-contained agent work that you
-  spawn and close afterward, open your own tab with `cua.open(url)` (goes into the collapsed "ADE" group and closes on finalize).
-  `cua.listTabs()` marks each window's visible tab with `*`; never act on his tabs unless the task is about them. Pin app windows
-  with `cua.getApp(app, { windowId })` (`cua.listWindows(app)`).
+- Flexible tab access outside "ADE" (zero focus steal): you may freely use any tab Joshua already has open in
+  `Main`/`Grad`/`Dev`/ungrouped via `cua.useTab(urlOrTitle)` or `cua.getTab(id)`. It stays in his group, runs in the
+  background without stealing focus or switching his active tab, and `await cua.finalize()` releases it untouched.
+  **Never close a user tab he spawned unless he explicitly asks you to** (then pass `{ userApproved: true }`).
+  Idle sessions automatically yield claimed user tabs after 15 s so parallel agents don't block each other.
+  Pin app windows with `cua.getApp(app, { windowId })` (`cua.listWindows(app)`).
 - Covered or other-Space app windows hide web content: `app.getAXState({ windowPlacement: "agent_display" })`, then `"restore"`
   as soon as you are done. Parking ends by itself after 30 s without cua calls, or at once if the user's pointer reaches it.
 - Avoid menus, popups and `<select>` in native apps (an open menu holds the keyboard); use `setValue`.
