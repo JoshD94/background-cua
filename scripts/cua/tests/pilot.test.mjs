@@ -122,3 +122,41 @@ test("runPilot stops cleanly on stuck and enforces maxSteps", async () => {
   assert.equal(cappedResult.status, "max_steps");
   assert.equal(cappedResult.steps, 2);
 });
+
+test("runPilot serializes streamed back-to-back toolCall messages strictly in order", async () => {
+  const events = [];
+  const capture = async () => ({ base64: "AA==", bytes: Buffer.from([0]), mimeType: "image/jpeg", width: 100, height: 100 });
+  const execute = async action => {
+    events.push(`start:${action}`);
+    await new Promise(r => setTimeout(r, 25));
+    events.push(`end:${action}`);
+    return "ok";
+  };
+
+  class StreamedWS {
+    constructor() {
+      this.sent = [];
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(payload) {
+      const msg = JSON.parse(payload);
+      this.sent.push(msg);
+      if (msg.setup) {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }));
+      } else if (msg.clientContent) {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ toolCall: { functionCalls: [{ id: "1", name: "click", args: { x: 1, y: 2 } }] } }) });
+          this.onmessage?.({ data: JSON.stringify({ toolCall: { functionCalls: [{ id: "2", name: "type_text", args: { text: "hi" } }] } }) });
+        });
+      } else if (msg.toolResponse?.functionResponses?.[0]?.id === "2") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ toolCall: { functionCalls: [{ id: "3", name: "done", args: { summary: "ok" } }] } }) }));
+      }
+    }
+    close() {}
+  }
+
+  const res = await runPilot({ goal: "Click then type", capture, execute, options: { apiKey: "k", settleMs: 0 }, WebSocketImpl: StreamedWS });
+  assert.equal(res.ok, true);
+  assert.deepEqual(events, ["start:click", "end:click", "start:type_text", "end:type_text"]);
+  assert.deepEqual(res.trace.slice(0, 2).map(t => t.step), [1, 2]);
+});

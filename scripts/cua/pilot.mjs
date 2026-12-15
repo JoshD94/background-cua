@@ -212,111 +212,113 @@ export async function runPilot({
       }));
     };
 
-    ws.onmessage = async ev => {
+    let queue = Promise.resolve();
+
+    const handleMessage = async ev => {
       if (settled) return;
-      try {
-        const raw = typeof ev.data === "string" ? ev.data : await ev.data.text();
-        const msg = JSON.parse(raw);
+      const raw = typeof ev.data === "string" ? ev.data : await ev.data.text();
+      const msg = JSON.parse(raw);
 
-        if (msg.setupComplete && !setupDone) {
-          setupDone = true;
-          turnStartedAt = performance.now();
-          ws.send(JSON.stringify({
-            clientContent: {
-              turns: [{
-                role: "user",
-                parts: [
-                  { inlineData: { mimeType: lastShot.mimeType, data: lastShot.base64 } },
-                  { text: `Goal: ${goal}` },
-                ],
-              }],
-              turnComplete: true,
-            },
-          }));
-          return;
-        }
-
-        if (!msg.toolCall?.functionCalls?.length) return;
-
-        const modelMs = Math.round(performance.now() - turnStartedAt);
-        const calls = msg.toolCall.functionCalls;
-        const responses = [];
-
-        for (let i = 0; i < calls.length; i++) {
-          const call = calls[i];
-          const args = call.args ?? {};
-          if (call.name === "done") {
-            trace.push({ step: stepCount + 1, action: "done", args, modelMs, execMs: 0 });
-            return finish(null, {
-              ok: true,
-              status: "done",
-              summary: String(args.summary ?? "done"),
-              steps: stepCount,
-              ms: Math.round(performance.now() - startedAt),
-              trace,
-              lastShot,
-            });
-          }
-          if (call.name === "stuck") {
-            trace.push({ step: stepCount + 1, action: "stuck", args, modelMs, execMs: 0 });
-            return finish(null, {
-              ok: false,
-              status: "stuck",
-              summary: String(args.reason ?? "stuck"),
-              steps: stepCount,
-              ms: Math.round(performance.now() - startedAt),
-              trace,
-              lastShot,
-            });
-          }
-
-          stepCount++;
-          const execStart = performance.now();
-          let outcome = { ok: true };
-          try {
-            if (call.name === "wait") {
-              const waitMs = Math.max(50, Math.min(Number(args.ms) || 300, 2000));
-              await sleep(waitMs);
-              outcome = { ok: true, waited_ms: waitMs };
-            } else {
-              const res = await execute(call.name, args, lastShot);
-              outcome = typeof res === "object" && res !== null ? res : { ok: true, result: String(res ?? "ok") };
-            }
-          } catch (error) {
-            outcome = { ok: false, error: String(error?.message ?? error) };
-          }
-          const execMs = Math.round(performance.now() - execStart);
-          trace.push({ step: stepCount, action: call.name, args, modelMs: i === 0 ? modelMs : 0, execMs, ok: outcome.ok !== false });
-          responses.push({ id: call.id, name: call.name, response: outcome });
-
-          if (stepCount >= maxSteps) {
-            lastShot = await capture().catch(() => lastShot);
-            return finish(null, {
-              ok: false,
-              status: "max_steps",
-              summary: `pilot reached maxSteps (${maxSteps}) without calling done`,
-              steps: stepCount,
-              ms: Math.round(performance.now() - startedAt),
-              trace,
-              lastShot,
-            });
-          }
-        }
-
-        if (settleMs > 0) await sleep(settleMs);
-        const capStart = performance.now();
-        lastShot = await capture();
-        const capMs = Math.round(performance.now() - capStart);
-        if (trace.length) trace[trace.length - 1].captureMs = capMs;
-
-        const lastResp = responses[responses.length - 1];
-        lastResp.parts = [{ inlineData: { mimeType: lastShot.mimeType, data: lastShot.base64 } }];
-
+      if (msg.setupComplete && !setupDone) {
+        setupDone = true;
         turnStartedAt = performance.now();
-        ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
-      } catch (error) {
-        finish(error);
+        ws.send(JSON.stringify({
+          clientContent: {
+            turns: [{
+              role: "user",
+              parts: [
+                { inlineData: { mimeType: lastShot.mimeType, data: lastShot.base64 } },
+                { text: `Goal: ${goal}` },
+              ],
+            }],
+            turnComplete: true,
+          },
+        }));
+        return;
       }
+
+      if (!msg.toolCall?.functionCalls?.length) return;
+
+      const modelMs = Math.round(performance.now() - turnStartedAt);
+      const calls = msg.toolCall.functionCalls;
+      const responses = [];
+
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        const args = call.args ?? {};
+        if (call.name === "done") {
+          trace.push({ step: stepCount + 1, action: "done", args, modelMs, execMs: 0 });
+          return finish(null, {
+            ok: true,
+            status: "done",
+            summary: String(args.summary ?? "done"),
+            steps: stepCount,
+            ms: Math.round(performance.now() - startedAt),
+            trace,
+            lastShot,
+          });
+        }
+        if (call.name === "stuck") {
+          trace.push({ step: stepCount + 1, action: "stuck", args, modelMs, execMs: 0 });
+          return finish(null, {
+            ok: false,
+            status: "stuck",
+            summary: String(args.reason ?? "stuck"),
+            steps: stepCount,
+            ms: Math.round(performance.now() - startedAt),
+            trace,
+            lastShot,
+          });
+        }
+
+        stepCount++;
+        const execStart = performance.now();
+        let outcome = { ok: true };
+        try {
+          if (call.name === "wait") {
+            const waitMs = Math.max(50, Math.min(Number(args.ms) || 300, 2000));
+            await sleep(waitMs);
+            outcome = { ok: true, waited_ms: waitMs };
+          } else {
+            const res = await execute(call.name, args, lastShot);
+            outcome = typeof res === "object" && res !== null ? res : { ok: true, result: String(res ?? "ok") };
+          }
+        } catch (error) {
+          outcome = { ok: false, error: String(error?.message ?? error) };
+        }
+        const execMs = Math.round(performance.now() - execStart);
+        trace.push({ step: stepCount, action: call.name, args, modelMs: i === 0 ? modelMs : 0, execMs, ok: outcome.ok !== false });
+        responses.push({ id: call.id, name: call.name, response: outcome });
+
+        if (stepCount >= maxSteps) {
+          lastShot = await capture().catch(() => lastShot);
+          return finish(null, {
+            ok: false,
+            status: "max_steps",
+            summary: `pilot reached maxSteps (${maxSteps}) without calling done`,
+            steps: stepCount,
+            ms: Math.round(performance.now() - startedAt),
+            trace,
+            lastShot,
+          });
+        }
+      }
+
+      if (settleMs > 0) await sleep(settleMs);
+      const capStart = performance.now();
+      lastShot = await capture();
+      const capMs = Math.round(performance.now() - capStart);
+      if (trace.length) trace[trace.length - 1].captureMs = capMs;
+
+      const lastResp = responses[responses.length - 1];
+      lastResp.parts = [{ inlineData: { mimeType: lastShot.mimeType, data: lastShot.base64 } }];
+
+      turnStartedAt = performance.now();
+      ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
+    };
+
+    ws.onmessage = ev => {
+      queue = queue.then(() => handleMessage(ev)).catch(error => finish(error));
     };
 
     ws.onerror = error => {
