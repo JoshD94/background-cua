@@ -79,6 +79,7 @@ function fakeBrowser() {
   const owners = new Map();
   const alive = new Set();
   const claimed = [];
+  const closedCalls = [];
   const batches = [];
   const browser = {
     navigateLater(url, ms) { const tab = browser.current; tab.status = "loading"; setTimeout(() => { load(tab, url); }, ms); },
@@ -149,6 +150,7 @@ function fakeBrowser() {
           const owner = owners.get(id);
           if (owner && params.takeOver !== owner) throw new Error(`Tab ${id} is already part of browser session ${owner}`);
         }
+        closedCalls.push(params);
         const closed = [], skipped = [];
         for (const id of ids) {
           if (tabs.delete(id)) { owners.delete(id); attached.delete(id); closed.push(id); }
@@ -196,7 +198,7 @@ function fakeBrowser() {
     }
     throw new Error(`unexpected ${method}`);
   }
-  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, batches, set findSupported(v) { findSupported = v; } };
+  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, set findSupported(v) { findSupported = v; } };
 }
 
 function harness({ budget, recipes = createRecipes({ file: "off" }) } = {}) {
@@ -789,4 +791,36 @@ test("tab.close and cua.closeTabs close ADE/deliverable tabs and take over dead-
   b.alive.add("cua-99");
   await assert.rejects(() => cua.closeTabs(t3.id), /belongs to another agent's running cua session \(cua-99\)/);
   assert.equal(b.tabs.has(t3.id), true);
+});
+
+test("cua.useTab reuses existing tabs outside ADE without opening duplicates, falls back when absent or busy, and closeTabs passes allowUserTabs only when userApproved", async () => {
+  const { cua, browser: b } = harness();
+  const userTab = { id: 700, url: "https://site.test/article?ref=1#top", status: "complete", page: { title: "Article", text: "hi", elements: [] } };
+  b.tabs.set(700, userTab);
+  b.owners.set(700, "cua-77");
+
+  const reused = await cua.useTab("https://site.test/article", { state: false });
+  assert.equal(reused.id, 700);
+  assert.equal(b.calls.createTab ?? 0, 0);
+  assert.equal(b.claimed[0].tabId, 700);
+  assert.equal(b.claimed[0].takeOver, "cua-77");
+
+  const reusedViaOpen = await cua.open("https://site.test/article?ref=1", { reuse: true, state: false });
+  assert.equal(reusedViaOpen.id, 700);
+
+  const spawned = await cua.useTab("https://site.test/hub", { state: false });
+  assert.notEqual(spawned.id, 700);
+  assert.equal(b.calls.createTab, 1);
+
+  await cua.finalize();
+  b.tabs.set(700, userTab);
+  b.owners.set(700, "cua-88");
+  b.alive.add("cua-88");
+  const fallbackTab = await cua.useTab("https://site.test/article", { state: false });
+  assert.notEqual(fallbackTab.id, 700);
+
+  b.owners.delete(700);
+  await cua.closeTabs(700, { userApproved: true });
+  assert.equal(b.closedCalls.at(-1).allowUserTabs, true);
+  assert.equal(b.tabs.has(700), false);
 });
