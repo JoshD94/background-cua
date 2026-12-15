@@ -17,7 +17,7 @@ Tabs (Brave, background — fast DOM/labels for structured pages, tab.pilot for 
   await tab.waitFor("text" | { selector } | { text, gone: true }, { timeout? }) instead of cua.sleep after loads
   tab.press("cmd+b" | "shift+down" | ",", { repeat? }) · tab.type("text\n") · tab.clickAt(selector | [x, y]) trusted input in your hidden tab
   cua.download(url, { to?, name?, text? }) → { path, size } saved to ~/Downloads/cua with his cookies, no save dialog
-  await cua.finalize() closes your agent tabs ({ keep: [id] } hands one to the user) and quits apps cua opened
+  await cua.finalize() closes your agent tabs ({ keep: [id] } hands one to the user) and quits apps cua opened · tab.close() / cua.closeTabs(ids) closes agent, deliverable or ADE tabs (refuses user tabs outside ADE)
 Apps (SkyLight default for coords/drag/scroll/keys; closed apps open hidden; Brave pages: use tabs):
   app = await cua.getApp("Notes", { windowId?, initialState? }) · app.query("Send") · app.getAXState({ windowPlacement?: "agent_display" | "restore" })
   app.click(t | [x, y], { button?, count?, normalized?, method? }) · app.hover([x, y]) · app.drag(from, to) · app.scroll(t | [x, y], "down") · app.batch([...])

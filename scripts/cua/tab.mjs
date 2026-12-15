@@ -685,6 +685,7 @@ export function createTabs(ctx) {
         const started = await ctx.host("startTabRecording", { tabId, fps: options.fps ?? 8, maxSeconds: options.maxSeconds ?? 120, maxEdge: options.maxEdge ?? 1280, maxMB: options.maxMB ?? 100 });
         return Object.freeze({ id: started.id, path: started.path, stop: () => ctx.host("stopTabRecording", { id: started.id }, 120_000) });
       },
+      close: () => closeTabs([tabId]),
     });
     return { binding, baseline: () => pageState({ full: true, emit: false, baseline: true }) };
   }
@@ -760,6 +761,34 @@ export function createTabs(ctx) {
     return bind(tab);
   }
 
+  function tabIdOf(entry) {
+    if (Number.isSafeInteger(entry)) return entry;
+    if (isObject(entry) && Number.isSafeInteger(entry.id)) return entry.id;
+    if (isObject(entry) && Number.isSafeInteger(entry.tabId)) return entry.tabId;
+    throw new Error(`closeTabs expects a tab, tab id, or array of them, got ${inspect(entry, { depth: 1 })}`);
+  }
+
+  async function closeTabs(targets) {
+    const list = Array.isArray(targets) ? targets : [targets];
+    if (!list.length) return { closed: [], skipped: [] };
+    const tabIds = [...new Set(list.map(tabIdOf))];
+    let result;
+    try { result = await ctx.obu("closeTabs", { tabIds }); }
+    catch (error) {
+      const owner = /already part of browser session (cua-\d+)/.exec(String(error?.message))?.[1];
+      if (!owner) throw error;
+      if (await ctx.host("sessionAlive", { session: owner })) throw new Error(`Tab belongs to another agent's running cua session (${owner}); leave it alone`);
+      result = await ctx.obu("closeTabs", { tabIds, takeOver: owner });
+    }
+    const gone = new Set([...(result?.closed ?? tabIds), ...(result?.skipped ?? [])]);
+    for (const id of gone) {
+      ctx.forget(`tab:${id}`);
+      ctx.attached.delete(id);
+      for (const binding of [...ctx.dirty]) if (binding.kind === "tab" && binding.id === id) ctx.dirty.delete(binding);
+    }
+    return result ?? { closed: tabIds, skipped: [] };
+  }
+
   return {
     async getTab(reference, options = {}) {
       ctx.showDocs();
@@ -788,6 +817,7 @@ export function createTabs(ctx) {
       return binding;
     },
     download,
+    closeTabs,
     async listTabs(options = {}) {
       const tabs = await userTabs();
       if (options.emit === false) return tabs;
