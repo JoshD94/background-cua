@@ -1390,6 +1390,79 @@ class BrowserBackend {
     }
   }
 
+  async closeTabs(params) {
+    const session = await this.requireSession(params);
+    const rawIds = Array.isArray(params.tabIds)
+      ? params.tabIds
+      : params.tabId !== undefined
+        ? [params.tabId]
+        : null;
+    if (!rawIds || rawIds.length === 0) {
+      throw new Error("closeTabs requires tabIds array or tabId");
+    }
+    const ids = [...new Set(rawIds)];
+    for (const id of ids) {
+      if (!Number.isInteger(id)) {
+        throw new Error("closeTabs requires integer tabIds");
+      }
+    }
+    await this.store.ready;
+    const toClose = [];
+    const skipped = [];
+    const ownersByTab = new Map();
+    const affectedWindows = new Set();
+
+    for (const tabId of ids) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const owner = await this.store.findSessionByTab(tabId);
+      if (!tab) {
+        skipped.push(tabId);
+        ownersByTab.set(tabId, owner);
+        continue;
+      }
+      if (owner && owner.sessionId !== session.sessionId && params.takeOver !== owner.sessionId) {
+        throw new Error(`Tab ${tabId} is already part of browser session ${owner.sessionId}`);
+      }
+      const ownedAsAgent = owner?.session.tabOrigins?.[String(tabId)] === "agent";
+      const isDeliverable = this.store.isDeliverable(tabId);
+      const isOrphan = String(tabId) in (this.store.state.orphanAgentTabs ?? {});
+      let inManagedGroup = false;
+      if (typeof tab.groupId === "number" && tab.groupId !== -1 && chrome.tabGroups?.get) {
+        const group = await chrome.tabGroups.get(tab.groupId).catch(() => null);
+        inManagedGroup = Boolean(group && isManagedGroupTitle(group.title));
+      }
+      if (!ownedAsAgent && !isDeliverable && !isOrphan && !inManagedGroup) {
+        throw new Error(`Refused: tab ${tabId} is a user tab outside ADE and cannot be closed by cua`);
+      }
+      toClose.push(tabId);
+      ownersByTab.set(tabId, owner);
+      if (typeof tab.windowId === "number") affectedWindows.add(tab.windowId);
+    }
+
+    const sessionState = await this.store.getSession(session.sessionId);
+    for (const tabId of [...toClose, ...skipped]) {
+      this.store.unmarkDeliverable(tabId);
+      delete this.store.state.orphanAgentTabs[String(tabId)];
+      const owner = ownersByTab.get(tabId);
+      const targets = owner && owner.session !== sessionState ? [owner.session, sessionState] : [sessionState];
+      for (const s of targets) {
+        delete s.tabOrigins?.[String(tabId)];
+        s.agentTabs = (s.agentTabs ?? []).filter((id) => id !== tabId);
+        s.claimedTabs = (s.claimedTabs ?? []).filter((id) => id !== tabId);
+        if (s.activeTabId === tabId) s.activeTabId = null;
+      }
+    }
+    await this.store.save();
+    await this.closeAgentTabs(toClose);
+    for (const tabId of skipped) {
+      await this.detachTab(tabId).catch(() => {});
+    }
+    for (const windowId of affectedWindows) {
+      await this.syncAdeGroupCollapse(windowId).catch(() => {});
+    }
+    return { closed: toClose, skipped };
+  }
+
   async attach(params) {
     await this.requireSessionTab(params, "attach");
     const tabId = requireTabId(params, "attach");

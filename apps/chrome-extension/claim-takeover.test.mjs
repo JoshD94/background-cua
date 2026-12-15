@@ -76,3 +76,46 @@ test("finalize closes every other tab when one is already gone, and createTab wa
   await b.finalizeTabs(call("cua-1", { keep: [] }));
   assert.equal(state.tabs.has(second.id), false);
 });
+
+test("closeTabs closes handed-off deliverable and ADE tabs while refusing user tabs outside ADE", async () => {
+  const { b, state } = await backend();
+  const userTab = { id: 500, windowId: 1, groupId: -1, url: "https://example.com/user", status: "complete" };
+  state.tabs.set(userTab.id, userTab);
+
+  const d1 = await b.createTab(call("cua-1", { url: "https://youtube.com/1" }));
+  const d2 = await b.createTab(call("cua-1", { url: "https://youtube.com/2" }));
+  await b.finalizeTabs(
+    call("cua-1", {
+      keep: [
+        { tabId: d1.id, status: "deliverable" },
+        { tabId: d2.id, status: "deliverable" }
+      ]
+    })
+  );
+  assert.equal(b.store.isDeliverable(d1.id), true);
+  assert.equal(b.store.isDeliverable(d2.id), true);
+
+  await assert.rejects(
+    b.closeTabs(call("cua-2", { tabIds: [d1.id, userTab.id] })),
+    /Refused: tab 500 is a user tab outside ADE/
+  );
+  assert.equal(state.tabs.has(d1.id), true, "atomic refusal must not close any tab in a rejected batch");
+  assert.equal(state.tabs.has(userTab.id), true);
+
+  const res = await b.closeTabs(call("cua-2", { tabIds: [d1.id, d2.id, 999999] }));
+  assert.deepEqual([...res.closed], [d1.id, d2.id]);
+  assert.deepEqual([...res.skipped], [999999]);
+  assert.equal(state.tabs.has(d1.id), false);
+  assert.equal(state.tabs.has(d2.id), false);
+  assert.equal(b.store.isDeliverable(d1.id), false);
+  assert.equal(b.store.isDeliverable(d2.id), false);
+  assert.equal(state.tabs.has(userTab.id), true, "user tab outside ADE must stay untouched");
+
+  const adeGroupId = 777;
+  state.groups.set(adeGroupId, { id: adeGroupId, windowId: 1, title: "ADE", color: "blue", collapsed: false });
+  const adeOrphan = { id: 778, windowId: 1, groupId: adeGroupId, url: "https://youtube.com/orphan", status: "complete" };
+  state.tabs.set(adeOrphan.id, adeOrphan);
+  const res2 = await b.closeTabs(call("cua-2", { tabId: adeOrphan.id }));
+  assert.deepEqual([...res2.closed], [adeOrphan.id]);
+  assert.equal(state.tabs.has(adeOrphan.id), false);
+});
