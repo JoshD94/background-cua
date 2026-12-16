@@ -13,7 +13,8 @@ case "$mode" in
     node_bin="$(command -v node || echo /opt/homebrew/bin/node)"
     printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-mcp"
     printf '#!/bin/sh\nexec "%s" "%s/cua-report.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-report"
-    chmod 755 "$bin/cua-report"
+    printf '#!/bin/sh\nexec "%s" "%s/ade-sweep.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-ade-sweep"
+    chmod 755 "$bin/cua-report" "$bin/cua-ade-sweep"
     running="$(ps -axww -o command)"
     for old in "$share"/releases/*; do
       [ "$old" = "$release" ] || grep -qF "$old/" <<<"$running" || rm -rf "$old"
@@ -38,9 +39,19 @@ SH
     chmod 755 "$bin/cua-report"
     cat > "$bin/cua-mcp" <<SH
 #!/bin/sh
+client="\${CUA_CLIENT:-\$(hostname -s 2>/dev/null || echo yoga)}"
+case "\$client" in
+  *yoga*) client="yoga" ;;
+  *deli*) client="deli" ;;
+esac
+thread_env=""
+case "\${T3CODE_THREAD_ID:-}" in
+  ""|*[!A-Za-z0-9:._/%-]*) ;;
+  *) thread_env="CUA_THREAD_ID=\${T3CODE_THREAD_ID}" ;;
+esac
 set -- ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 \\
   -o ServerAliveCountMax=2 -o ControlMaster=no -o ControlPath=none \\
-  $host CUA_CLIENT=yoga .local/bin/cua-mcp
+  $host "CUA_CLIENT=\$client" \$thread_env .local/bin/cua-mcp
 [ -x "$node_bin" ] && exec "$node_bin" "$report/remote-relay.mjs" "\$@"
 exec "\$@"
 SH

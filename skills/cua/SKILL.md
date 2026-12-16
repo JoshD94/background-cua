@@ -1,6 +1,6 @@
 ---
 name: cua
-description: Operate Joshua's Mac apps and logged-in Brave tabs in the background via `cua` MCP (Skydive-speed visual pilot + SkyLight background input, logins/2FA via vault, screenshots, recordings). Not for public web pages or apps with a CLI/API.
+description: Operate Joshua's Mac apps and logged-in Brave tabs in the background via `cua` MCP (Skydive visual pilot + SkyLight input, vault logins/2FA, screenshots/recordings). Not for public web or CLI/API apps.
 ---
 
 # cua: background computer use on the user's Mac
@@ -28,7 +28,7 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
 5. Clean up (hard rule): `await cua.finalize()` the moment a tab's or app's work is done, not at session end; it closes every
    tab you spawned (`{ keep: [id] }` keeps it in the collapsed "ADE" group; when he asks to see or
    use an agent tab, `{ keep: [{ tabId: id, status: "deliverable" }] }` keeps it inside "ADE" and expands
-   "ADE" without switching his tab). To close handed-off deliverable or ADE tabs once done, use `await tab.close()` or `await cua.closeTabs([id1, id2, …])`.
+   "ADE" without switching his tab). Each T3 thread owns its ADE tabs: calling `await cua.finalize()` on a later turn automatically closes this thread's earlier non-active ADE deliverable tabs unless re-listed in `keep`, and the background `cua-ade-sweep` closes ADE deliverables after Joshua finishes viewing them (3 min after switching away) or immediately once the owning thread settles. Still close superseded ADE tabs explicitly when done via `await tab.close()` or `await cua.closeTabs([id1, id2, …])`.
    User tabs outside "ADE" (`Main`/`Grad`/`Dev`/ungrouped) that you reused via `cua.useTab`/`cua.getTab` are **NEVER** closed, moved into "ADE", or ungrouped by `cua.finalize()` — it only detaches and releases them (close one ONLY if Joshua explicitly tells you to, via `tab.close({ userApproved: true })` / `cua.closeTabs(ids, { userApproved: true })`). It also quits
    apps cua opened, releases per-app native locks, and closes windows it opened. Restore parked windows.
 
@@ -66,8 +66,9 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
 
 ## Credentials (never see a secret)
 
-- `await tab.login()` fills username and password from the vault, submits, handles a two-step form and a TOTP page,
+- `await tab.login()` fills username and password from all connected vaults (Personal Vaultwarden, Alora Bitwarden, and Mac Brave's saved passwords), submits, handles a two-step form and a TOTP page,
   and reports what it did. `{ item: id }` when `cua.credentials("site")` lists several; `{ submit: false }` to only fill.
+- Email OTPs & magic links: fetch them yourself in a background Brave tab via `cua.useTab("mail.google.com")` (`u/0`..`u/3`) or `cua.useTab("outlook.cloud.microsoft")` — never ask Joshua to read or paste an email code.
 - Field by field: `tab.fillCredential("Email", { field: "username" | "password" | "totp" | "field:<name>" })`;
   apps: `app.fillCredential(i, { field })`.
 - `refused: …` is a guard ("not registered for <site>" is the phishing guard). Never work around it; never type,
@@ -115,5 +116,5 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
   to fit the call.
 - Concurrent agents targeting the same native app (e.g. WhatsApp) queue automatically on a per-app lock and wait cleanly
   for their turn; call `await cua.finalize()` when done so waiting agents proceed right away (idle locks also yield after 10 s).
-- Agent tabs unused for 5 min close by themselves (deliverable tabs stay); disconnected sessions close their agent tabs within seconds. A tab held by a finished session is taken
+- Agent tabs unused for 5 min close by themselves; each thread's ADE deliverables auto-close on that thread's next `cua.finalize()` (unless kept), 3 min after Joshua finishes viewing them and switches away, or immediately once the owning thread settles (`cua-ade-sweep`, never while active). Disconnected sessions close their non-deliverable agent tabs within seconds. A tab held by a finished session is taken
   over by `cua.getTab`, one held by a running agent is not.

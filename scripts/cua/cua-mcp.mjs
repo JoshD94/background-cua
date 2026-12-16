@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { createAdeRegistry } from "./ade-registry.mjs";
 import { createAppLockManager } from "./app-lock.mjs";
 import { ObuBackend, OcuBackend, SecretsEngine, createRouter } from "./backends.mjs";
 import { callEntry, createCallLog, createCallTrace, tracedRouter } from "./calllog.mjs";
@@ -57,10 +58,12 @@ const text = value => ({ content: [{ type: "text", text: value }], isError: fals
 export function runServer() {
   const ocu = new OcuBackend();
   const obu = new ObuBackend();
-  const host = createHostOps({ obu, ocu, secrets: new SecretsEngine() });
   const log = createCallLog();
   const session = obu.sessionId;
   const client = process.env.CUA_CLIENT || "mac";
+  const threadId = process.env.CUA_THREAD_ID || process.env.T3CODE_THREAD_ID || null;
+  const adeRegistry = createAdeRegistry();
+  const host = createHostOps({ obu, ocu, secrets: new SecretsEngine(), adeRegistry, threadId });
   let trace = null;
   const appLocks = createAppLockManager({
     sessionId: session,
@@ -71,6 +74,10 @@ export function runServer() {
     request: (method, params, timeoutMs) => router.request(method, params, timeoutMs),
     busy: () => trace !== null,
     onClose: tabs => log.write({ ts: new Date().toISOString(), session, client, ev: "idle_close", tabs }),
+    adeRegistry,
+    threadId,
+    host: client,
+    sessionId: session,
   });
   const watched = {
     ...router,
@@ -142,6 +149,7 @@ export function runServer() {
   const shutdown = () => closing ??= Promise.resolve(clearInterval(sweeper))
     .then(() => Promise.allSettled([
       obu.socket ? obu.request("finalizeTabs", { keep: [] }, 3000).catch(() => {}) : Promise.resolve(),
+      Promise.resolve().then(() => adeRegistry.recordFinalize({ sessionId: session, threadId, host: client, keep: [] })),
       repl.close().catch(() => {}),
       host.close().catch(() => {}),
     ]))

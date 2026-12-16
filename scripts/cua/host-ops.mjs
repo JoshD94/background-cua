@@ -24,7 +24,7 @@ export function sessionAlive(session, kill = process.kill) {
   try { kill(pid, 0); return true; } catch (error) { return error?.code !== "ESRCH"; }
 }
 
-export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.homedir(), "Library/Caches/cua/recordings") }) {
+export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId = null, recordingsDir = path.join(os.homedir(), "Library/Caches/cua/recordings") }) {
   const sealed = new Set();
   const tabRecordings = new Map();
 
@@ -162,6 +162,47 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     return [...tabRecordings.values()].map(s => ({ id: s.id, tabId: s.tabId, path: s.path, running: !s.stopped, frames: s.written }));
   }
 
+  function ownedAdeTabs() {
+    if (!adeRegistry || !threadId) return [];
+    return [...adeRegistry.ownedTabIds(threadId)];
+  }
+
+  async function cleanupThreadDeliverables({ keepIds = [] } = {}) {
+    if (!adeRegistry || !threadId) return { closed: [] };
+    const candidates = adeRegistry.threadDeliverables(threadId, keepIds);
+    if (!candidates.length) return { closed: [] };
+    let userTabs;
+    try { userTabs = (await obu.request("getUserTabs", {}, 4000)) ?? []; }
+    catch { return { closed: [] }; }
+    const byId = new Map(userTabs.map(t => [t.id, t]));
+    const activeIds = [];
+    const toClose = [];
+    const gone = [];
+    for (const rec of candidates) {
+      const live = byId.get(rec.tabId);
+      if (!live || live.tabGroup !== "ADE") {
+        gone.push(rec.tabId);
+        continue;
+      }
+      if (live.active) {
+        activeIds.push(rec.tabId);
+        continue;
+      }
+      toClose.push(rec.tabId);
+    }
+    if (gone.length) adeRegistry.recordClose(gone);
+    if (activeIds.length) adeRegistry.markViewed(activeIds);
+    if (!toClose.length) return { closed: [] };
+    try {
+      const res = await obu.request("closeTabs", { tabIds: toClose }, 5000);
+      const closedIds = res?.closed ?? toClose;
+      adeRegistry.recordClose(closedIds);
+      return { closed: closedIds };
+    } catch {
+      return { closed: [] };
+    }
+  }
+
   return {
     fillTabCredential,
     fillAppCredential,
@@ -169,6 +210,8 @@ export function createHostOps({ obu, ocu, secrets, recordingsDir = path.join(os.
     isSealed: ({ tabId }) => sealed.has(tabId),
     unseal: ({ tabId }) => { sealed.delete(tabId); return true; },
     sessionAlive: ({ session }) => sessionAlive(session),
+    ownedAdeTabs,
+    cleanupThreadDeliverables,
     startTabRecording,
     stopTabRecording,
     listTabRecordings,

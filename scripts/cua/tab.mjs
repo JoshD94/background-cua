@@ -848,7 +848,7 @@ export function createTabs(ctx) {
     return [...exact, ...samePath];
   }
 
-  const formatTab = t => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.tabGroup ? ` [group ${t.tabGroup}]` : ""}`;
+  const formatTab = (t, owned) => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.tabGroup ? ` [group ${t.tabGroup}${t.tabGroup === "ADE" && owned?.has(t.id) ? ", this thread" : ""}]` : ""}`;
 
   async function download(url, options = {}) {
     if (typeof url !== "string" || !/^https?:/i.test(url)) throw new Error(`download(url) needs an http(s) URL, got ${inspect(url, { depth: 1 })}`);
@@ -988,7 +988,8 @@ export function createTabs(ctx) {
     async listTabs(options = {}) {
       const tabs = await userTabs();
       if (options.emit === false) return tabs;
-      ctx.write(tabs.map(formatTab).join("\n") || "(no tabs)", "cua.state");
+      const owned = new Set((await ctx.host("ownedAdeTabs", {}).catch(() => [])) ?? []);
+      ctx.write(tabs.map(t => formatTab(t, owned)).join("\n") || "(no tabs)", "cua.state");
       return ctx.echo(tabs);
     },
     async finalize(options = {}) {
