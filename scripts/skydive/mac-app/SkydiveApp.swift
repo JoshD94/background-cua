@@ -19,6 +19,7 @@ struct OverlayItem {
     let r: CGFloat
     let x2: CGFloat
     let y2: CGFloat
+    let points: [CGPoint]
     let text: String
     let colorName: String
     let createdAt: TimeInterval
@@ -187,6 +188,24 @@ final class SkydiveCanvasView: NSView {
                 head.fill()
                 NSShadow().set()
                 drawPillLabel(item.text, at: CGPoint(x: px - 16, y: py - 30), accent: color)
+            } else if item.shape == "path" && item.points.count >= 2 {
+                let path = NSBezierPath()
+                let first = item.points[0]
+                path.move(to: CGPoint(x: (first.x / 1000.0) * bounds.width, y: (first.y / 1000.0) * bounds.height))
+                for pt in item.points.dropFirst() {
+                    path.line(to: CGPoint(x: (pt.x / 1000.0) * bounds.width, y: (pt.y / 1000.0) * bounds.height))
+                }
+                path.lineWidth = 3.0
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                color.setStroke()
+                path.stroke()
+                NSShadow().set()
+                drawPillLabel(
+                    item.text,
+                    at: CGPoint(x: (first.x / 1000.0) * bounds.width, y: (first.y / 1000.0) * bounds.height - 28),
+                    accent: color
+                )
             } else {
                 let outer = NSBezierPath(ovalIn: CGRect(x: px - 12, y: py - 12, width: 24, height: 24))
                 color.withAlphaComponent(0.20).setFill()
@@ -250,6 +269,7 @@ final class SkydiveOverlayController {
                 r: 0,
                 x2: 0,
                 y2: 0,
+                points: [],
                 text: text,
                 colorName: "cyan",
                 createdAt: ProcessInfo.processInfo.systemUptime
@@ -281,6 +301,14 @@ final class SkydiveOverlayController {
             }
             self.items.removeAll { $0.kind == "draw" && now - $0.createdAt > 4.0 }
             let shape = (action["shape"] as? String) ?? "circle"
+            var pts: [CGPoint] = []
+            if let rawPts = action["points"] as? [[Any]] {
+                for pair in rawPts where pair.count >= 2 {
+                    let px = (pair[0] as? Double).map { CGFloat($0) } ?? (pair[0] as? Int).map { CGFloat($0) }
+                    let py = (pair[1] as? Double).map { CGFloat($0) } ?? (pair[1] as? Int).map { CGFloat($0) }
+                    if let px, let py { pts.append(CGPoint(x: px, y: py)) }
+                }
+            }
             self.items.append(OverlayItem(
                 kind: "draw",
                 shape: shape,
@@ -291,6 +319,7 @@ final class SkydiveOverlayController {
                 r: num("r", 34),
                 x2: num("x2", num("x", 500) + 80),
                 y2: num("y2", num("y", 500) + 40),
+                points: pts,
                 text: (action["label"] as? String) ?? "",
                 colorName: (action["color"] as? String) ?? "coral",
                 createdAt: now
@@ -791,6 +820,171 @@ enum ScreenTools {
         return nil
     }
 
+    static func runAppleScript(_ script: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        try? p.run()
+    }
+
+    static func extractOrdinalTabIndex(_ clause: String) -> Int? {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        if low.contains("don't") || low.contains("not ") { return nil }
+        let map: [(String, Int)] = [
+            ("first tab", 1), ("tab 1", 1), ("tab one", 1), ("1st tab", 1),
+            ("second tab", 2), ("tab 2", 2), ("tab two", 2), ("2nd tab", 2),
+            ("third tab", 3), ("tab 3", 3), ("tab three", 3), ("3rd tab", 3),
+            ("fourth tab", 4), ("tab 4", 4), ("tab four", 4), ("4th tab", 4),
+            ("fifth tab", 5), ("tab 5", 5), ("tab five", 5), ("5th tab", 5),
+            ("sixth tab", 6), ("tab 6", 6), ("tab six", 6), ("6th tab", 6),
+            ("seventh tab", 7), ("tab 7", 7), ("tab seven", 7), ("7th tab", 7),
+            ("eighth tab", 8), ("tab 8", 8), ("tab eight", 8), ("8th tab", 8),
+            ("last tab", 9), ("final tab", 9)
+        ]
+        for (phrase, idx) in map where low.contains(phrase) {
+            return idx
+        }
+        return nil
+    }
+
+    static func activateBraveTab(index: Int?, query: String?) {
+        let isBraveFront = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased().contains("brave")
+        if !isBraveFront {
+            _ = focusApp("Brave Browser")
+        }
+        if let idx = index, idx >= 1 {
+            let cmdKeyMap: [Int: CGKeyCode] = [1: 18, 2: 19, 3: 20, 4: 21, 5: 23, 6: 22, 7: 26, 8: 28, 9: 25]
+            if idx <= 9, let keyCode = cmdKeyMap[idx], isBraveFront {
+                postKeyCombo(keyCode, flags: [.maskCommand])
+                return
+            }
+            runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 then set active tab index of front window to \(idx)")
+            return
+        }
+        if let q = query, !q.isEmpty {
+            let escaped = q.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let script = """
+            tell application "Brave Browser"
+              if (count of windows) > 0 then
+                set i to 1
+                repeat with t in tabs of front window
+                  set ttl to (title of t as text)
+                  set u to (URL of t as text)
+                  if (ttl contains "\(escaped)") or (u contains "\(escaped)") then
+                    set active tab index of front window to i
+                    exit repeat
+                  end if
+                  set i to i + 1
+                end repeat
+              end if
+            end tell
+            """
+            runAppleScript(script)
+        }
+    }
+
+    static func screenPoint(normX: CGFloat, normY: CGFloat) -> CGPoint {
+        let frame = (NSScreen.main ?? NSScreen.screens.first)?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let clampedX = max(0, min(1000, normX))
+        let clampedY = max(0, min(1000, normY))
+        return CGPoint(x: (clampedX / 1000.0) * frame.width, y: (clampedY / 1000.0) * frame.height)
+    }
+
+    static func clickScreen(normX: CGFloat, normY: CGFloat, count: Int = 1, button: String = "left") {
+        let pt = screenPoint(normX: normX, normY: normY)
+        let isRight = button.lowercased() == "right"
+        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+        let mouseBtn: CGMouseButton = isRight ? .right : .left
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        usleep(12_000)
+        for clickIdx in 1...max(1, min(3, count)) {
+            if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: mouseBtn) {
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+                down.post(tap: .cghidEventTap)
+            }
+            usleep(14_000)
+            if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: mouseBtn) {
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+                up.post(tap: .cghidEventTap)
+            }
+            if clickIdx < count { usleep(25_000) }
+        }
+    }
+
+    static func dragScreen(x: CGFloat, y: CGFloat, x2: CGFloat, y2: CGFloat) {
+        let p1 = screenPoint(normX: x, normY: y)
+        let p2 = screenPoint(normX: x2, normY: y2)
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        usleep(15_000)
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+        }
+        let steps = 14
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let cur = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
+            if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left) {
+                drag.post(tap: .cghidEventTap)
+            }
+            usleep(10_000)
+        }
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func scrollScreenAt(direction: String, amount: Int = 8, normX: CGFloat? = nil, normY: CGFloat? = nil) {
+        if let nx = normX, let ny = normY {
+            let pt = screenPoint(normX: nx, normY: ny)
+            let src = CGEventSource(stateID: .hidSystemState)
+            if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.post(tap: .cghidEventTap)
+            }
+            usleep(10_000)
+        }
+        let mag = Int32(max(1, min(30, amount)))
+        let low = direction.lowercased()
+        let dy: Int32 = low == "down" ? -mag : (low == "up" ? mag : 0)
+        let dx: Int32 = low == "right" ? -mag : (low == "left" ? mag : 0)
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func keyCodeForName(_ name: String) -> CGKeyCode? {
+        let map: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+            "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
+            "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "enter": 36, "return": 36,
+            "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, "tab": 48, "space": 49,
+            "backspace": 51, "delete": 51, "escape": 53, "esc": 53,
+            "left": 123, "arrowleft": 123, "right": 124, "arrowright": 124,
+            "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126
+        ]
+        return map[name.lowercased()]
+    }
+
+    static func pressKeyNamed(_ raw: String) {
+        let parts = raw.lowercased().split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+        guard let keyName = parts.last, let code = keyCodeForName(keyName) else { return }
+        var flags: CGEventFlags = []
+        for mod in parts.dropLast() {
+            if mod == "cmd" || mod == "command" || mod == "meta" || mod == "super" { flags.insert(.maskCommand) }
+            else if mod == "ctrl" || mod == "control" { flags.insert(.maskControl) }
+            else if mod == "opt" || mod == "option" || mod == "alt" { flags.insert(.maskAlternate) }
+            else if mod == "shift" { flags.insert(.maskShift) }
+        }
+        postKeyCombo(code, flags: flags)
+    }
+
     static func postKeyCombo(_ keyCode: CGKeyCode, flags: CGEventFlags) {
         let src = CGEventSource(stateID: .hidSystemState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
@@ -814,6 +1008,50 @@ enum ScreenTools {
         let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if let appQuery = extractAppSwitchTarget(clause), let opened = focusApp(appQuery) {
             return "Switched to \(opened)"
+        }
+        if let tabIdx = extractOrdinalTabIndex(clause) {
+            activateBraveTab(index: tabIdx, query: nil)
+            return tabIdx == 9 ? "Last tab" : "Tab \(tabIdx)"
+        }
+        if low == "dark mode" || low == "enable dark mode" || low == "turn on dark mode" {
+            runAppleScript("tell application \"System Events\" to tell appearance preferences to set dark mode to true")
+            return "Dark mode on"
+        }
+        if low == "light mode" || low == "disable dark mode" || low == "turn off dark mode" {
+            runAppleScript("tell application \"System Events\" to tell appearance preferences to set dark mode to false")
+            return "Light mode on"
+        }
+        if low == "toggle dark mode" || low == "switch dark mode" {
+            runAppleScript("tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode")
+            return "Toggled dark mode"
+        }
+        if low == "volume up" || low == "turn up volume" || low == "louder" {
+            runAppleScript("set volume output volume ((output volume of (get volume settings)) + 12)")
+            return "Volume up"
+        }
+        if low == "volume down" || low == "turn down volume" || low == "quieter" {
+            runAppleScript("set volume output volume ((output volume of (get volume settings)) - 12)")
+            return "Volume down"
+        }
+        if low == "mute" || low == "mute volume" {
+            runAppleScript("set volume with output muted")
+            return "Muted"
+        }
+        if low == "unmute" || low == "unmute volume" {
+            runAppleScript("set volume without output muted")
+            return "Unmuted"
+        }
+        if low == "zoom in" {
+            postKeyCombo(24, flags: [.maskCommand])
+            return "Zoomed in"
+        }
+        if low == "zoom out" {
+            postKeyCombo(27, flags: [.maskCommand])
+            return "Zoomed out"
+        }
+        if low == "reopen tab" || low == "reopen closed tab" {
+            postKeyCombo(17, flags: [.maskCommand, .maskShift])
+            return "Reopened tab"
         }
         if low == "swipe left" || low == "previous space" || low == "previous screen" || low == "screen left" {
             postKeyCombo(123, flags: [.maskControl])
@@ -1027,6 +1265,7 @@ enum ScreenTools {
                 r: 36,
                 x2: 0,
                 y2: 0,
+                points: [],
                 text: "Settings",
                 colorName: "coral",
                 createdAt: 0
@@ -1041,6 +1280,7 @@ enum ScreenTools {
                 r: 0,
                 x2: 325,
                 y2: 675,
+                points: [],
                 text: "Click here",
                 colorName: "amber",
                 createdAt: 0
@@ -1303,11 +1543,62 @@ final class ContinuousElevenLabsStreamer {
     }
 }
 
+final class ScreenFrameBuffer {
+    private let queue = DispatchQueue(label: "com.joshua.skydive.frames", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var capturing = false
+    private var latestFrame: [String: Any]?
+    private var latestAt: TimeInterval = 0
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, self.timer == nil else { return }
+            self.captureOnce()
+            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            t.schedule(deadline: .now() + 1.1, repeating: 1.1)
+            t.setEventHandler { [weak self] in self?.captureOnce() }
+            self.timer = t
+            t.resume()
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.timer?.cancel()
+            self?.timer = nil
+            self?.latestFrame = nil
+            self?.latestAt = 0
+        }
+    }
+
+    func freshOrCapture(maxAgeSecs: TimeInterval = 2.5) -> [String: Any]? {
+        var cached: [String: Any]?
+        var age: TimeInterval = 999
+        queue.sync {
+            cached = latestFrame
+            age = ProcessInfo.processInfo.systemUptime - latestAt
+        }
+        if let cached, age <= maxAgeSecs { return cached }
+        return ScreenTools.captureScreenJpegBase64(maxEdge: 1024)
+    }
+
+    private func captureOnce() {
+        guard !capturing, CGPreflightScreenCaptureAccess() else { return }
+        capturing = true
+        defer { capturing = false }
+        if let frame = ScreenTools.captureScreenJpegBase64(maxEdge: 1024) {
+            latestFrame = frame
+            latestAt = ProcessInfo.processInfo.systemUptime
+        }
+    }
+}
+
 final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private let stage = SkydiveStageHud()
     private let overlay = SkydiveOverlayController()
+    private let frameBuffer = ScreenFrameBuffer()
     private let daemon = DaemonClient()
     private var streamer: ContinuousElevenLabsStreamer?
     private var clauseTracker = LiveClauseTracker()
@@ -1552,12 +1843,21 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         clauseTracker.reset()
         refreshBadge()
         log("live session started")
+        frameBuffer.start()
         stage.showOrbOnly(mode: "listening")
         streamer.start(
             onPartial: { [weak self] partial in
                 guard let self, self.isLive else { return }
                 self.overlay.clearBubblesOnly()
                 self.stage.showCaption(partial, mode: "listening", showOrb: true)
+                if !self.partialFastHandled, let tabIdx = ScreenTools.extractOrdinalTabIndex(partial) {
+                    self.partialFastHandled = true
+                    ScreenTools.activateBraveTab(index: tabIdx, query: nil)
+                    let lbl = tabIdx == 9 ? "Last tab" : "Tab \(tabIdx)"
+                    self.log("instant partial fast-path: \(lbl)")
+                    self.stage.showAnswer(lbl, mode: "acting", keepOrb: true, fadeCardAfter: 1.5)
+                    return
+                }
                 if !self.partialFastHandled, let appQuery = ScreenTools.extractAppSwitchTarget(partial) {
                     if let opened = ScreenTools.focusApp(appQuery, onDone: { [weak self] target, front in
                         self?.log("focusApp(\(target)) -> frontmost=\(front)")
@@ -1601,22 +1901,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         isLive = false
         isActing = false
         streamer?.stop()
+        frameBuffer.stop()
         clauseTracker.reset()
         overlay.clear()
         stage.hide()
         refreshBadge()
         log("live session stopped (\(reason))")
         daemon.send(["op": "live_end", "reason": reason]) { _ in }
-    }
-
-    private func looksVisualOrScreenFocused(_ clause: String) -> Bool {
-        let low = clause.lowercased()
-        let hints = [
-            "circle", "draw", "arrow", "highlight", "point to", "what's on my screen",
-            "what is on my screen", "what is this", "look at", "explain this",
-            "read this", "summarize this", "what color", "chart", "diagram", "where is"
-        ]
-        return hints.contains { low.contains($0) }
     }
 
     private func dispatchLiveClause(_ clause: String) {
@@ -1666,7 +1957,6 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         stage.showCaption(clause, mode: "acting", showOrb: true)
 
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
-        let wantSnap = looksVisualOrScreenFocused(clause)
         var showedAnswer = false
 
         turnQueue.async { [weak self] in
@@ -1676,7 +1966,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 "goal": clause,
                 "frontmostApp": frontApp
             ]
-            if wantSnap, let snap = ScreenTools.captureScreenJpegBase64(maxEdge: 768) {
+            if let snap = self.frameBuffer.freshOrCapture(maxAgeSecs: 2.5) {
                 payload["screenImage"] = snap
             }
             self.daemon.send(
@@ -1687,14 +1977,48 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     if kind == "overlay", let action = ev["action"] as? [String: Any] {
                         let op = action["op"] as? String ?? ""
                         self.log("overlay action: \(op)")
+                        let num: (String) -> CGFloat? = { key in
+                            if let d = action[key] as? Double { return CGFloat(d) }
+                            if let i = action[key] as? Int { return CGFloat(i) }
+                            return nil
+                        }
                         if op == "open_url_front", let urlStr = action["url"] as? String {
                             ScreenTools.openUrlInFront(urlStr)
+                            showedAnswer = true
+                        } else if op == "activate_tab" {
+                            let idx = action["index"] as? Int
+                            let query = action["query"] as? String
+                            ScreenTools.activateBraveTab(index: idx, query: query)
+                            showedAnswer = true
+                        } else if op == "click_screen", let nx = num("x"), let ny = num("y") {
+                            let cnt = action["count"] as? Int ?? 1
+                            let btn = action["button"] as? String ?? "left"
+                            self.overlay.applyDrawAction(["shape": "point", "x": Double(nx), "y": Double(ny), "color": "cyan"])
+                            ScreenTools.clickScreen(normX: nx, normY: ny, count: cnt, button: btn)
+                            showedAnswer = true
+                        } else if op == "drag_screen", let x1 = num("x"), let y1 = num("y"), let x2 = num("x2"), let y2 = num("y2") {
+                            ScreenTools.dragScreen(x: x1, y: y1, x2: x2, y2: y2)
+                            showedAnswer = true
+                        } else if op == "press_key_screen" {
+                            if let keys = action["keys"] as? [String], !keys.isEmpty {
+                                for k in keys {
+                                    ScreenTools.pressKeyNamed(k)
+                                    usleep(35_000)
+                                }
+                            } else if let k = action["key"] as? String {
+                                ScreenTools.pressKeyNamed(k)
+                            }
+                            showedAnswer = true
+                        } else if op == "scroll_screen" {
+                            let dir = action["direction"] as? String ?? "down"
+                            let amt = action["amount"] as? Int ?? 8
+                            ScreenTools.scrollScreenAt(direction: dir, amount: amt, normX: num("x"), normY: num("y"))
                             showedAnswer = true
                         } else if op == "focus_app", let appName = action["app"] as? String {
                             if let opened = ScreenTools.focusApp(appName, onDone: { [weak self] target, front in
                                 self?.log("focusApp(\(target)) -> frontmost=\(front)")
                             }) {
-                                self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
+                                self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 1.8)
                                 showedAnswer = true
                             }
                         } else if op == "write_screen", let txt = action["text"] as? String {
@@ -1709,14 +2033,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             let txt = (action["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !txt.isEmpty else { return }
                             showedAnswer = true
-                            if let ax = (action["x"] as? Double).map({ CGFloat($0) }) ?? (action["x"] as? Int).map({ CGFloat($0) }),
-                               let ay = (action["y"] as? Double).map({ CGFloat($0) }) ?? (action["y"] as? Int).map({ CGFloat($0) }) {
-                                self.stage.showOrbOnly(mode: "listening")
-                                self.overlay.showAnchoredBubble(text: txt, x: ax, y: ay)
-                            } else {
-                                self.overlay.clearBubblesOnly()
-                                self.stage.showAnswer(txt, mode: "listening", keepOrb: true, fadeCardAfter: 7.5)
-                            }
+                            self.overlay.clearBubblesOnly()
+                            self.stage.showAnswer(txt, mode: "listening", keepOrb: true, fadeCardAfter: 7.5)
                         }
                     }
                 },
@@ -1764,14 +2082,17 @@ if CommandLine.arguments.contains("--self-test") {
     let braveHi = ScreenTools.extractAppSwitchTarget("Hi. Can you go to my Brave browser, please?")
     let braveMove = ScreenTools.extractAppSwitchTarget("Just move the screen to Brave.")
     let braveNeg = ScreenTools.extractAppSwitchTarget("Yeah, so that's not going to my brave browser.")
+    let tab1 = ScreenTools.extractOrdinalTabIndex("Can you go to the first tab?")
+    let tabLast = ScreenTools.extractOrdinalTabIndex("Go to the last tab")
+    let keyOk = ScreenTools.keyCodeForName("up") == 126 && ScreenTools.keyCodeForName("space") == 49
     let braveURL = braveMatch.flatMap { ScreenTools.resolveAppURL($0) }
     let dockFound = ScreenTools.findDockItem(named: "Brave Browser") != nil
-    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil)
+    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil) && (tab1 == 1) && (tabLast == 9) && keyOk
     guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
-        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), braveMatch=\(String(describing: braveMatch)), braveHi=\(String(describing: braveHi)), braveMove=\(String(describing: braveMove)), braveNeg=\(String(describing: braveNeg)), braveURL=\(String(describing: braveURL)))\n", stderr)
+        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), tab1=\(String(describing: tab1)), keyOk=\(keyOk))\n", stderr)
         exit(1)
     }
-    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok, dock_brave=\(dockFound))")
+    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok, tab_ordinal=ok, dock_brave=\(dockFound))")
     exit(0)
 }
 
