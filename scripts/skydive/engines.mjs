@@ -56,6 +56,7 @@ export class ClaudeStreamEngine {
     this.pending = null;
     this.stderr = "";
     this.calls = 0;
+    this.warmed = false;
   }
 
   #ensureStarted() {
@@ -98,13 +99,16 @@ export class ClaudeStreamEngine {
         reject(new Error(`Claude engine exited (${code}): ${this.stderr.trim()}`));
       }
       this.proc = null;
+      this.warmed = false;
     });
   }
 
   async prewarm() {
+    if (this.warmed && this.proc && !this.proc.killed && this.proc.exitCode === null) return 0;
     this.#ensureStarted();
     const t0 = performance.now();
     await this.decide('Goal: warmup\nState:\n0 button "OK"').catch(() => null);
+    this.warmed = Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null);
     return Math.round(performance.now() - t0);
   }
 
@@ -144,6 +148,7 @@ export class ClaudeStreamEngine {
     try { this.proc.stdin.end(); } catch {}
     try { this.proc.kill("SIGTERM"); } catch {}
     this.proc = null;
+    this.warmed = false;
   }
 }
 
@@ -160,6 +165,7 @@ export class AntigravityStreamEngine {
     this.pending = null;
     this.stderr = "";
     this.calls = 0;
+    this.warmed = false;
   }
 
   #ensureStarted() {
@@ -193,13 +199,16 @@ export class AntigravityStreamEngine {
         reject(new Error(`Antigravity engine exited (${code}): ${this.stderr.trim()}`));
       }
       this.proc = null;
+      this.warmed = false;
     });
   }
 
   async prewarm() {
+    if (this.warmed && this.proc && !this.proc.killed && this.proc.exitCode === null) return 0;
     this.#ensureStarted();
     const t0 = performance.now();
     await this.decide('Goal: warmup\nState:\n0 button "OK"').catch(() => null);
+    this.warmed = Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null);
     return Math.round(performance.now() - t0);
   }
 
@@ -234,6 +243,7 @@ export class AntigravityStreamEngine {
     try { this.proc.stdin.end(); } catch {}
     try { this.proc.kill("SIGTERM"); } catch {}
     this.proc = null;
+    this.warmed = false;
   }
 }
 

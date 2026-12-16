@@ -21,14 +21,22 @@ export async function startSkydiveDaemon({
   let prewarmMs = await brain.prewarm().catch(() => 0);
   let lastUsedAt = Date.now();
   let runs = 0;
+  let runsOnCurrentBrain = 0;
   let activeSteer = null;
   let speculative = null;
 
+  function rotateBrainInBackground() {
+    const old = brain;
+    const fresh = createTieredEngine({ primary, escalate });
+    brain = fresh;
+    runsOnCurrentBrain = 0;
+    old.close?.();
+    void fresh.prewarm().then(ms => { prewarmMs = ms; }).catch(() => {});
+  }
+
   const idleTimer = setInterval(() => {
-    if (!activeSteer && Date.now() - lastUsedAt > idleResetMs) {
-      brain.close?.();
-      brain = createTieredEngine({ primary, escalate });
-      void brain.prewarm().then(ms => { prewarmMs = ms; }).catch(() => {});
+    if (!activeSteer && Date.now() - lastUsedAt > idleResetMs && runsOnCurrentBrain > 0) {
+      rotateBrainInBackground();
       lastUsedAt = Date.now();
     }
   }, 60_000);
@@ -56,6 +64,7 @@ export async function startSkydiveDaemon({
   async function handleRun(req, writeLine) {
     lastUsedAt = Date.now();
     runs++;
+    runsOnCurrentBrain++;
     const steer = createSteerController();
     activeSteer = steer;
     let preTarget = null;
@@ -93,6 +102,9 @@ export async function startSkydiveDaemon({
     } finally {
       activeSteer = null;
       lastUsedAt = Date.now();
+      if (runsOnCurrentBrain >= 4) {
+        setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
+      }
     }
   }
 

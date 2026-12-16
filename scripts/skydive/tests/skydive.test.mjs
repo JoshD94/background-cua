@@ -215,3 +215,8 @@ test("runSkydive batches consecutive tab DOM actions into one binding.run call a
   assert.deepEqual(runCalls[0].steps, [["fill", 0, "Joshua"], ["fill", 1, "555"], ["check", 2, true]]);
   assert.deepEqual(runCalls[0].opts, { state: false });
 });
+
+test("extractEarlyTarget ignores domains inside email addresses", () => {
+  assert.equal(extractEarlyTarget("fill email with josh@example.com and stop"), null);
+  assert.deepEqual(extractEarlyTarget("open github and fill josh@example.com"), { kind: "url", value: "https://github.com" });
+});
