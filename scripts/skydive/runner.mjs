@@ -216,11 +216,14 @@ export async function runSkydive({
           return finish("aborted", steerController.abortReason || "aborted");
         }
         if (action.op === "done") {
-          const summary = String(action.summary || action.reason || "done");
+          const summary = dryRun && plannedActions.length
+            ? `planned ${plannedActions.length} action(s) without executing`
+            : String(action.summary || action.reason || "done");
+          const finalStatus = dryRun && plannedActions.length ? "dry_run" : "done";
           trace.push({ step, perceptionMs, modelMs: decisionRes.ms, execMs: Math.round(performance.now() - execStart), engine: decisionRes.engine, escalated: decisionRes.escalated, actions: [...stepActions, action], c: parsed.c, ok: true });
           onStep(trace[trace.length - 1]);
-          if (speak) await speakStatus(summary).catch(() => {});
-          return finish("done", summary);
+          if (speak && !dryRun) await speakStatus(summary).catch(() => {});
+          return finish(finalStatus, summary);
         }
 
         const danger = !allowDestructive ? isDestructiveAction(action, elements) : null;
