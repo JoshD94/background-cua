@@ -731,28 +731,39 @@ enum ScreenTools {
         let appName = url.deletingPathExtension().lastPathComponent
         let bundleId = Bundle(url: url)?.bundleIdentifier
 
-        DispatchQueue.main.async {
+        let activateNow: () -> Void = {
             let pressedDock = pressDockItem(named: appName)
+            let matching = NSWorkspace.shared.runningApplications.first { app in
+                if let bid = bundleId, app.bundleIdentifier == bid { return true }
+                return app.bundleURL?.standardizedFileURL == url.standardizedFileURL
+                    || (app.localizedName?.lowercased() == appName.lowercased())
+            }
+            if let running = matching {
+                running.unhide()
+                running.activate(options: [.activateAllWindows])
+            }
             if !pressedDock {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
                 proc.arguments = ["-a", url.path]
                 try? proc.run()
-                let matching = NSWorkspace.shared.runningApplications.first { app in
-                    if let bid = bundleId, app.bundleIdentifier == bid { return true }
-                    return app.bundleURL?.standardizedFileURL == url.standardizedFileURL
-                        || (app.localizedName?.lowercased() == appName.lowercased())
-                }
-                if let running = matching {
-                    running.unhide()
-                    running.activate(options: [.activateAllWindows])
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+            }
+        }
+
+        DispatchQueue.main.async {
+            activateNow()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+                if front.lowercased() != appName.lowercased() {
                     _ = pressDockItem(named: appName)
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    proc.arguments = ["-a", url.path]
+                    try? proc.run()
                 }
             }
             if let onDone {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
                     let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
                     onDone(appName, front)
                 }
@@ -764,26 +775,17 @@ enum ScreenTools {
     static func extractAppSwitchTarget(_ clause: String) -> String? {
         let low = clause.lowercased()
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        let stripped = low
-            .replacingOccurrences(of: "^(hey|ok|okay|all right|alright|yeah|yes|um|uh|just|please|can you|could you|now)[,.!?]?\\s+", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "^(can you|could you|just|please)[,.!?]?\\s+", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "[,.!?]?\\s+(please|now)$", with: "", options: .regularExpression)
-        let prefixes = [
-            "go to my ", "go to the ", "go to ",
-            "switch to my ", "switch to the ", "switch to ",
-            "move the screen to ", "move screen to ", "move to my ", "move to ",
-            "open my ", "open the ", "open ",
-            "show my ", "show the ", "show ",
-            "bring up my ", "bring up the ", "bring up ",
-            "focus my ", "focus "
-        ]
-        for prefix in prefixes where stripped.hasPrefix(prefix) {
-            let rest = String(stripped.dropFirst(prefix.count))
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            if rest.contains(" and ") || rest.contains(" then ") { return nil }
-            let words = rest.split(whereSeparator: { $0.isWhitespace })
-            if words.count >= 1 && words.count <= 3 {
-                return rest
+        if low.contains("don't") || low.contains("do not") || low.contains("not going")
+            || low.contains("didn't") || low.contains("doesn't") || low.contains("won't")
+            || low.contains("never ") || low.contains("isn't") {
+            return nil
+        }
+        let pattern = #"\b(?:go to|switch to|open|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?(brave(?:\s+browser|\s+tab)?|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+            let ns = low as NSString
+            let matches = regex.matches(in: low, range: NSRange(location: 0, length: ns.length))
+            if let last = matches.last, last.numberOfRanges >= 2 {
+                return ns.substring(with: last.range(at: 1))
             }
         }
         return nil
@@ -1169,7 +1171,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.35&min_speech_duration_ms=100&language_code=en"
+            + "&vad_silence_threshold_secs=0.30&min_speech_duration_ms=90&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
             return
@@ -1222,7 +1224,7 @@ final class ContinuousElevenLabsStreamer {
             self.sendQueue.async { [weak self] in
                 guard let self, self.active else { return }
                 self.pcmBuffer.append(data)
-                if self.sessionReady && self.pcmBuffer.count >= 2560 {
+                if self.sessionReady && self.pcmBuffer.count >= 1920 {
                     let chunk = self.pcmBuffer
                     self.pcmBuffer.removeAll(keepingCapacity: true)
                     self.sendChunk(chunk)
@@ -1315,6 +1317,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var otherKeyDuringOption = false
     private var lastEscAt: TimeInterval = 0
     private var lastPrewarmed = ""
+    private var partialFastHandled = false
     private var axPollTimer: Timer?
     private let turnQueue = DispatchQueue(label: "com.joshua.skydive.turns", qos: .userInitiated)
 
@@ -1545,6 +1548,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         isLive = true
         isActing = false
         lastPrewarmed = ""
+        partialFastHandled = false
         clauseTracker.reset()
         refreshBadge()
         log("live session started")
@@ -1554,17 +1558,32 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.isLive else { return }
                 self.overlay.clearBubblesOnly()
                 self.stage.showCaption(partial, mode: "listening", showOrb: true)
+                if !self.partialFastHandled, let appQuery = ScreenTools.extractAppSwitchTarget(partial) {
+                    if let opened = ScreenTools.focusApp(appQuery, onDone: { [weak self] target, front in
+                        self?.log("focusApp(\(target)) -> frontmost=\(front)")
+                    }) {
+                        self.partialFastHandled = true
+                        self.log("instant partial fast-path: Switched to \(opened)")
+                        self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 1.8)
+                        return
+                    }
+                }
                 if partial.count >= 8 && partial != self.lastPrewarmed {
                     self.lastPrewarmed = partial
                     self.daemon.send(["op": "prewarm_target", "text": partial]) { _ in }
                 }
-                if let clause = self.clauseTracker.consumePartial(partial) {
+                if !self.partialFastHandled, let clause = self.clauseTracker.consumePartial(partial) {
                     self.log("mid-speech clause: \(clause)")
                     self.dispatchLiveClause(clause)
                 }
             },
             onCommit: { [weak self] committed in
                 guard let self, self.isLive else { return }
+                if self.partialFastHandled {
+                    self.partialFastHandled = false
+                    self.clauseTracker.reset()
+                    return
+                }
                 if let tail = self.clauseTracker.consumeCommit(committed) {
                     self.log("vad commit clause: \(tail)")
                     self.dispatchLiveClause(tail)
@@ -1602,6 +1621,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private func dispatchLiveClause(_ clause: String) {
         let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        if low == "banana" || low == "bananas" {
+            return
+        }
+        if low == "hi" || low == "hello" || low == "hey" {
+            stage.showAnswer("Listening — what should I do?", mode: "listening", keepOrb: true, fadeCardAfter: 2.5)
+            return
+        }
         if low == "clear" || low == "clear screen" || low == "clear drawings" || low == "clear overlay" {
             overlay.clear()
             stage.showOrbOnly(mode: "listening")
@@ -1656,7 +1682,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             self.daemon.send(
                 payload,
                 onEvent: { [weak self] ev in
-                    guard let self else { return }
+                    guard let self, self.isLive else { return }
                     let kind = ev["event"] as? String
                     if kind == "overlay", let action = ev["action"] as? [String: Any] {
                         let op = action["op"] as? String ?? ""
@@ -1735,12 +1761,14 @@ if CommandLine.arguments.contains("--self-test") {
     let c2 = tracker.consumeCommit("Circle the submit button. Now open Calculator.")
     let trackerOk = (c1 == "Circle the submit button.") && (c2 == "Now open Calculator.")
     let braveMatch = ScreenTools.extractAppSwitchTarget("All right. Can you go to my Brave tab, please?")
+    let braveHi = ScreenTools.extractAppSwitchTarget("Hi. Can you go to my Brave browser, please?")
     let braveMove = ScreenTools.extractAppSwitchTarget("Just move the screen to Brave.")
+    let braveNeg = ScreenTools.extractAppSwitchTarget("Yeah, so that's not going to my brave browser.")
     let braveURL = braveMatch.flatMap { ScreenTools.resolveAppURL($0) }
     let dockFound = ScreenTools.findDockItem(named: "Brave Browser") != nil
-    let appRouteOk = (braveMatch == "brave tab") && (braveMove == "brave") && (braveURL != nil)
+    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil)
     guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
-        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), braveMatch=\(String(describing: braveMatch)), braveMove=\(String(describing: braveMove)), braveURL=\(String(describing: braveURL)))\n", stderr)
+        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), braveMatch=\(String(describing: braveMatch)), braveHi=\(String(describing: braveHi)), braveMove=\(String(describing: braveMove)), braveNeg=\(String(describing: braveNeg)), braveURL=\(String(describing: braveURL)))\n", stderr)
         exit(1)
     }
     print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok, dock_brave=\(dockFound))")
