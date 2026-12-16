@@ -24,6 +24,7 @@ export async function startSkydiveDaemon({
   let runsOnCurrentBrain = 0;
   let activeSteer = null;
   let speculative = null;
+  let liveContext = [];
 
   function rotateBrainInBackground() {
     const old = brain;
@@ -61,7 +62,7 @@ export async function startSkydiveDaemon({
     }
   }
 
-  async function handleRun(req, writeLine) {
+  async function handleRun(req, writeLine, { liveMode = false } = {}) {
     lastUsedAt = Date.now();
     runs++;
     runsOnCurrentBrain++;
@@ -77,6 +78,7 @@ export async function startSkydiveDaemon({
       }
       speculative = null;
     }
+    const screenImage = req.screenImage?.base64 ? req.screenImage : null;
     try {
       const result = await runSkydive({
         cua,
@@ -92,17 +94,26 @@ export async function startSkydiveDaemon({
         keepDeliverable: Boolean(req.keepDeliverable),
         speak: Boolean(req.speak),
         sttProvider: req.sttProvider ?? "elevenlabs",
-        maxSteps: req.maxSteps ?? 10,
-        maxMs: req.maxMs ?? 35_000,
-        finalizeOnExit: true,
+        frontmostApp: req.frontmostApp ?? null,
+        screenImage,
+        liveContext: liveMode ? liveContext : [],
+        liveMode,
+        maxSteps: req.maxSteps ?? (liveMode ? 4 : 10),
+        maxMs: req.maxMs ?? (liveMode ? 20_000 : 35_000),
+        finalizeOnExit: liveMode ? Boolean(req.url || req.app || preTarget) : true,
         steerController: steer,
         onStep: step => writeLine({ event: "step", step }),
+        onOverlay: action => writeLine({ event: "overlay", action }),
       });
+      if (liveMode && req.goal) {
+        liveContext.push({ user: String(req.goal).slice(0, 120), summary: String(result.summary || result.status).slice(0, 120) });
+        if (liveContext.length > 6) liveContext = liveContext.slice(-6);
+      }
       return { event: "result", result };
     } finally {
       activeSteer = null;
       lastUsedAt = Date.now();
-      if (runsOnCurrentBrain >= 4) {
+      if (runsOnCurrentBrain >= (liveMode ? 8 : 4)) {
         setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
       }
     }
@@ -134,8 +145,20 @@ export async function startSkydiveDaemon({
       if (req.op === "prewarm_target") {
         return writeLine(await handlePrewarmTarget(req.text));
       }
+      if (req.op === "live_end") {
+        liveContext = [];
+        speculative = null;
+        if (activeSteer) activeSteer.abort("live session ended");
+        await cua.finalize().catch(() => {});
+        return writeLine({ ok: true, ended: true });
+      }
+      if (req.op === "live_turn") {
+        try { writeLine(await handleRun(req, writeLine, { liveMode: true })); }
+        catch (error) { writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } }); }
+        return;
+      }
       if (req.op === "run") {
-        try { writeLine(await handleRun(req, writeLine)); }
+        try { writeLine(await handleRun(req, writeLine, { liveMode: false })); }
         catch (error) { writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } }); }
         return;
       }
@@ -171,7 +194,7 @@ export function sendDaemonRequest(req, { socketPath = DEFAULT_SOCKET_PATH, timeo
     readline.createInterface({ input: conn }).on("line", line => {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
-      if (msg.event === "step") { onEvent?.(msg.step); return; }
+      if (msg.event === "step" || msg.event === "overlay") { onEvent?.(msg); return; }
       clearTimeout(timer);
       conn.end();
       resolve(msg.event === "result" ? msg.result : msg);

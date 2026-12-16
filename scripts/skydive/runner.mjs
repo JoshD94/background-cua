@@ -5,6 +5,7 @@ import {
   formatObservationPrompt,
   goalNeedsVision,
   isDestructiveAction,
+  isOverlayOp,
   parseElementsFromState,
 } from "./schema.mjs";
 import { createSteerController, speakStatus, transcribeAudio } from "./voice.mjs";
@@ -82,8 +83,13 @@ export async function runSkydive({
   finalizeOnExit = true,
   speak = false,
   sttProvider = "elevenlabs",
+  frontmostApp = null,
+  screenImage = null,
+  liveContext = [],
+  liveMode = false,
   steerController = createSteerController(),
   onStep = () => {},
+  onOverlay = () => {},
 } = {}) {
   if (!cua) throw new Error("runSkydive requires a cua API instance");
   const startedAt = performance.now();
@@ -96,6 +102,7 @@ export async function runSkydive({
   let escalatedCount = 0;
   let visionFrames = 0;
   let actionsExecuted = 0;
+  let firstActionMs = null;
   const trace = [];
   const history = [];
   const allSteerNotes = [];
@@ -178,6 +185,12 @@ export async function runSkydive({
         targetLabel = binding.kind === "tab"
           ? `tab ${binding.id} "${binding.title ?? ""}" ${binding.url ?? ""}`
           : `app "${binding.name}"`;
+      } else if (liveMode && (frontmostApp || screenImage)) {
+        targetLabel = frontmostApp ? `Active screen (${frontmostApp})` : "Active macOS screen";
+        if (frontmostApp && !screenImage) {
+          const tabs = await cua.listTabs({ emit: false }).catch(() => []);
+          stateText = tabs.slice(0, 10).map(t => `${t.id} tab "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+        }
       } else {
         const tabs = await cua.listTabs({ emit: false });
         stateText = tabs.slice(0, 20).map(t => `${t.id} tab "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
@@ -193,7 +206,10 @@ export async function runSkydive({
         || (vision !== "never" && binding && (elements.length < 4 || stalledCount >= 1 || goalNeedsVision(resolvedGoal)));
 
       let image = null;
-      if (wantVision && binding?.screenshot) {
+      if (step === 1 && screenImage?.base64) {
+        image = screenImage;
+        visionFrames++;
+      } else if (wantVision && binding?.screenshot) {
         const shot = await binding.screenshot({ maxEdge: 768, quality: 65, emit: false }).catch(() => null);
         if (shot?.bytes) {
           image = { base64: shot.bytes.toString("base64"), mimeType: shot.mimeType || "image/jpeg", width: shot.width, height: shot.height };
@@ -208,11 +224,27 @@ export async function runSkydive({
         stateText,
         history,
         steerNotes: allSteerNotes,
+        liveContext,
         step,
         hasImage: Boolean(image),
       });
 
-      const decisionRes = await brain.decide(prompt, { image, forceEscalate: stalledCount >= 2 });
+      const streamedOverlayKeys = new Set();
+      const decisionRes = await brain.decide(prompt, {
+        image,
+        forceEscalate: stalledCount >= 2,
+        onAction(act, ms) {
+          if (firstActionMs === null && ms) firstActionMs = ms;
+          if (!dryRun && isOverlayOp(act.op)) {
+            const key = JSON.stringify(act);
+            if (!streamedOverlayKeys.has(key)) {
+              streamedOverlayKeys.add(key);
+              try { onOverlay(act); } catch {}
+            }
+          }
+        },
+      });
+      if (firstActionMs === null && decisionRes.firstActionMs) firstActionMs = decisionRes.firstActionMs;
       if (decisionRes.escalated) escalatedCount++;
       const parsed = decisionRes.decision;
       if (!parsed || !parsed.actions.length) {
@@ -294,6 +326,19 @@ export async function runSkydive({
             continue;
           }
           idx -= batchActions.length;
+        }
+
+        if (isOverlayOp(action.op)) {
+          const key = JSON.stringify(action);
+          if (!streamedOverlayKeys.has(key)) {
+            streamedOverlayKeys.add(key);
+            try { onOverlay(action); } catch {}
+          }
+          actionsExecuted++;
+          stepActions.push({ ...action, ok: true, streamed: true });
+          history.push({ step, op: action.op, ok: true });
+          idx++;
+          continue;
         }
 
         const outcome = await executeAction(action);
@@ -452,6 +497,7 @@ export async function runSkydive({
       actionsExecuted,
       modelMsTotal,
       avgModelMs: trace.length ? Math.round(modelMsTotal / trace.length) : 0,
+      firstActionMs: firstActionMs ?? (trace[0]?.modelMs ?? 0),
       perceptionMsTotal,
       execMsTotal,
       escalations: escalatedCount,

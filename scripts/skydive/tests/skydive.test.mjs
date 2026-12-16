@@ -220,3 +220,49 @@ test("extractEarlyTarget ignores domains inside email addresses", () => {
   assert.equal(extractEarlyTarget("fill email with josh@example.com and stop"), null);
   assert.deepEqual(extractEarlyTarget("open github and fill josh@example.com"), { kind: "url", value: "https://github.com" });
 });
+
+test("extractJsonDecision parses NDJSON live streaming lines and single action objects", () => {
+  const ndjson = '{"op":"draw","shape":"circle","x":820,"y":120,"r":45,"label":"Submit"}\n{"op":"bubble","text":"Click here to continue","x":780,"y":190}\n{"op":"done","summary":"Circled submit","c":0.95}';
+  const parsed = extractJsonDecision(ndjson);
+  assert.equal(parsed.actions.length, 3);
+  assert.equal(parsed.actions[0].op, "draw");
+  assert.equal(parsed.actions[1].op, "bubble");
+  assert.equal(parsed.actions[2].op, "done");
+  assert.equal(parsed.c, 0.95);
+});
+
+test("runSkydive liveMode streams overlay actions once without duplicating on completion", async () => {
+  const overlays = [];
+  const cua = { async finalize() { return "ok"; }, async listTabs() { return []; } };
+  const drawAct = { op: "draw", shape: "circle", x: 500, y: 300, r: 40, label: "Here" };
+  const bubbleAct = { op: "bubble", text: "That button saves your draft.", x: 520, y: 360 };
+  const engine = {
+    name: "mock-live",
+    async decide(_prompt, { onAction }) {
+      onAction?.(drawAct, 410);
+      onAction?.(bubbleAct, 540);
+      return {
+        engine: "mock-live",
+        ms: 620,
+        firstActionMs: 410,
+        escalated: false,
+        decision: { actions: [drawAct, bubbleAct, { op: "done", summary: "Highlighted button" }], c: 0.95 },
+      };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    goal: "Circle the save button and tell me what it does",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    screenImage: { base64: "AAAA", mimeType: "image/jpeg" },
+    finalizeOnExit: false,
+    onOverlay: act => overlays.push(act),
+  });
+  assert.equal(res.status, "done");
+  assert.equal(res.firstActionMs, 410);
+  assert.equal(overlays.length, 2);
+  assert.equal(overlays[0].op, "draw");
+  assert.equal(overlays[1].op, "bubble");
+});
