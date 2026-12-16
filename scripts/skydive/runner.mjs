@@ -66,6 +66,7 @@ export async function runSkydive({
   audioPath = null,
   partialText = null,
   target = null,
+  preloadedState = null,
   url = null,
   app = null,
   engine = null,
@@ -80,7 +81,7 @@ export async function runSkydive({
   keepDeliverable = false,
   finalizeOnExit = true,
   speak = false,
-  sttProvider = "auto",
+  sttProvider = "elevenlabs",
   steerController = createSteerController(),
   onStep = () => {},
 } = {}) {
@@ -106,26 +107,33 @@ export async function runSkydive({
     const prewarmTask = brain.prewarm ? brain.prewarm().then(ms => { prewarmMs = ms; }).catch(() => {}) : Promise.resolve();
 
     let resolvedGoal = String(goal ?? "").trim();
+    let specTask = null;
+    const maybeSpeculate = txt => {
+      if (binding || url || app || specTask) return;
+      const hit = extractEarlyTarget(txt);
+      if (!hit) return;
+      specTask = (async () => {
+        if (hit.kind === "url") {
+          binding = await cua.useTab(hit.value, { state: false });
+          targetLabel = `tab ${binding.id} (${hit.value})`;
+        } else if (hit.kind === "app") {
+          binding = await cua.getApp(hit.value, { initialState: false });
+          targetLabel = `app ${hit.value}`;
+        }
+      })().catch(() => {});
+    };
+    if (earlyTarget) maybeSpeculate(earlySource);
+
     if (audioPath) {
       const [stt] = await Promise.all([
-        transcribeAudio(audioPath, { provider: sttProvider }),
+        transcribeAudio(audioPath, { provider: sttProvider, onPartial: maybeSpeculate }),
         prewarmTask,
-        (async () => {
-          if (!binding && earlyTarget) {
-            if (earlyTarget.kind === "url") {
-              binding = await cua.useTab(earlyTarget.value, { state: false });
-              targetLabel = `tab ${binding.id} (${earlyTarget.value})`;
-            } else if (earlyTarget.kind === "app") {
-              binding = await cua.getApp(earlyTarget.value, { initialState: false });
-              targetLabel = `app ${earlyTarget.value}`;
-            }
-          }
-        })().catch(() => {}),
       ]);
+      if (specTask) await specTask;
       sttResult = stt;
       resolvedGoal = resolvedGoal ? `${resolvedGoal}\nVoice: ${stt.text}` : stt.text;
     } else {
-      await prewarmTask;
+      await Promise.all([prewarmTask, specTask ?? Promise.resolve()]);
     }
 
     if (!resolvedGoal) throw new Error("Skydive needs a non-empty goal or audio command");
@@ -160,7 +168,12 @@ export async function runSkydive({
 
       const pStart = performance.now();
       let stateText = "";
-      if (binding) {
+      if (step === 1 && preloadedState && binding) {
+        stateText = preloadedState;
+        targetLabel = binding.kind === "tab"
+          ? `tab ${binding.id} "${binding.title ?? ""}" ${binding.url ?? ""}`
+          : `app "${binding.name}"`;
+      } else if (binding) {
         stateText = await binding.getAXState({ full: true, emit: false });
         targetLabel = binding.kind === "tab"
           ? `tab ${binding.id} "${binding.title ?? ""}" ${binding.url ?? ""}`
@@ -211,7 +224,32 @@ export async function runSkydive({
 
       const execStart = performance.now();
       const stepActions = [];
-      for (const action of parsed.actions) {
+      const toTabRunStep = action => {
+        if (action.op === "click_el") return ["click", action.el];
+        if (action.op === "fill_el") return ["fill", action.el, String(action.text ?? action.value ?? "")];
+        if (action.op === "select_el") return ["select", action.el, String(action.value ?? action.text ?? "")];
+        if (action.op === "check_el") return ["check", action.el, action.checked !== false];
+        if (action.op === "type_text") return ["type", String(action.text ?? "")];
+        if (action.op === "press_key") return ["press", String(action.key ?? "Enter")];
+        if (action.op === "wait") return ["sleep", Math.max(50, Math.min(Number(action.ms) || 300, 2000))];
+        return null;
+      };
+
+      const rawActions = parsed.actions;
+      for (const action of rawActions) {
+        if (action.op === "done") break;
+        const danger = !allowDestructive ? isDestructiveAction(action, elements) : null;
+        if (danger) {
+          trace.push({ step, perceptionMs, modelMs: decisionRes.ms, execMs: Math.round(performance.now() - execStart), engine: decisionRes.engine, escalated: decisionRes.escalated, actions: [action], c: parsed.c, blocked: danger });
+          onStep(trace[trace.length - 1]);
+          if (speak) await speakStatus(`Paused for approval: ${danger}`).catch(() => {});
+          return finish("confirm_required", danger);
+        }
+      }
+
+      let idx = 0;
+      while (idx < rawActions.length) {
+        const action = rawActions[idx];
         if (steerController.aborted) {
           return finish("aborted", steerController.abortReason || "aborted");
         }
@@ -226,24 +264,43 @@ export async function runSkydive({
           return finish(finalStatus, summary);
         }
 
-        const danger = !allowDestructive ? isDestructiveAction(action, elements) : null;
-        if (danger) {
-          trace.push({ step, perceptionMs, modelMs: decisionRes.ms, execMs: Math.round(performance.now() - execStart), engine: decisionRes.engine, escalated: decisionRes.escalated, actions: [...stepActions, action], c: parsed.c, blocked: danger });
-          onStep(trace[trace.length - 1]);
-          if (speak) await speakStatus(`Paused for approval: ${danger}`).catch(() => {});
-          return finish("confirm_required", danger);
-        }
-
         if (dryRun) {
           plannedActions.push({ step, target: targetLabel, action, c: parsed.c });
           stepActions.push({ ...action, dryRun: true });
+          idx++;
           continue;
+        }
+
+        if (binding?.kind === "tab" && typeof binding.run === "function" && toTabRunStep(action)) {
+          const batchActions = [];
+          const batchSteps = [];
+          while (idx < rawActions.length && rawActions[idx].op !== "done") {
+            const s = toTabRunStep(rawActions[idx]);
+            if (!s) break;
+            batchActions.push(rawActions[idx]);
+            batchSteps.push(s);
+            idx++;
+          }
+          if (batchActions.length >= 2) {
+            let outcome = { ok: true };
+            try { await binding.run(batchSteps, { state: false }); }
+            catch (error) { outcome = { ok: false, error: String(error?.message ?? error) }; }
+            for (const ba of batchActions) {
+              actionsExecuted++;
+              stepActions.push({ ...ba, batched: true, ok: outcome.ok, ...(outcome.error ? { error: outcome.error } : {}) });
+              history.push({ step, op: ba.op, el: ba.el, ok: outcome.ok, error: outcome.error });
+            }
+            if (!outcome.ok) break;
+            continue;
+          }
+          idx -= batchActions.length;
         }
 
         const outcome = await executeAction(action);
         actionsExecuted++;
         stepActions.push({ ...action, ok: outcome.ok, ...(outcome.error ? { error: outcome.error } : {}) });
         history.push({ step, op: action.op, el: action.el, ok: outcome.ok, error: outcome.error });
+        idx++;
         if (!outcome.ok) break;
       }
 

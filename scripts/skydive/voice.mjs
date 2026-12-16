@@ -5,8 +5,10 @@ import path from "node:path";
 
 const SECRETS_DIR = path.join(os.homedir(), ".config/agent-setup/secrets/personal");
 const DEFAULT_VOICE_ID = "CwhRBWXzGAHq8TQ4Fs17";
+const REALTIME_STT_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
+const PCM_CHUNK_BYTES = 3200;
 
-function readSecret(envKey, filename) {
+export function readSecret(envKey, filename) {
   if (process.env[envKey]) return process.env[envKey].trim();
   const full = path.join(SECRETS_DIR, filename);
   if (existsSync(full)) return readFileSync(full, "utf8").trim();
@@ -17,16 +19,19 @@ export async function synthesizeElevenLabs(text, {
   outPath,
   voiceId = DEFAULT_VOICE_ID,
   modelId = "eleven_flash_v2_5",
+  outputFormat = null,
   apiKey = readSecret("ELEVENLABS_API_KEY", "elevenlabs-api-key"),
 } = {}) {
   if (!apiKey) throw new Error("Missing ElevenLabs API key (ELEVENLABS_API_KEY or secrets/personal/elevenlabs-api-key)");
+  const fmt = outputFormat ?? (outPath?.endsWith(".pcm") ? "pcm_16000" : null);
+  const qs = fmt ? `?output_format=${encodeURIComponent(fmt)}` : "";
   const t0 = performance.now();
-  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}${qs}`, {
     method: "POST",
     headers: {
       "xi-api-key": apiKey,
       "content-type": "application/json",
-      accept: "audio/mpeg",
+      ...(fmt ? {} : { accept: "audio/mpeg" }),
     },
     body: JSON.stringify({
       text: String(text),
@@ -43,7 +48,7 @@ export async function synthesizeElevenLabs(text, {
     mkdirSync(path.dirname(outPath), { recursive: true });
     writeFileSync(outPath, bytes);
   }
-  return { path: outPath ?? null, bytes: bytes.length, ms: Math.round(performance.now() - t0), voiceId, modelId };
+  return { path: outPath ?? null, bytes: bytes.length, ms: Math.round(performance.now() - t0), voiceId, modelId, outputFormat: fmt ?? "mp3" };
 }
 
 function contentTypeForAudio(filePath) {
@@ -52,6 +57,102 @@ function contentTypeForAudio(filePath) {
   if (ext === ".m4a" || ext === ".mp4") return "audio/mp4";
   if (ext === ".ogg") return "audio/ogg";
   return "audio/mpeg";
+}
+
+export async function transcribeElevenLabsRealtimePcm(pcmInput, {
+  modelId = "scribe_v2_realtime",
+  languageCode = "en",
+  chunkDelayMs = 20,
+  onPartial = null,
+  apiKey = readSecret("ELEVENLABS_API_KEY", "elevenlabs-api-key"),
+  WebSocketImpl = globalThis.WebSocket,
+} = {}) {
+  if (!apiKey) throw new Error("Missing ElevenLabs API key (ELEVENLABS_API_KEY or secrets/personal/elevenlabs-api-key)");
+  const pcm = Buffer.isBuffer(pcmInput) ? pcmInput : readFileSync(pcmInput);
+  const wsUrl = `${REALTIME_STT_URL}?model_id=${encodeURIComponent(modelId)}&audio_format=pcm_16000&commit_strategy=manual&language_code=${encodeURIComponent(languageCode)}`;
+  return new Promise((resolve, reject) => {
+    const t0 = performance.now();
+    const ws = new WebSocketImpl(wsUrl, { headers: { "xi-api-key": apiKey } });
+    let connMs = 0;
+    let commitSentAt = 0;
+    let partialCount = 0;
+    let done = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch {}
+      if (err) reject(err); else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error(`ElevenLabs realtime STT timed out (${modelId})`)), 15_000);
+    ws.addEventListener("message", async ev => {
+      let msg;
+      try { msg = JSON.parse(String(ev.data)); } catch { return; }
+      if (msg.message_type === "session_started") {
+        connMs = Math.round(performance.now() - t0);
+        for (let off = 0; off < pcm.length; off += PCM_CHUNK_BYTES) {
+          if (done) return;
+          const slice = pcm.subarray(off, Math.min(off + PCM_CHUNK_BYTES, pcm.length));
+          const isLast = off + PCM_CHUNK_BYTES >= pcm.length;
+          ws.send(JSON.stringify({
+            message_type: "input_audio_chunk",
+            audio_base_64: slice.toString("base64"),
+            commit: isLast,
+            sample_rate: 16000,
+          }));
+          if (isLast) commitSentAt = performance.now();
+          else if (chunkDelayMs > 0) await new Promise(r => setTimeout(r, chunkDelayMs));
+        }
+      } else if (msg.message_type === "partial_transcript") {
+        partialCount++;
+        const txt = String(msg.text ?? "").trim();
+        if (txt && onPartial) { try { onPartial(txt); } catch {} }
+      } else if (msg.message_type === "committed_transcript") {
+        const commitMs = commitSentAt ? Math.round(performance.now() - commitSentAt) : Math.round(performance.now() - t0);
+        finish(null, {
+          text: String(msg.text ?? "").trim(),
+          confidence: null,
+          ms: commitMs,
+          connMs,
+          totalStreamMs: Math.round(performance.now() - t0),
+          partialCount,
+          provider: `elevenlabs:${modelId}`,
+        });
+      } else if (msg.message_type?.includes("error") || msg.error) {
+        finish(new Error(`ElevenLabs realtime STT error: ${JSON.stringify(msg).slice(0, 200)}`));
+      }
+    });
+    ws.addEventListener("error", e => finish(new Error(`ElevenLabs realtime WS error: ${e?.message ?? "failed"}`)));
+  });
+}
+
+export async function transcribeElevenLabsRest(audioPath, {
+  modelId = "scribe_v2",
+  apiKey = readSecret("ELEVENLABS_API_KEY", "elevenlabs-api-key"),
+} = {}) {
+  if (!apiKey) throw new Error("Missing ElevenLabs API key (ELEVENLABS_API_KEY or secrets/personal/elevenlabs-api-key)");
+  const bytes = readFileSync(audioPath);
+  const form = new FormData();
+  form.append("model_id", modelId);
+  form.append("language_code", "eng");
+  form.append("file", new Blob([bytes], { type: contentTypeForAudio(audioPath) }), path.basename(audioPath));
+  const t0 = performance.now();
+  const res = await fetch("https://api.elevenlabs.io/v1/speech-to-text", {
+    method: "POST",
+    headers: { "xi-api-key": apiKey },
+    body: form,
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`ElevenLabs STT HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  return {
+    text: String(data?.text ?? "").trim(),
+    confidence: typeof data?.language_probability === "number" ? data.language_probability : null,
+    ms: Math.round(performance.now() - t0),
+    provider: `elevenlabs:${modelId}`,
+  };
 }
 
 export async function transcribeDeepgram(audioPath, {
@@ -83,30 +184,15 @@ export async function transcribeDeepgram(audioPath, {
   };
 }
 
-export function transcribeAppleSpeech(audioPath, { helperPath = path.join(os.homedir(), ".local/bin/skydive-stt") } = {}) {
-  return new Promise((resolve, reject) => {
-    if (!existsSync(helperPath)) return reject(new Error(`Apple Speech helper not installed at ${helperPath}`));
-    const t0 = performance.now();
-    execFile(helperPath, [audioPath], { timeout: 15_000 }, (error, stdout, stderr) => {
-      if (error) return reject(new Error(`Apple Speech failed: ${String(stderr || error.message).trim()}`));
-      resolve({
-        text: String(stdout ?? "").trim(),
-        confidence: null,
-        ms: Math.round(performance.now() - t0),
-        provider: "apple-speech",
-      });
-    });
-  });
-}
-
-export async function transcribeAudio(audioPath, { provider = "auto" } = {}) {
+export async function transcribeAudio(audioPath, { provider = "elevenlabs", onPartial = null } = {}) {
   if (!existsSync(audioPath)) throw new Error(`Audio file not found: ${audioPath}`);
-  if (provider === "apple") return transcribeAppleSpeech(audioPath);
+  const isPcm = path.extname(audioPath).toLowerCase() === ".pcm";
   if (provider === "deepgram") return transcribeDeepgram(audioPath);
-  if (process.platform === "darwin" && existsSync(path.join(os.homedir(), ".local/bin/skydive-stt"))) {
-    try { return await transcribeAppleSpeech(audioPath); } catch {}
+  if (provider === "elevenlabs" || provider === "auto") {
+    if (isPcm) return transcribeElevenLabsRealtimePcm(audioPath, { onPartial });
+    return transcribeElevenLabsRest(audioPath);
   }
-  return transcribeDeepgram(audioPath);
+  throw new Error(`Unknown STT provider "${provider}". Use elevenlabs, deepgram, or auto.`);
 }
 
 export function speakStatus(text) {

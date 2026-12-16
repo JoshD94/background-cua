@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+import { chmodSync, existsSync, unlinkSync } from "node:fs";
+import net from "node:net";
+import readline from "node:readline";
+import { createCuaClient } from "./cua-client.mjs";
+import { createTieredEngine } from "./engines.mjs";
+import { runSkydive } from "./runner.mjs";
+import { extractEarlyTarget } from "./schema.mjs";
+import { createSteerController } from "./voice.mjs";
+
+export const DEFAULT_SOCKET_PATH = process.env.SKYDIVE_DAEMON_SOCKET || "/tmp/skydive-daemon.sock";
+
+export async function startSkydiveDaemon({
+  socketPath = DEFAULT_SOCKET_PATH,
+  primary = "claude-haiku",
+  escalate = "claude-sonnet",
+  idleResetMs = 20 * 60_000,
+} = {}) {
+  const { cua, close: closeCua } = createCuaClient();
+  let brain = createTieredEngine({ primary, escalate });
+  let prewarmMs = await brain.prewarm().catch(() => 0);
+  let lastUsedAt = Date.now();
+  let runs = 0;
+  let activeSteer = null;
+  let speculative = null;
+
+  const idleTimer = setInterval(() => {
+    if (!activeSteer && Date.now() - lastUsedAt > idleResetMs) {
+      brain.close?.();
+      brain = createTieredEngine({ primary, escalate });
+      void brain.prewarm().then(ms => { prewarmMs = ms; }).catch(() => {});
+      lastUsedAt = Date.now();
+    }
+  }, 60_000);
+  idleTimer.unref();
+
+  async function handlePrewarmTarget(text) {
+    const target = extractEarlyTarget(text);
+    if (!target) return { ok: true, matched: false };
+    if (speculative && speculative.kind === target.kind && speculative.value === target.value && Date.now() - speculative.at < 20_000) {
+      return { ok: true, matched: true, cached: true, target };
+    }
+    const t0 = performance.now();
+    try {
+      const binding = target.kind === "url"
+        ? await cua.useTab(target.value, { state: false })
+        : await cua.getApp(target.value, { initialState: false });
+      const state = await binding.getAXState({ full: true, emit: false });
+      speculative = { ...target, binding, state, at: Date.now() };
+      return { ok: true, matched: true, ms: Math.round(performance.now() - t0), target };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  }
+
+  async function handleRun(req, writeLine) {
+    lastUsedAt = Date.now();
+    runs++;
+    const steer = createSteerController();
+    activeSteer = steer;
+    let preTarget = null;
+    let preState = null;
+    if (speculative && Date.now() - speculative.at < 25_000) {
+      const want = req.url ? { kind: "url", value: req.url } : (req.app ? { kind: "app", value: req.app } : extractEarlyTarget(req.goal));
+      if (!want || (want.kind === speculative.kind && want.value === speculative.value)) {
+        preTarget = speculative.binding;
+        preState = speculative.state;
+      }
+      speculative = null;
+    }
+    try {
+      const result = await runSkydive({
+        cua,
+        goal: req.goal,
+        audioPath: req.audioPath ?? null,
+        url: req.url ?? null,
+        app: req.app ?? null,
+        target: preTarget,
+        preloadedState: preState,
+        engine: brain,
+        dryRun: Boolean(req.dryRun),
+        allowDestructive: Boolean(req.allowDestructive),
+        keepDeliverable: Boolean(req.keepDeliverable),
+        speak: Boolean(req.speak),
+        sttProvider: req.sttProvider ?? "elevenlabs",
+        maxSteps: req.maxSteps ?? 10,
+        maxMs: req.maxMs ?? 35_000,
+        finalizeOnExit: true,
+        steerController: steer,
+        onStep: step => writeLine({ event: "step", step }),
+      });
+      return { event: "result", result };
+    } finally {
+      activeSteer = null;
+      lastUsedAt = Date.now();
+    }
+  }
+
+  if (existsSync(socketPath)) {
+    try { unlinkSync(socketPath); } catch {}
+  }
+
+  const server = net.createServer(conn => {
+    const writeLine = obj => { try { conn.write(`${JSON.stringify(obj)}\n`); } catch {} };
+    const rl = readline.createInterface({ input: conn });
+    rl.on("line", async line => {
+      if (!line.trim()) return;
+      let req;
+      try { req = JSON.parse(line); } catch { return writeLine({ ok: false, error: "invalid JSON" }); }
+      if (req.op === "status") {
+        return writeLine({ ok: true, engine: brain.name, prewarmMs, runs, busy: Boolean(activeSteer), hasSpeculative: Boolean(speculative) });
+      }
+      if (req.op === "abort") {
+        if (activeSteer) activeSteer.abort(req.reason || "aborted by client");
+        await cua.finalize().catch(() => {});
+        return writeLine({ ok: true, aborted: true });
+      }
+      if (req.op === "steer") {
+        if (activeSteer) activeSteer.steer(req.text);
+        return writeLine({ ok: true, steered: Boolean(activeSteer) });
+      }
+      if (req.op === "prewarm_target") {
+        return writeLine(await handlePrewarmTarget(req.text));
+      }
+      if (req.op === "run") {
+        try { writeLine(await handleRun(req, writeLine)); }
+        catch (error) { writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } }); }
+        return;
+      }
+      writeLine({ ok: false, error: `unknown op ${req.op}` });
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, () => {
+      try { chmodSync(socketPath, 0o600); } catch {}
+      resolve();
+    });
+  });
+
+  async function stop() {
+    clearInterval(idleTimer);
+    server.close();
+    try { unlinkSync(socketPath); } catch {}
+    brain.close?.();
+    await closeCua();
+  }
+
+  return { server, socketPath, prewarmMs, stop };
+}
+
+export function sendDaemonRequest(req, { socketPath = DEFAULT_SOCKET_PATH, timeoutMs = 45_000, onEvent = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(socketPath);
+    const timer = setTimeout(() => { conn.destroy(); reject(new Error("skydive daemon timed out")); }, timeoutMs);
+    conn.once("error", err => { clearTimeout(timer); reject(err); });
+    conn.once("connect", () => { conn.write(`${JSON.stringify(req)}\n`); });
+    readline.createInterface({ input: conn }).on("line", line => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.event === "step") { onEvent?.(msg.step); return; }
+      clearTimeout(timer);
+      conn.end();
+      resolve(msg.event === "result" ? msg.result : msg);
+    });
+  });
+}
