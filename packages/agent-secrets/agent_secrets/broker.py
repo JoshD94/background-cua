@@ -1,7 +1,7 @@
 import time
 
-from . import audit, config, targets, totp, uri_match
-from .vault import Vault, VaultError
+from . import audit, brave_store, config, targets, totp, uri_match
+from .vault import VaultError, VaultPool
 
 FIELDS = ("username", "password", "totp")
 
@@ -17,7 +17,7 @@ def _is_url(s):
 class Broker:
     def __init__(self, cfg=None, vault=None, engine=None, client=None):
         self.cfg = cfg or config.load()
-        self.vault = vault or Vault(self.cfg)
+        self.vault = vault or VaultPool(self.cfg)
         self.engine = engine
         self.client = client or {}
 
@@ -31,6 +31,14 @@ class Broker:
             self.engine = targets.backend(self.cfg)
         return self.engine
 
+    def _folder_name(self, item):
+        fid = item.get("folderId")
+        if not fid:
+            return None
+        try:
+            return self.vault.folder_name(fid, item.get("_vault"))
+        except TypeError:
+            return self.vault.folder_name(fid)
 
     def _allowed(self, item):
         if item.get("type") != 1 or item.get("deletedDate"):
@@ -40,11 +48,39 @@ class Broker:
             return False
         folders = self.cfg.get("allowed_folders")
         if folders is not None:
-            return self.vault.folder_name(item.get("folderId")) in folders
+            return self._folder_name(item) in folders
         return True
 
+    def _dedup_key(self, item):
+        login = item.get("login") or {}
+        user = (login.get("username") or "").strip().lower()
+        keys = set()
+        for u in login.get("uris") or []:
+            host = _hostname(u.get("uri") or "")
+            if host:
+                keys.add((uri_match.base_domain(host), user))
+        return keys
+
     def _logins(self, refresh=False):
-        return [i for i in self.vault.items(refresh=refresh) if self._allowed(i)]
+        bw_items = [i for i in self.vault.items(refresh=refresh) if self._allowed(i)]
+        if not self.cfg.get("brave_passwords", True):
+            return bw_items
+        brave_items = brave_store.list_items(self.cfg)
+        if not brave_items:
+            return bw_items
+        seen = set()
+        for item in bw_items:
+            seen.update(self._dedup_key(item))
+        merged = list(bw_items)
+        for item in brave_items:
+            if not self._allowed(item):
+                continue
+            keys = self._dedup_key(item)
+            if keys and keys.issubset(seen):
+                continue
+            seen.update(keys)
+            merged.append(item)
+        return merged
 
     def _public(self, item):
         login = item.get("login") or {}
@@ -53,12 +89,12 @@ class Broker:
             "name": item.get("name"),
             "uris": [u.get("uri") for u in login.get("uris") or [] if u.get("uri")],
             "has_totp": bool(login.get("totp")),
-            "folder": self.vault.folder_name(item.get("folderId")),
+            "folder": self._folder_name(item),
+            "vault": item.get("_vault") or "personal",
         }
         if self.cfg.get("list_show_usernames"):
             out["username"] = login.get("username")
         return out
-
 
     def list_credentials(self, query=None, url=None):
         items = self._logins()
@@ -112,7 +148,7 @@ class Broker:
         match_target = {"url": t["url"], "lossy": t.get("url_lossy"), "truncated": t.get("url_truncated")} \
             if t.get("url") else {"app_id": t.get("app_id")}
         chosen = self._select(item, match_target)
-        log.update(item_id=chosen["id"], item_name=chosen.get("name"))
+        log.update(item_id=chosen["id"], item_name=chosen.get("name"), vault=chosen.get("_vault") or "personal")
         value, secret_kind = self._value(chosen, field)
         kind = t.get("element_kind")
         if secret_kind and kind != "secure" and not self.cfg.get("allow_password_in_plain_field"):
@@ -148,7 +184,7 @@ class Broker:
                 log.update(result="refused", reason=str(e))
                 audit.record("fill", **log)
             raise
-        except (VaultError, targets.TargetError, totp.TotpError) as e:
+        except (VaultError, brave_store.BraveStoreError, targets.TargetError, totp.TotpError) as e:
             log.update(result="error", reason=str(e)[:300])
             audit.record("fill", **log)
             raise Refused(str(e))
@@ -164,7 +200,7 @@ class Broker:
             log.update(result="refused", reason=str(e))
             audit.record("fill", **log)
             raise
-        except (VaultError, totp.TotpError) as e:
+        except (VaultError, brave_store.BraveStoreError, totp.TotpError) as e:
             log.update(result="error", reason=str(e)[:300])
             audit.record("fill", **log)
             raise Refused(str(e))
@@ -179,7 +215,10 @@ class Broker:
             v = login.get("username")
             secret = False
         elif field == "password":
-            v = login.get("password")
+            if item.get("_brave_blob") is not None:
+                v = brave_store.decrypt_password(item["_brave_blob"])
+            else:
+                v = login.get("password")
             secret = True
         elif field == "totp":
             raw = login.get("totp")
@@ -192,7 +231,10 @@ class Broker:
             except totp.TotpError as e:
                 if str(e) != "steam":
                     raise
-                v = self.vault.totp_via_cli(item["id"])
+                try:
+                    v = self.vault.totp_via_cli(item["id"], item.get("_vault"))
+                except TypeError:
+                    v = self.vault.totp_via_cli(item["id"])
             secret = False
         else:
             name = field.split(":", 1)[1]

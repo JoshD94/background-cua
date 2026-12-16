@@ -1,4 +1,5 @@
 import os
+import re
 import stat
 import tempfile
 
@@ -9,16 +10,24 @@ KNOWN = {
     "bw-client-id": "Bitwarden personal API key client_id (login without 2FA prompt)",
     "bw-client-secret": "Bitwarden personal API key client_secret",
     "macos-login-password": "macOS account password (sudo askpass, keychain unlock)",
+    "brave-safe-storage": "macOS Brave Safe Storage key (optional cache for saved passwords)",
 }
+
+VAULT_SECRET_RE = re.compile(r"^bw-[a-z0-9][a-z0-9_-]{0,31}-(master-password|client-id|client-secret)$")
 
 
 class StoreError(Exception):
     pass
 
 
+def is_known(name):
+    return name in KNOWN or bool(VAULT_SECRET_RE.match(name or ""))
+
+
 def _path(name):
-    if name not in KNOWN:
-        raise StoreError("unknown secret name %r; known: %s" % (name, ", ".join(sorted(KNOWN))))
+    if not is_known(name):
+        raise StoreError("unknown secret name %r; known: %s or bw-<vault>-{client-id,client-secret,master-password}"
+                         % (name, ", ".join(sorted(KNOWN))))
     return os.path.join(config.secrets_dir(), name)
 
 
@@ -67,5 +76,10 @@ def delete(name):
         return False
 
 
-def status():
-    return {n: has(n) for n in sorted(KNOWN)}
+def status(extra_vault_names=()):
+    out = {n: has(n) for n in sorted(KNOWN)}
+    for vname in sorted(set(extra_vault_names)):
+        for suffix in ("client-id", "client-secret", "master-password"):
+            key = "bw-%s-%s" % (vname, suffix)
+            out[key] = has(key)
+    return out

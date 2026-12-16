@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 
-from . import config, store
+from . import brave_store, config, store
 
 
 class VaultError(Exception):
@@ -30,18 +30,30 @@ def _now():
 
 
 class Vault:
-    def __init__(self, cfg=None):
+    def __init__(self, cfg=None, name=None, server_url=None, extra_ca_file=None):
         self.cfg = cfg or config.load()
+        self.name = name
+        self.server_url = server_url if name else self.cfg.get("server_url")
+        self.extra_ca_file = extra_ca_file if name else self.cfg.get("extra_ca_file")
         self.bw = _bw_path(self.cfg)
         self.state = config.ensure_private_dir(config.state_dir())
-        self.session_file = os.path.join(self.state, "session.json")
+        suffix = "-" + name if name else ""
+        self.session_file = os.path.join(self.state, "session%s.json" % suffix)
+        self.lock_file = os.path.join(self.state, "bw%s.lock" % suffix)
         self._items = None
         self._folders = None
 
+    def _secret_key(self, kind):
+        if self.name:
+            return "bw-%s-%s" % (self.name, kind)
+        return "bw-" + kind
+
+    def configured(self):
+        return all(store.has(self._secret_key(k)) for k in ("client-id", "client-secret", "master-password"))
 
     @contextlib.contextmanager
     def _locked(self):
-        with open(os.path.join(self.state, "bw.lock"), "a") as lf:
+        with open(self.lock_file, "a") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
             try:
                 yield
@@ -54,12 +66,12 @@ class Vault:
             "HOME": os.path.expanduser("~"),
             "PATH": ":".join([bindir, os.path.dirname(self.bw), "/opt/homebrew/bin", "/usr/local/bin",
                               "/usr/bin", "/bin"]),
-            "BITWARDENCLI_APPDATA_DIR": config.ensure_private_dir(config.bw_data_dir()),
+            "BITWARDENCLI_APPDATA_DIR": config.ensure_private_dir(config.bw_data_dir(self.name)),
             "BW_NOINTERACTION": "true",
             "LANG": "en_US.UTF-8",
         }
-        if self.cfg.get("extra_ca_file"):
-            env["NODE_EXTRA_CA_CERTS"] = os.path.expanduser(self.cfg["extra_ca_file"])
+        if self.extra_ca_file:
+            env["NODE_EXTRA_CA_CERTS"] = os.path.expanduser(self.extra_ca_file)
         if extra:
             env.update(extra)
         return env
@@ -96,7 +108,6 @@ class Vault:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.session_file)
 
-
     def raw_status(self, session_key=None):
         env = {"BW_SESSION": session_key} if session_key else None
         out = self._run(["status"], env=env, timeout=30)
@@ -106,16 +117,18 @@ class Vault:
         sess = self._read_session()
         st = self.raw_status(sess and sess.get("key"))
         return {
+            "name": self.name or "personal",
             "status": st.get("status"),
-            "server": st.get("serverUrl") or self.cfg.get("server_url") or "default",
+            "server": st.get("serverUrl") or self.server_url or "default",
             "last_sync": st.get("lastSync"),
             "idle_minutes": round((_now() - sess["last_used"]) / 60, 1) if sess else None,
             "lock_after_minutes": self.cfg["lock_after_minutes"],
+            "configured": self.configured(),
             "credentials_stored": store.status(),
         }
 
     def configure_server(self):
-        url = self.cfg.get("server_url")
+        url = self.server_url
         if not url:
             return
         st = self.raw_status()
@@ -126,7 +139,8 @@ class Vault:
         self._run(["config", "server", url])
 
     def login(self):
-        cid, csec = store.get("bw-client-id"), store.get("bw-client-secret")
+        cid = store.get(self._secret_key("client-id"))
+        csec = store.get(self._secret_key("client-secret"))
         self._run(["login", "--apikey"], env={"BW_CLIENTID": cid, "BW_CLIENTSECRET": csec}, secrets=(cid, csec))
 
     def unlock(self):
@@ -144,7 +158,7 @@ class Vault:
             self.configure_server()
             if self.raw_status().get("status") == "unauthenticated":
                 self.login()
-            pw = store.get("bw-master-password")
+            pw = store.get(self._secret_key("master-password"))
             key = self._run(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"],
                             env={"BW_PASSWORD": pw}, secrets=(pw,)).strip()
             if not key:
@@ -190,12 +204,15 @@ class Vault:
             return "synced"
         return "unlocked, idle %d min" % (idle // 60)
 
-
     def items(self, refresh=False):
         if self._items is None or refresh:
             key = self.unlock()
             with self._locked():
-                self._items = json.loads(self._run(["list", "items"], env={"BW_SESSION": key}, timeout=120))
+                raw = json.loads(self._run(["list", "items"], env={"BW_SESSION": key}, timeout=120))
+                tag = self.name or "personal"
+                for item in raw:
+                    item["_vault"] = tag
+                self._items = raw
                 self._folders = {f["id"]: f["name"] for f in json.loads(
                     self._run(["list", "folders"], env={"BW_SESSION": key}))}
         return self._items
@@ -209,7 +226,6 @@ class Vault:
         key = self.unlock()
         with self._locked():
             return self._run(["get", "totp", item_id], env={"BW_SESSION": key}).strip()
-
 
     def create_login_item(self, name, username, password, uris, totp=None, notes=None):
         key = self.unlock()
@@ -231,3 +247,97 @@ class Vault:
             self._run(["delete", "item", item_id] + (["--permanent"] if permanent else []),
                       env={"BW_SESSION": key})
         self._items = None
+
+
+class VaultPool:
+    def __init__(self, cfg=None, primary=None, extras=None):
+        self.cfg = cfg or config.load()
+        self.primary = primary or Vault(self.cfg)
+        if extras is not None:
+            self.extras = list(extras)
+        else:
+            self.extras = [
+                Vault(
+                    self.cfg,
+                    name=entry["name"],
+                    server_url=entry.get("server_url"),
+                    extra_ca_file=entry.get("extra_ca_file"),
+                )
+                for entry in (self.cfg.get("extra_vaults") or [])
+                if isinstance(entry, dict) and entry.get("name")
+            ]
+
+    def _by_name(self, name):
+        if not name or name == "personal":
+            return self.primary
+        for v in self.extras:
+            if v.name == name:
+                return v
+        return self.primary
+
+    def _active_vaults(self):
+        active = []
+        if self.primary.configured() or not self.extras:
+            active.append(self.primary)
+        for v in self.extras:
+            if v.configured():
+                active.append(v)
+        return active
+
+    def items(self, refresh=False):
+        merged = []
+        for v in self._active_vaults():
+            merged.extend(v.items(refresh=refresh))
+        return merged
+
+    def folder_name(self, folder_id, vault_name=None):
+        if not folder_id:
+            return None
+        return self._by_name(vault_name).folder_name(folder_id)
+
+    def totp_via_cli(self, item_id, vault_name=None):
+        return self._by_name(vault_name).totp_via_cli(item_id)
+
+    def unlock(self):
+        for v in self._active_vaults():
+            v.unlock()
+
+    def sync(self):
+        for v in self._active_vaults():
+            v.sync()
+
+    def lock(self):
+        for v in [self.primary] + self.extras:
+            if v.configured() or v is self.primary:
+                with contextlib.suppress(VaultError):
+                    v.lock()
+
+    def maintain(self):
+        parts = []
+        for v in self._active_vaults():
+            parts.append("%s: %s" % (v.name or "personal", v.maintain()))
+        return "; ".join(parts)
+
+    def status(self):
+        st = self.primary.status()
+        extra_names = [v.name for v in self.extras]
+        st["credentials_stored"] = store.status(extra_names)
+        extra_status = []
+        for v in self.extras:
+            if v.configured():
+                try:
+                    vs = v.status()
+                    extra_status.append({
+                        "name": v.name,
+                        "status": vs.get("status"),
+                        "server": vs.get("server"),
+                        "last_sync": vs.get("last_sync"),
+                        "configured": True,
+                    })
+                except VaultError as e:
+                    extra_status.append({"name": v.name, "server": v.server_url, "configured": True, "error": str(e)})
+            else:
+                extra_status.append({"name": v.name, "server": v.server_url, "configured": False, "status": "not_configured"})
+        st["extra_vaults"] = extra_status
+        st["brave_passwords"] = brave_store.status(self.cfg)
+        return st

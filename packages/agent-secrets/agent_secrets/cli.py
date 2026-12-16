@@ -8,7 +8,7 @@ import sys
 
 from . import __version__, audit, config, privileged, store
 from .broker import Broker, Refused
-from .vault import Vault, VaultError
+from .vault import Vault, VaultError, VaultPool
 
 LABEL = "org.open-computer-use.agent-secrets.maintain"
 
@@ -18,6 +18,8 @@ def _out(obj):
 
 
 def cmd_store_secret(a):
+    if not store.is_known(a.name):
+        sys.exit("unknown secret name %r" % a.name)
     if a.stdin:
         value = sys.stdin.read()
     elif a.from_file:
@@ -31,6 +33,24 @@ def cmd_store_secret(a):
         os.unlink(os.path.expanduser(a.from_file))
     audit.record("store_secret", name=a.name, caller=audit.caller())
     _out("stored %s" % a.name)
+
+
+def cmd_add_vault(a):
+    if not config.VAULT_NAME_RE.match(a.name) or a.name in ("personal", "brave"):
+        sys.exit("invalid vault name %r" % a.name)
+    cfg = config.load()
+    vaults = [v for v in (cfg.get("extra_vaults") or []) if v.get("name") != a.name]
+    entry = {"name": a.name, "server_url": a.server_url}
+    if a.extra_ca_file:
+        entry["extra_ca_file"] = a.extra_ca_file
+    vaults.append(entry)
+    config.save_user({"extra_vaults": vaults})
+    audit.record("add_vault", name=a.name, server_url=a.server_url, caller=audit.caller())
+    _out({"added": entry, "required_secrets": [
+        "bw-%s-client-id" % a.name,
+        "bw-%s-client-secret" % a.name,
+        "bw-%s-master-password" % a.name,
+    ]})
 
 
 def cmd_test_item(a):
@@ -82,12 +102,16 @@ def main(argv=None):
 
     sp.add_parser("status", help="vault state and which local credentials are stored")
     s = sp.add_parser("store-secret", help="store a local credential (master password, API key, macOS password)")
-    s.add_argument("name", choices=sorted(store.KNOWN))
+    s.add_argument("name")
     s.add_argument("--stdin", action="store_true")
     s.add_argument("--from-file")
     s.add_argument("--remove-source", action="store_true")
     s = sp.add_parser("forget-secret")
-    s.add_argument("name", choices=sorted(store.KNOWN))
+    s.add_argument("name")
+    s = sp.add_parser("add-vault", help="register an extra Bitwarden vault (e.g. alora)")
+    s.add_argument("name")
+    s.add_argument("server_url")
+    s.add_argument("--extra-ca-file")
     for c in ("unlock", "lock", "sync", "maintain", "mcp", "engine"):
         sp.add_parser(c)
     s = sp.add_parser("list", help="item names, ids and URIs")
@@ -121,25 +145,27 @@ def main(argv=None):
     try:
         if a.cmd == "status":
             try:
-                _out(Vault().status())
+                _out(VaultPool().status())
             except VaultError as e:
                 _out({"error": str(e), "credentials_stored": store.status()})
         elif a.cmd == "store-secret":
             cmd_store_secret(a)
         elif a.cmd == "forget-secret":
             _out("removed" if store.delete(a.name) else "not stored")
+        elif a.cmd == "add-vault":
+            cmd_add_vault(a)
         elif a.cmd == "unlock":
-            Vault().unlock()
+            VaultPool().unlock()
             _out("unlocked")
         elif a.cmd == "lock":
-            Vault().lock()
+            VaultPool().lock()
             _out("locked")
         elif a.cmd == "sync":
-            Vault().sync()
+            VaultPool().sync()
             _out("synced")
         elif a.cmd == "maintain":
             import time
-            print(time.strftime("%Y-%m-%d %H:%M:%S"), Vault().maintain(), flush=True)
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), VaultPool().maintain(), flush=True)
         elif a.cmd == "mcp":
             from . import mcp_server
             mcp_server.main()
@@ -158,15 +184,15 @@ def main(argv=None):
             cmdline = a.command[1:] if a.command[:1] == ["--"] else a.command
             sys.exit(privileged.sudo(cmdline).returncode)
         elif a.cmd == "unlock-keychain":
-            _out(privileged.unlock_keychain(a.path))
+            privileged.unlock_keychain(a.path)
+            _out("keychain unlocked")
         elif a.cmd == "test-item":
-            if a.action == "delete" and not a.id:
-                sys.exit("--id required")
             cmd_test_item(a)
         elif a.cmd == "launchd":
             cmd_launchd(a)
-    except (Refused, VaultError, store.StoreError, OSError, ValueError) as e:
-        sys.exit("agent-secrets: %s" % e)
+    except (Refused, VaultError, store.StoreError, privileged.PrivilegedError) as e:
+        print("refused: %s" % e, file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
