@@ -140,8 +140,10 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
     },
     async finalize(options = {}) {
       let done = "ok";
+      const keepIds = (options.keep ?? []).map(entry => (typeof entry === "object" && entry !== null ? (entry.tabId ?? entry.id) : entry)).filter(Number.isInteger);
       try {
         if (tabsUsed || !appsUsed) done = await tabs.finalize(options);
+        await ctx.host("cleanupThreadDeliverables", { keepIds }).catch(() => {});
       } finally {
         if (appsUsed) {
           const released = textOf(await ocu("release_apps", {}, 20_000));

@@ -1,15 +1,42 @@
-export function createTabJanitor({ request, idleMs = 300_000, now = Date.now, busy = () => false, onClose = () => {} }) {
+export function createTabJanitor({
+  request,
+  idleMs = 300_000,
+  now = Date.now,
+  busy = () => false,
+  onClose = () => {},
+  adeRegistry = null,
+  threadId = null,
+  host = null,
+  sessionId = null,
+}) {
   const spawned = new Map();
   const kept = new Set();
   const closed = new Set();
   const tabOf = params => params?.tabId ?? params?.target?.tabId;
 
   function observe(method, params, result) {
-    if (method === "obu:createTab" && Number.isInteger(result?.id)) { spawned.set(result.id, now()); return; }
+    if (method === "obu:createTab" && Number.isInteger(result?.id)) {
+      spawned.set(result.id, now());
+      adeRegistry?.recordCreate(result.id, { threadId, host, sessionId, url: result.url ?? params?.url ?? "", title: result.title ?? "" });
+      return;
+    }
+    if (method === "obu:navigate" && Number.isInteger(params?.tabId)) {
+      adeRegistry?.recordNavigate(params.tabId, { url: result?.url ?? params?.url, title: result?.title });
+    }
+    if (method === "obu:closeTabs") {
+      const closedIds = Array.isArray(result?.closed) ? result.closed : (Array.isArray(params?.tabIds) ? params.tabIds : []);
+      for (const id of closedIds) {
+        spawned.delete(id);
+        kept.delete(id);
+      }
+      adeRegistry?.recordClose(closedIds);
+      return;
+    }
     if (method === "obu:finalizeTabs") {
       kept.clear();
       for (const entry of params?.keep ?? []) kept.add(entry.tabId);
       for (const id of [...spawned.keys()]) if (!kept.has(id)) spawned.delete(id);
+      adeRegistry?.recordFinalize({ sessionId, threadId, host, keep: params?.keep ?? [] });
       return;
     }
     const tabId = tabOf(params);
