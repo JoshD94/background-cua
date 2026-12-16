@@ -336,3 +336,46 @@ test("liveMode attaches to active Brave tab DOM and executes click_el directly",
   assert.equal(res.status, "done");
   assert.deepEqual(clicked, [0]);
 });
+
+test("liveMode exposes >12 Brave tabs with 1-based indices and enriches activate_tab + drag_screen", async () => {
+  const overlays = [];
+  const tabs = Array.from({ length: 18 }, (_, i) => ({
+    id: 100 + i,
+    active: i === 17,
+    title: i === 0 ? "Gmail Inbox" : `Tab ${i + 1}`,
+    url: i === 0 ? "https://mail.google.com" : `https://example.org/${i + 1}`,
+  }));
+  const activeTab = { kind: "tab", id: 117, url: "https://example.org/18", title: "Tab 18", async getAXState() { return '0 button "Pause"'; } };
+  const cua = {
+    async listTabs() { return tabs; },
+    async useTab() { return activeTab; },
+    async finalize() { return "ok"; },
+  };
+  const engine = {
+    name: "mock-live",
+    async decide(prompt) {
+      assert.match(prompt, /#1 id=100 "Gmail Inbox"/);
+      assert.match(prompt, /#18\* id=117/);
+      const parsed = extractJsonDecision(
+        '{"op":"activate_tab","query":"gmail"}\n{"op":"drag_screen","from":{"x":679,"y":958},"to":{"x":712,"y":958}}\n{"op":"done","summary":"Switched and dragged"}'
+      );
+      return { engine: "mock-live", ms: 110, firstActionMs: 90, escalated: false, decision: parsed };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    goal: "Go to Gmail tab and drag volume",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    finalizeOnExit: false,
+    onOverlay: act => overlays.push(act),
+  });
+  assert.equal(res.status, "done");
+  assert.equal(overlays.length, 2);
+  assert.equal(overlays[0].op, "activate_tab");
+  assert.equal(overlays[0].index, 1);
+  assert.equal(overlays[1].op, "drag_screen");
+  assert.equal(overlays[1].x, 679);
+  assert.equal(overlays[1].x2, 712);
+});

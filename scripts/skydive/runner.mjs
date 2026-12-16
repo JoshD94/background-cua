@@ -103,6 +103,7 @@ export async function runSkydive({
   let visionFrames = 0;
   let actionsExecuted = 0;
   let firstActionMs = null;
+  let knownTabs = [];
   const trace = [];
   const history = [];
   const allSteerNotes = [];
@@ -110,7 +111,7 @@ export async function runSkydive({
 
   try {
     const earlySource = partialText || (!audioPath ? goal : null);
-    const earlyTarget = !binding && !url && !app ? extractEarlyTarget(earlySource) : null;
+    const earlyTarget = !liveMode && !binding && !url && !app ? extractEarlyTarget(earlySource) : null;
     const prewarmTask = brain.prewarm ? brain.prewarm().then(ms => { prewarmMs = ms; }).catch(() => {}) : Promise.resolve();
 
     let resolvedGoal = String(goal ?? "").trim();
@@ -190,20 +191,23 @@ export async function runSkydive({
         const isBraveFront = /\bbrave\b/i.test(String(frontmostApp ?? ""));
         if (isBraveFront && typeof cua.listTabs === "function") {
           const tabs = await cua.listTabs({ emit: false }).catch(() => []);
+          knownTabs = tabs;
           const activeTab = tabs.find(t => t.active) ?? tabs[0];
-          const tabSummary = tabs.slice(0, 12).map(t => `${t.id}${t.active ? "*" : ""} "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+          const tabSummary = tabs.slice(0, 40)
+            .map((t, i) => `#${i + 1}${t.active ? "*" : ""} id=${t.id} "${String(t.title ?? "").slice(0, 45)}" ${String(t.url ?? "").slice(0, 70)}`)
+            .join("\n");
           if (activeTab && typeof cua.useTab === "function") {
             const tabBinding = await cua.useTab(activeTab.id, { state: false }).catch(() => null);
             if (tabBinding) {
               binding = tabBinding;
               const dom = await binding.getAXState({ full: true, emit: false }).catch(() => "");
-              targetLabel = `Active Brave tab ${binding.id} "${activeTab.title ?? ""}" ${activeTab.url ?? ""}`;
-              stateText = `${dom}\n\nOpen tabs:\n${tabSummary}`;
+              targetLabel = `Active Brave tab #${tabs.indexOf(activeTab) + 1} (id=${binding.id}) "${activeTab.title ?? ""}" ${activeTab.url ?? ""}`;
+              stateText = `${dom.slice(0, 3200)}\n\nOpen tabs (${tabs.length} total):\n${tabSummary}`;
             } else {
-              stateText = tabSummary;
+              stateText = `Open tabs (${tabs.length} total):\n${tabSummary}`;
             }
           } else {
-            stateText = tabSummary;
+            stateText = `Open tabs (${tabs.length} total):\n${tabSummary}`;
           }
         } else if (frontmostApp && !screenImage) {
           const wantsInteract = /\b(click|press|tap|type|fill|select|check|scroll|open|close|search|button|field|input|menu)\b/i.test(resolvedGoal);
@@ -216,7 +220,10 @@ export async function runSkydive({
             }
           } else if (typeof cua.listTabs === "function") {
             const tabs = await cua.listTabs({ emit: false }).catch(() => []);
-            stateText = tabs.slice(0, 10).map(t => `${t.id} tab "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+            knownTabs = tabs;
+            stateText = tabs.slice(0, 40)
+              .map((t, i) => `#${i + 1}${t.active ? "*" : ""} id=${t.id} "${String(t.title ?? "").slice(0, 45)}" ${String(t.url ?? "").slice(0, 70)}`)
+              .join("\n");
           }
         }
       } else {
@@ -257,18 +264,34 @@ export async function runSkydive({
         hasImage: Boolean(image),
       });
 
-      const streamedOverlayKeys = new Set();
+      const enrichOverlayAction = act => {
+        if (act?.op === "activate_tab") {
+          let idx = Number.isInteger(act.index) ? act.index : null;
+          if (!idx && Number.isInteger(act.tabId) && knownTabs.length) {
+            const found = knownTabs.findIndex(t => t.id === act.tabId);
+            if (found >= 0) idx = found + 1;
+          }
+          if (!idx && act.query && knownTabs.length) {
+            const q = String(act.query).toLowerCase();
+            const found = knownTabs.findIndex(t => `${t.title ?? ""} ${t.url ?? ""}`.toLowerCase().includes(q));
+            if (found >= 0) idx = found + 1;
+          }
+          return idx ? { ...act, index: idx } : act;
+        }
+        return act;
+      };
+
+      const streamedCounts = new Map();
       const decisionRes = await brain.decide(prompt, {
         image,
         forceEscalate: stalledCount >= 2,
-        onAction(act, ms) {
+        onAction(rawAct, ms) {
           if (firstActionMs === null && ms) firstActionMs = ms;
-          if (!dryRun && isOverlayOp(act.op)) {
+          if (!dryRun && isOverlayOp(rawAct.op)) {
+            const act = enrichOverlayAction(rawAct);
             const key = JSON.stringify(act);
-            if (!streamedOverlayKeys.has(key)) {
-              streamedOverlayKeys.add(key);
-              try { onOverlay(act); } catch {}
-            }
+            streamedCounts.set(key, (streamedCounts.get(key) ?? 0) + 1);
+            try { onOverlay(act); } catch {}
           }
         },
       });
@@ -357,14 +380,17 @@ export async function runSkydive({
         }
 
         if (isOverlayOp(action.op)) {
-          const key = JSON.stringify(action);
-          if (!streamedOverlayKeys.has(key)) {
-            streamedOverlayKeys.add(key);
-            try { onOverlay(action); } catch {}
+          const enriched = enrichOverlayAction(action);
+          const key = JSON.stringify(enriched);
+          const already = streamedCounts.get(key) ?? 0;
+          if (already > 0) {
+            streamedCounts.set(key, already - 1);
+          } else {
+            try { onOverlay(enriched); } catch {}
           }
           actionsExecuted++;
-          stepActions.push({ ...action, ok: true, streamed: true });
-          history.push({ step, op: action.op, ok: true });
+          stepActions.push({ ...enriched, ok: true, streamed: true });
+          history.push({ step, op: enriched.op, ok: true });
           idx++;
           continue;
         }
@@ -395,6 +421,11 @@ export async function runSkydive({
       if (dryRun) {
         return finish("dry_run", `planned ${plannedActions.length} action(s) without executing`);
       }
+      if (liveMode && stepActions.length > 0 && stepActions.every(a => isOverlayOp(a.op) && a.ok !== false)) {
+        const lastBubble = [...stepActions].reverse().find(a => a.op === "bubble")?.text;
+        const summary = lastBubble || stepActions.map(a => a.op).join(", ");
+        return finish("done", summary);
+      }
     }
 
     return finish("max_steps", `reached maxSteps (${maxSteps}) without completion`);
@@ -420,10 +451,12 @@ export async function runSkydive({
           return { ok: true };
         }
         case "use_tab": {
-          binding = await cua.useTab(String(action.query || action.url), { state: false });
           if (liveMode) {
-            try { onOverlay({ op: "focus_app", app: "Brave Browser" }); } catch {}
+            const enriched = enrichOverlayAction({ op: "activate_tab", tabId: action.tabId ?? action.id, index: action.index, query: action.query || action.url });
+            try { onOverlay(enriched); } catch {}
+            return { ok: true };
           }
+          binding = await cua.useTab(action.tabId ?? action.id ?? String(action.query || action.url), { state: false });
           return { ok: true };
         }
         case "switch_app": {

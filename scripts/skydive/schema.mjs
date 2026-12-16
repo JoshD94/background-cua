@@ -25,22 +25,60 @@ const KNOWN_APPS = [
   [/\bcalendar\s+app\b/i, "Calendar"],
 ];
 
-export const OVERLAY_OPS = new Set(["draw", "bubble", "clear_overlay", "write_screen", "focus_app"]);
+export const OVERLAY_OPS = new Set([
+  "draw",
+  "bubble",
+  "clear_overlay",
+  "write_screen",
+  "focus_app",
+  "activate_tab",
+  "click_screen",
+  "drag_screen",
+  "press_key_screen",
+  "scroll_screen",
+  "open_url_front",
+]);
 
 export const SYSTEM_PROMPT = [
-  "You are Live Skydive, an ultra-fast macOS voice companion. Output ONLY compact NDJSON (one JSON object per line, no fences, no prose).",
-  'Ops: {"op":"focus_app","app":str} | {"op":"draw","shape":"circle"|"box"|"arrow"|"point","x":0..1000,"y":0..1000,"r":int,"w":int,"h":int,"x2":int,"y2":int,"label":str,"color":"coral"|"amber"|"cyan"|"green"} | {"op":"bubble","text":str,"x":int,"y":int} | {"op":"write_screen","text":str} | {"op":"clear_overlay"} | {"op":"click_el"|"fill_el"|"select_el"|"check_el"|"click_xy"|"type_text"|"press_key"|"scroll"|"open_url"|"use_tab"|"switch_app"|"login"|"annotate"|"wait"|"confirm"|"done",...}.',
+  "You are Live Skydive, a real-time macOS voice+vision computer-use assistant. Output ONLY compact NDJSON (one JSON object per line, no fences, no prose).",
+  'Screen/live ops (0..1000 top-left normalized coords):',
+  '{"op":"focus_app","app":str}',
+  '| {"op":"activate_tab","index":1..N,"query":str}',
+  '| {"op":"open_url","url":str}',
+  '| {"op":"click_screen","x":0..1000,"y":0..1000,"count":1|2,"button":"left"|"right"}',
+  '| {"op":"drag_screen","x":0..1000,"y":0..1000,"x2":0..1000,"y2":0..1000}',
+  '| {"op":"press_key_screen","key":str,"keys":[str,...]}',
+  '| {"op":"write_screen","text":str}',
+  '| {"op":"scroll_screen","direction":"up"|"down"|"left"|"right","amount":int,"x":int,"y":int}',
+  '| {"op":"draw","shape":"circle"|"box"|"arrow"|"point"|"path","x":int,"y":int,"r":int,"w":int,"h":int,"x2":int,"y2":int,"points":[[x,y],...],"label":str,"color":"coral"|"amber"|"cyan"|"green"}',
+  '| {"op":"bubble","text":str}',
+  '| {"op":"clear_overlay"}',
+  '| {"op":"click_el"|"fill_el"|"select_el"|"check_el"|"use_tab"|"switch_app"|"scroll"|"press_key"|"confirm"|"done",...}.',
   "Rules:",
-  "1. Act immediately with zero friction. NEVER ask confirm to open/switch/focus apps (use focus_app), open/switch tabs, scroll, click normal controls, fill fields, type, draw, or answer questions.",
+  "1. Act immediately with zero friction. NEVER ask confirm to open/switch apps, switch/open tabs, click UI controls, drag sliders/timelines, scroll, type, draw, or answer questions.",
   "2. ONLY emit confirm for truly irreversible high-stakes actions: paying/purchasing/checkout, permanently deleting data/accounts, or sending an email/message to someone.",
-  "3. Emit at most ONE concise bubble (1-2 short sentences) when answering or explaining; omit bubbles for simple actions like focusing an app.",
-  "4. Emit visual/screen ops FIRST (focus_app/draw/bubble/write_screen) on their own line so they execute instantly while streaming.",
-  "5. For background browser/app tasks, prefer element IDs (click_el/fill_el/select_el/check_el) and batch consecutive steps.",
-  '6. End with {"op":"done","summary":str,"c":0..1}.',
+  "3. When a live screen image is attached, use click_screen/drag_screen/press_key_screen directly on any visual button, tab, canvas, slider, timeline, or game element you see. For Brave tabs in Open tabs (#1..#N), use activate_tab with its 1-based index.",
+  "4. Emit at most ONE concise bubble (1-2 short sentences) without x/y so it docks cleanly at top-center. Omit bubbles when the action itself is visually obvious.",
+  "5. For multi-field DOM forms in background/tab mode, prefer click_el/fill_el/select_el/check_el batched in one turn.",
+  '6. Emit action lines FIRST (they execute live while streaming), then end with {"op":"done","summary":str,"c":0..1}.',
 ].join(" ");
 
 export function isOverlayOp(op) {
   return OVERLAY_OPS.has(String(op ?? ""));
+}
+
+export function normalizeOverlayAction(action) {
+  if (!action || typeof action !== "object") return action;
+  if (action.op === "drag_screen") {
+    const x = action.x ?? action.x1 ?? action.from?.x;
+    const y = action.y ?? action.y1 ?? action.from?.y;
+    const x2 = action.x2 ?? action.to?.x;
+    const y2 = action.y2 ?? action.to?.y;
+    if ([x, y, x2, y2].every(Number.isFinite)) {
+      return { ...action, x: Number(x), y: Number(y), x2: Number(x2), y2: Number(y2) };
+    }
+  }
+  return action;
 }
 
 export function parseNdjsonActionLine(line) {
@@ -49,7 +87,7 @@ export function parseNdjsonActionLine(line) {
   try {
     const parsed = JSON.parse(trimmed);
     if (!parsed || typeof parsed !== "object" || typeof parsed.op !== "string") return null;
-    return parsed;
+    return normalizeOverlayAction(parsed);
   } catch {
     return null;
   }
@@ -67,11 +105,11 @@ export function extractJsonDecision(raw) {
         const confidence = typeof parsed.c === "number"
           ? parsed.c
           : (typeof parsed.confidence === "number" ? parsed.confidence : 0.85);
-        return { actions: parsed.actions, c: Math.max(0, Math.min(1, confidence)) };
+        return { actions: parsed.actions.map(normalizeOverlayAction), c: Math.max(0, Math.min(1, confidence)) };
       }
       if (typeof parsed.op === "string") {
         const confidence = typeof parsed.c === "number" ? parsed.c : 0.88;
-        return { actions: [parsed], c: Math.max(0, Math.min(1, confidence)) };
+        return { actions: [normalizeOverlayAction(parsed)], c: Math.max(0, Math.min(1, confidence)) };
       }
     }
   } catch {}
@@ -98,10 +136,10 @@ export function extractJsonDecision(raw) {
       const c = typeof parsed.c === "number"
         ? parsed.c
         : (typeof parsed.confidence === "number" ? parsed.confidence : 0.85);
-      return { actions: parsed.actions, c: Math.max(0, Math.min(1, c)) };
+      return { actions: parsed.actions.map(normalizeOverlayAction), c: Math.max(0, Math.min(1, c)) };
     }
     if (typeof parsed.op === "string") {
-      return { actions: [parsed], c: typeof parsed.c === "number" ? Math.max(0, Math.min(1, parsed.c)) : 0.88 };
+      return { actions: [normalizeOverlayAction(parsed)], c: typeof parsed.c === "number" ? Math.max(0, Math.min(1, parsed.c)) : 0.88 };
     }
     return null;
   } catch {
@@ -180,7 +218,7 @@ export function formatObservationPrompt({
     const recent = history.slice(-4).map(h => `s${h.step}:${h.op}${h.el !== undefined ? `(${h.el})` : ""}=${h.ok ? "ok" : `err:${h.error}`}`);
     parts.push(`Recent: ${recent.join("; ")}`);
   }
-  const clipped = String(stateText ?? "").slice(0, 5000);
+  const clipped = String(stateText ?? "").slice(0, 5500);
   if (clipped) parts.push(`State:\n${clipped}`);
   return parts.join("\n");
 }
