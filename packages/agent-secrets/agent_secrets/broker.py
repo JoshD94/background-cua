@@ -58,7 +58,7 @@ class Broker:
         for u in login.get("uris") or []:
             host = _hostname(u.get("uri") or "")
             if host:
-                keys.add((uri_match.base_domain(host), user))
+                keys.add((host.lower(), user))
         return keys
 
     def _logins(self, refresh=False):

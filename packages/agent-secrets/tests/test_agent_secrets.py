@@ -352,6 +352,7 @@ class MultiVaultAndBraveTests(TempHome):
     def test_brave_saved_passwords_dedup_lazy_fill_and_phishing_guard(self):
         db = self._make_brave_db([
             ("https://example.com/login", "", "agent-test-user", b"plain-dup", 0),
+            ("https://sub.example.com/login", "", "agent-test-user", b"sub-secret", 0),
             ("https://braveonly.example.org/sign-in", "", "josh@example.org", b"brave-secret-123", 0),
             ("https://blocked.example.org/", "", "x", b"ignored", 1),
         ])
@@ -362,9 +363,9 @@ class MultiVaultAndBraveTests(TempHome):
             brave_login_data_path=db,
         )
         listed = b.list_credentials()
-        self.assertEqual(len(listed), 2)
-        brave_entry = next(x for x in listed if x["vault"] == "brave")
-        self.assertIn("braveonly.example.org", brave_entry["name"])
+        self.assertEqual(len(listed), 3)
+        brave_entry = next(x for x in listed if "braveonly.example.org" in x["name"])
+        self.assertEqual(brave_entry["vault"], "brave")
         self.assertNotIn("brave-secret-123", json.dumps(listed))
         ok = {"url": "https://braveonly.example.org/sign-in", "app_id": "com.brave.Browser", "element_kind": "secure"}
         self.assertEqual(b.resolve("password", ok, context={"engine": "test"}), "brave-secret-123")
