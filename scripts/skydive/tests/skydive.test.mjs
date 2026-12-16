@@ -296,3 +296,43 @@ test("focus_app streams immediately as an overlay op without confirmation", asyn
   assert.equal(overlays.length, 1);
   assert.deepEqual(overlays[0], { op: "focus_app", app: "Brave Browser" });
 });
+
+test("liveMode attaches to active Brave tab DOM and executes click_el directly", async () => {
+  const clicked = [];
+  const activeTab = {
+    kind: "tab",
+    id: 42,
+    url: "https://example.org",
+    title: "Example",
+    async getAXState() { return '0 button "Search"\n1 textbox "Query"'; },
+    async click(el) { clicked.push(el); },
+  };
+  const cua = {
+    async listTabs() { return [{ id: 42, active: true, title: "Example", url: "https://example.org" }]; },
+    async useTab(id) { return id === 42 ? activeTab : null; },
+    async finalize() { return "ok"; },
+  };
+  const engine = {
+    name: "mock-live",
+    async decide(prompt) {
+      assert.match(prompt, /0 button "Search"/);
+      return {
+        engine: "mock-live",
+        ms: 120,
+        firstActionMs: 100,
+        escalated: false,
+        decision: { actions: [{ op: "click_el", el: 0 }, { op: "done", summary: "Clicked Search" }], c: 0.96 },
+      };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    goal: "Click the search button",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    finalizeOnExit: false,
+  });
+  assert.equal(res.status, "done");
+  assert.deepEqual(clicked, [0]);
+});

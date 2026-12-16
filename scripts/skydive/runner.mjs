@@ -187,9 +187,37 @@ export async function runSkydive({
           : `app "${binding.name}"`;
       } else if (liveMode && (frontmostApp || screenImage)) {
         targetLabel = frontmostApp ? `Active screen (${frontmostApp})` : "Active macOS screen";
-        if (frontmostApp && !screenImage) {
+        const isBraveFront = /\bbrave\b/i.test(String(frontmostApp ?? ""));
+        if (isBraveFront && typeof cua.listTabs === "function") {
           const tabs = await cua.listTabs({ emit: false }).catch(() => []);
-          stateText = tabs.slice(0, 10).map(t => `${t.id} tab "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+          const activeTab = tabs.find(t => t.active) ?? tabs[0];
+          const tabSummary = tabs.slice(0, 12).map(t => `${t.id}${t.active ? "*" : ""} "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+          if (activeTab && typeof cua.useTab === "function") {
+            const tabBinding = await cua.useTab(activeTab.id, { state: false }).catch(() => null);
+            if (tabBinding) {
+              binding = tabBinding;
+              const dom = await binding.getAXState({ full: true, emit: false }).catch(() => "");
+              targetLabel = `Active Brave tab ${binding.id} "${activeTab.title ?? ""}" ${activeTab.url ?? ""}`;
+              stateText = `${dom}\n\nOpen tabs:\n${tabSummary}`;
+            } else {
+              stateText = tabSummary;
+            }
+          } else {
+            stateText = tabSummary;
+          }
+        } else if (frontmostApp && !screenImage) {
+          const wantsInteract = /\b(click|press|tap|type|fill|select|check|scroll|open|close|search|button|field|input|menu)\b/i.test(resolvedGoal);
+          if (wantsInteract && typeof cua.getApp === "function") {
+            const appBinding = await cua.getApp(frontmostApp, { initialState: false }).catch(() => null);
+            if (appBinding) {
+              binding = appBinding;
+              targetLabel = `Active app "${frontmostApp}"`;
+              stateText = await binding.getAXState({ full: true, emit: false }).catch(() => "");
+            }
+          } else if (typeof cua.listTabs === "function") {
+            const tabs = await cua.listTabs({ emit: false }).catch(() => []);
+            stateText = tabs.slice(0, 10).map(t => `${t.id} tab "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+          }
         }
       } else {
         const tabs = await cua.listTabs({ emit: false });
