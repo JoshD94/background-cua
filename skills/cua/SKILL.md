@@ -11,11 +11,7 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
 
 ## Default loop (Skydive-speed)
 
-1. **Native Mac apps & visual/canvas/multi-step UIs (default):** run the Mac-local Gemini 4 Live visual pilot directly:
-   `await cua.pilot("Notes", "Create a note titled Hello")` (or `app.pilot("goal")` / `tab.pilot("goal")`).
-   It captures 768 px frames directly from WindowServer/CDP (~24 ms), streams them over WebSocket (~400 ms/step),
-   drives SkyLight background clicks/right-clicks/drags/scrolls/hover/keys with zero focus steal, verifies the final
-   frame, and automatically stops (`status: "stuck"`) before send/post/pay/delete/password/2FA/CAPTCHA prompts.
+1. **Native Mac apps & visual/canvas/multi-step UIs (default):** run **Background Skydive** (`await cua.skydive("goal")` or CLI `skydive run "goal"` / `--audio cmd.mp3`) — TypeSafe-Jev-style component-grounded System-1 engine on your Personal Claude subscription (`claude-haiku` ~794 ms warm with automatic `claude-sonnet` escalation, `$0` API cost, hybrid DOM/AX + 768 px vision fallback, code-level safety gates, dry-run, `annotate`, zero focus steal) — or drop into the Gemini 4 Live visual pilot (`await cua.pilot("Notes", "Create a note titled Hello")` / `app.pilot("goal")` / `tab.pilot("goal")`, ~24 ms frames, ~400 ms/step).
 2. **Brave web pages (any group — inside or outside "ADE", zero focus steal):**
    - **Prefer reusing tabs Joshua already has open:** `var tab = await cua.useTab("https://…")` (or `cua.useTab("title")` / `cua.getTab(id)`). It works in-place in the background on tabs in `Main`/`Grad`/`Dev`/ungrouped without moving them into "ADE" or stealing focus, and `cua.finalize()` releases them **without closing them**.
    - **New pages he doesn't have open:** `var tab = await cua.open("https://…")` (or `cua.useTab(url)` which falls back to `open`) spawns a background tab in collapsed "ADE" and closes it on `cua.finalize()`.

@@ -8,13 +8,17 @@ case "$mode" in
     here="$(cd "$(dirname "$0")" && pwd)"
     share="$HOME/.local/share/cua"
     release="$share/releases/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$release"
-    rsync -a --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$release/"
+    mkdir -p "$release/cua" "$release/skydive"
+    rsync -a --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$release/cua/"
+    if [ -d "$here/../skydive" ]; then
+      rsync -a --exclude tests "$here/../skydive/" "$release/skydive/"
+    fi
     node_bin="$(command -v node || echo /opt/homebrew/bin/node)"
-    printf '#!/bin/sh\nexec "%s" "%s/cua-mcp.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-mcp"
-    printf '#!/bin/sh\nexec "%s" "%s/cua-report.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-report"
-    printf '#!/bin/sh\nexec "%s" "%s/ade-sweep.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-ade-sweep"
-    chmod 755 "$bin/cua-report" "$bin/cua-ade-sweep"
+    printf '#!/bin/sh\nexec "%s" "%s/cua/cua-mcp.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-mcp"
+    printf '#!/bin/sh\nexec "%s" "%s/cua/cua-report.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-report"
+    printf '#!/bin/sh\nexec "%s" "%s/cua/ade-sweep.mjs" "$@"\n' "$node_bin" "$release" > "$bin/cua-ade-sweep"
+    printf '#!/bin/sh\nexec "%s" "%s/skydive/cli.mjs" "$@"\n' "$node_bin" "$release" > "$bin/skydive"
+    chmod 755 "$bin/cua-report" "$bin/cua-ade-sweep" "$bin/skydive"
     running="$(ps -axww -o command)"
     for old in "$share"/releases/*; do
       [ "$old" = "$release" ] || grep -qF "$old/" <<<"$running" || rm -rf "$old"
@@ -25,9 +29,16 @@ case "$mode" in
     host="${2:-mac}"
     here="$(cd "$(dirname "$0")" && pwd)"
     report="$HOME/.local/share/cua/report"
-    mkdir -p "$report"
+    skydive_dir="$HOME/.local/share/cua/skydive"
+    mkdir -p "$report" "$skydive_dir" "$HOME/.local/share/cua/cua"
     cp "$here/cua-report.mjs" "$here/calllog.mjs" "$here/elements.mjs" "$here/util.mjs" "$here/remote-relay.mjs" "$report/"
+    rsync -a --exclude tests --exclude bench --exclude lint.mjs --exclude README.md "$here/" "$HOME/.local/share/cua/cua/"
+    if [ -d "$here/../skydive" ]; then
+      rsync -a --exclude tests "$here/../skydive/" "$skydive_dir/"
+    fi
     node_bin="$(command -v node)"
+    printf '#!/bin/sh\nexec "%s" "%s/cli.mjs" "$@"\n' "$node_bin" "$skydive_dir" > "$bin/skydive"
+    chmod 755 "$bin/skydive"
     cat > "$bin/cua-report" <<SH
 #!/bin/sh
 logs="\$HOME/.local/state/cua/logs"
@@ -41,8 +52,8 @@ SH
 #!/bin/sh
 client="\${CUA_CLIENT:-\$(hostname -s 2>/dev/null || echo yoga)}"
 case "\$client" in
-  *yoga*) client="yoga" ;;
-  *deli*) client="deli" ;;
+  *[Yy]oga*) client="yoga" ;;
+  *[Dd]eli*) client="deli" ;;
 esac
 thread_env=""
 case "\${T3CODE_THREAD_ID:-}" in

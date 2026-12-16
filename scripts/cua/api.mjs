@@ -7,6 +7,7 @@ import { createRecipes } from "./recipes.mjs";
 import { createTabs } from "./tab.mjs";
 import { diffStates } from "./tree-diff.mjs";
 import { imageSize, imagesOf, pick, sleep, textOf, waitBudget } from "./util.mjs";
+import { runSkydive } from "../skydive/runner.mjs";
 
 const BUNDLED_MODULES = fileURLToPath(new URL("./modules/", import.meta.url));
 const MODULE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -137,6 +138,11 @@ export function createCua({ rpc, output, documentation, budget = () => Infinity,
       ctx.showDocs();
       const binding = await pilotTarget(target, options);
       return binding.pilot(goal, options);
+    },
+    async skydive(goal, options = {}) {
+      ctx.showDocs();
+      const target = options.target ? await bindingFor(options.target) : null;
+      return runSkydive({ cua: api, goal, ...options, target, finalizeOnExit: options.finalizeOnExit ?? false });
     },
     async finalize(options = {}) {
       let done = "ok";

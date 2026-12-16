@@ -1,0 +1,403 @@
+import { sleep } from "../cua/util.mjs";
+import { createTieredEngine } from "./engines.mjs";
+import {
+  extractEarlyTarget,
+  formatObservationPrompt,
+  goalNeedsVision,
+  isDestructiveAction,
+  parseElementsFromState,
+} from "./schema.mjs";
+import { createSteerController, speakStatus, transcribeAudio } from "./voice.mjs";
+
+const ANNOTATE_SCRIPT = (spec) => {
+  const prev = document.getElementById("__skydive_overlay");
+  if (prev) prev.remove();
+  let rect = null;
+  if (Number.isInteger(spec.el)) {
+    const sel = "a[href],button,input,select,textarea,[contenteditable=''],[contenteditable='true'],[role=button],[role=link],[role=checkbox],[role=textbox]";
+    const el = [...document.querySelectorAll(sel)][spec.el];
+    if (el) rect = el.getBoundingClientRect();
+  }
+  if (!rect && Number.isFinite(spec.x) && Number.isFinite(spec.y)) {
+    const px = (spec.x / 1000) * window.innerWidth;
+    const py = (spec.y / 1000) * window.innerHeight;
+    rect = { left: px - 28, top: py - 18, width: 56, height: 36 };
+  }
+  if (!rect) return { ok: false, error: "target not found" };
+  const box = document.createElement("div");
+  box.id = "__skydive_overlay";
+  Object.assign(box.style, {
+    position: "fixed",
+    left: `${Math.max(2, rect.left - 4)}px`,
+    top: `${Math.max(2, rect.top - 4)}px`,
+    width: `${Math.max(16, rect.width + 8)}px`,
+    height: `${Math.max(16, rect.height + 8)}px`,
+    border: "3px solid #2563eb",
+    borderRadius: "8px",
+    background: "rgba(37,99,235,0.12)",
+    pointerEvents: "none",
+    zIndex: "2147483647",
+    boxSizing: "border-box",
+  });
+  if (spec.label) {
+    const tag = document.createElement("div");
+    tag.textContent = String(spec.label).slice(0, 60);
+    Object.assign(tag.style, {
+      position: "absolute",
+      left: "0",
+      top: "-26px",
+      padding: "2px 8px",
+      background: "#2563eb",
+      color: "#fff",
+      font: "600 12px/18px -apple-system,system-ui,sans-serif",
+      borderRadius: "6px",
+      whiteSpace: "nowrap",
+    });
+    box.appendChild(tag);
+  }
+  document.documentElement.appendChild(box);
+  setTimeout(() => { try { box.remove(); } catch {} }, 6000);
+  return { ok: true, rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) } };
+};
+
+export async function runSkydive({
+  cua,
+  goal,
+  audioPath = null,
+  partialText = null,
+  target = null,
+  url = null,
+  app = null,
+  engine = null,
+  primary = "claude-haiku",
+  escalate = "claude-sonnet",
+  confidenceFloor = 0.72,
+  vision = "auto",
+  maxSteps = 12,
+  maxMs = 45_000,
+  dryRun = false,
+  allowDestructive = false,
+  keepDeliverable = false,
+  finalizeOnExit = true,
+  speak = false,
+  sttProvider = "auto",
+  steerController = createSteerController(),
+  onStep = () => {},
+} = {}) {
+  if (!cua) throw new Error("runSkydive requires a cua API instance");
+  const startedAt = performance.now();
+  const ownEngine = !engine;
+  const brain = engine ?? createTieredEngine({ primary, escalate, confidenceFloor });
+  let binding = target;
+  let targetLabel = binding ? (binding.kind === "tab" ? `tab ${binding.id}` : `app ${binding.name}`) : "none";
+  let sttResult = null;
+  let prewarmMs = 0;
+  let escalatedCount = 0;
+  let visionFrames = 0;
+  let actionsExecuted = 0;
+  const trace = [];
+  const history = [];
+  const allSteerNotes = [];
+  const plannedActions = [];
+
+  try {
+    const earlySource = partialText || (!audioPath ? goal : null);
+    const earlyTarget = !binding && !url && !app ? extractEarlyTarget(earlySource) : null;
+    const prewarmTask = brain.prewarm ? brain.prewarm().then(ms => { prewarmMs = ms; }).catch(() => {}) : Promise.resolve();
+
+    let resolvedGoal = String(goal ?? "").trim();
+    if (audioPath) {
+      const [stt] = await Promise.all([
+        transcribeAudio(audioPath, { provider: sttProvider }),
+        prewarmTask,
+        (async () => {
+          if (!binding && earlyTarget) {
+            if (earlyTarget.kind === "url") {
+              binding = await cua.useTab(earlyTarget.value, { state: false });
+              targetLabel = `tab ${binding.id} (${earlyTarget.value})`;
+            } else if (earlyTarget.kind === "app") {
+              binding = await cua.getApp(earlyTarget.value, { initialState: false });
+              targetLabel = `app ${earlyTarget.value}`;
+            }
+          }
+        })().catch(() => {}),
+      ]);
+      sttResult = stt;
+      resolvedGoal = resolvedGoal ? `${resolvedGoal}\nVoice: ${stt.text}` : stt.text;
+    } else {
+      await prewarmTask;
+    }
+
+    if (!resolvedGoal) throw new Error("Skydive needs a non-empty goal or audio command");
+
+    if (!binding) {
+      const inferred = url ? { kind: "url", value: url } : (app ? { kind: "app", value: app } : extractEarlyTarget(resolvedGoal));
+      if (inferred?.kind === "url") {
+        binding = await cua.useTab(inferred.value, { state: false });
+        targetLabel = `tab ${binding.id} (${inferred.value})`;
+      } else if (inferred?.kind === "app") {
+        binding = await cua.getApp(inferred.value, { initialState: false });
+        targetLabel = `app ${inferred.value}`;
+      }
+    }
+
+    let previousStateSig = null;
+    let stalledCount = 0;
+
+    for (let step = 1; step <= maxSteps; step++) {
+      if (steerController.aborted) {
+        return finish("aborted", steerController.abortReason || "aborted");
+      }
+      if (performance.now() - startedAt >= maxMs) {
+        return finish("timeout", `timed out after ${Math.round(performance.now() - startedAt)} ms`);
+      }
+
+      const freshSteer = steerController.drainSteer();
+      if (freshSteer.length) {
+        allSteerNotes.push(...freshSteer);
+        if (steerController.aborted) return finish("aborted", steerController.abortReason || "aborted");
+      }
+
+      const pStart = performance.now();
+      let stateText = "";
+      if (binding) {
+        stateText = await binding.getAXState({ full: true, emit: false });
+        targetLabel = binding.kind === "tab"
+          ? `tab ${binding.id} "${binding.title ?? ""}" ${binding.url ?? ""}`
+          : `app "${binding.name}"`;
+      } else {
+        const tabs = await cua.listTabs({ emit: false });
+        stateText = tabs.slice(0, 20).map(t => `${t.id} tab "${t.title ?? ""}" ${t.url ?? ""}`).join("\n");
+        targetLabel = "desktop/browser overview";
+      }
+      const elements = parseElementsFromState(stateText);
+      const stateSig = stateText.slice(0, 1500);
+      if (previousStateSig !== null && stateSig === previousStateSig) stalledCount++;
+      else stalledCount = 0;
+      previousStateSig = stateSig;
+
+      const wantVision = vision === "always"
+        || (vision !== "never" && binding && (elements.length < 4 || stalledCount >= 1 || goalNeedsVision(resolvedGoal)));
+
+      let image = null;
+      if (wantVision && binding?.screenshot) {
+        const shot = await binding.screenshot({ maxEdge: 768, quality: 65, emit: false }).catch(() => null);
+        if (shot?.bytes) {
+          image = { base64: shot.bytes.toString("base64"), mimeType: shot.mimeType || "image/jpeg", width: shot.width, height: shot.height };
+          visionFrames++;
+        }
+      }
+      const perceptionMs = Math.round(performance.now() - pStart);
+
+      const prompt = formatObservationPrompt({
+        goal: resolvedGoal,
+        targetLabel,
+        stateText,
+        history,
+        steerNotes: allSteerNotes,
+        step,
+        hasImage: Boolean(image),
+      });
+
+      const decisionRes = await brain.decide(prompt, { image, forceEscalate: stalledCount >= 2 });
+      if (decisionRes.escalated) escalatedCount++;
+      const parsed = decisionRes.decision;
+      if (!parsed || !parsed.actions.length) {
+        trace.push({ step, perceptionMs, modelMs: decisionRes.ms, execMs: 0, engine: decisionRes.engine, ok: false, error: "invalid JSON decision" });
+        stalledCount++;
+        if (stalledCount >= 3) return finish("error", "decision engine returned unparseable output");
+        continue;
+      }
+
+      const execStart = performance.now();
+      const stepActions = [];
+      for (const action of parsed.actions) {
+        if (steerController.aborted) {
+          return finish("aborted", steerController.abortReason || "aborted");
+        }
+        if (action.op === "done") {
+          const summary = String(action.summary || action.reason || "done");
+          trace.push({ step, perceptionMs, modelMs: decisionRes.ms, execMs: Math.round(performance.now() - execStart), engine: decisionRes.engine, escalated: decisionRes.escalated, actions: [...stepActions, action], c: parsed.c, ok: true });
+          onStep(trace[trace.length - 1]);
+          if (speak) await speakStatus(summary).catch(() => {});
+          return finish("done", summary);
+        }
+
+        const danger = !allowDestructive ? isDestructiveAction(action, elements) : null;
+        if (danger) {
+          trace.push({ step, perceptionMs, modelMs: decisionRes.ms, execMs: Math.round(performance.now() - execStart), engine: decisionRes.engine, escalated: decisionRes.escalated, actions: [...stepActions, action], c: parsed.c, blocked: danger });
+          onStep(trace[trace.length - 1]);
+          if (speak) await speakStatus(`Paused for approval: ${danger}`).catch(() => {});
+          return finish("confirm_required", danger);
+        }
+
+        if (dryRun) {
+          plannedActions.push({ step, target: targetLabel, action, c: parsed.c });
+          stepActions.push({ ...action, dryRun: true });
+          continue;
+        }
+
+        const outcome = await executeAction(action);
+        actionsExecuted++;
+        stepActions.push({ ...action, ok: outcome.ok, ...(outcome.error ? { error: outcome.error } : {}) });
+        history.push({ step, op: action.op, el: action.el, ok: outcome.ok, error: outcome.error });
+        if (!outcome.ok) break;
+      }
+
+      const execMs = Math.round(performance.now() - execStart);
+      trace.push({
+        step,
+        perceptionMs,
+        modelMs: decisionRes.ms,
+        execMs,
+        engine: decisionRes.engine,
+        escalated: decisionRes.escalated,
+        vision: Boolean(image),
+        actions: stepActions,
+        c: parsed.c,
+        ok: stepActions.every(a => a.ok !== false),
+      });
+      onStep(trace[trace.length - 1]);
+
+      if (dryRun) {
+        return finish("dry_run", `planned ${plannedActions.length} action(s) without executing`);
+      }
+    }
+
+    return finish("max_steps", `reached maxSteps (${maxSteps}) without completion`);
+  } finally {
+    if (ownEngine) brain.close?.();
+    if (finalizeOnExit) {
+      const keep = keepDeliverable && binding?.kind === "tab"
+        ? [{ tabId: binding.id, status: "deliverable" }]
+        : [];
+      await cua.finalize({ keep }).catch(() => {});
+    }
+  }
+
+  async function executeAction(action) {
+    try {
+      switch (action.op) {
+        case "open_url": {
+          binding = await cua.open(String(action.url), { state: false });
+          return { ok: true };
+        }
+        case "use_tab": {
+          binding = await cua.useTab(String(action.query || action.url), { state: false });
+          return { ok: true };
+        }
+        case "switch_app": {
+          binding = await cua.getApp(String(action.app), { initialState: false });
+          return { ok: true };
+        }
+        case "click_el": {
+          if (!binding) return { ok: false, error: "no active target" };
+          await binding.click(action.el);
+          return { ok: true };
+        }
+        case "fill_el": {
+          if (!binding) return { ok: false, error: "no active target" };
+          if (binding.kind === "app") await binding.setValue(action.el, String(action.text ?? action.value ?? ""));
+          else await binding.fill(action.el, String(action.text ?? action.value ?? ""));
+          return { ok: true };
+        }
+        case "select_el": {
+          if (!binding || binding.kind !== "tab") return { ok: false, error: "select_el requires a tab" };
+          await binding.select(action.el, String(action.value ?? action.text ?? ""));
+          return { ok: true };
+        }
+        case "check_el": {
+          if (!binding || binding.kind !== "tab") return { ok: false, error: "check_el requires a tab" };
+          await binding.check(action.el, action.checked !== false);
+          return { ok: true };
+        }
+        case "click_xy": {
+          if (!binding) return { ok: false, error: "no active target" };
+          if (binding.kind === "app") {
+            await binding.click([Number(action.x), Number(action.y)], { normalized: true, button: action.button, count: action.count });
+          } else {
+            const vp = await binding.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight })).catch(() => ({ w: 1280, h: 800 }));
+            const px = Math.round((Number(action.x) / 1000) * (vp?.w || 1280));
+            const py = Math.round((Number(action.y) / 1000) * (vp?.h || 800));
+            await binding.clickAt([px, py], { button: action.button, count: action.count });
+          }
+          return { ok: true };
+        }
+        case "type_text": {
+          if (!binding) return { ok: false, error: "no active target" };
+          if (binding.kind === "app") await binding.typeText(String(action.text ?? ""));
+          else await binding.type(String(action.text ?? ""));
+          return { ok: true };
+        }
+        case "press_key": {
+          if (!binding) return { ok: false, error: "no active target" };
+          if (binding.kind === "app") await binding.pressKey(String(action.key ?? "Return"));
+          else await binding.press(String(action.key ?? "Enter"));
+          return { ok: true };
+        }
+        case "scroll": {
+          if (!binding) return { ok: false, error: "no active target" };
+          const dir = String(action.direction ?? "down").toLowerCase();
+          const pages = Number(action.pages ?? 1);
+          if (binding.kind === "app") {
+            await binding.scroll([500, 500], dir, { normalized: true, amount: Math.round(pages * 4) });
+          } else {
+            await binding.evaluate((d, p) => {
+              const dy = (d === "down" ? 1 : d === "up" ? -1 : 0) * window.innerHeight * 0.75 * p;
+              const dx = (d === "right" ? 1 : d === "left" ? -1 : 0) * window.innerWidth * 0.75 * p;
+              window.scrollBy(dx, dy);
+            }, dir, pages);
+          }
+          return { ok: true };
+        }
+        case "login": {
+          if (!binding || binding.kind !== "tab") return { ok: false, error: "login requires a tab" };
+          await binding.login(action.item ? { item: action.item } : {});
+          return { ok: true };
+        }
+        case "annotate": {
+          if (!binding || binding.kind !== "tab") return { ok: false, error: "annotate requires a tab" };
+          const res = await binding.evaluate(ANNOTATE_SCRIPT, { el: action.el, x: action.x, y: action.y, label: action.label ?? "" });
+          return res?.ok ? { ok: true } : { ok: false, error: res?.error ?? "annotate failed" };
+        }
+        case "wait": {
+          await sleep(Math.max(50, Math.min(Number(action.ms) || 300, 2000)));
+          return { ok: true };
+        }
+        default:
+          return { ok: false, error: `unknown op "${action.op}"` };
+      }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  }
+
+  function finish(status, summary) {
+    const totalMs = Math.round(performance.now() - startedAt);
+    const modelMsTotal = trace.reduce((s, t) => s + (t.modelMs || 0), 0);
+    const perceptionMsTotal = trace.reduce((s, t) => s + (t.perceptionMs || 0), 0);
+    const execMsTotal = trace.reduce((s, t) => s + (t.execMs || 0), 0);
+    return {
+      ok: status === "done" || status === "dry_run",
+      status,
+      summary,
+      engine: brain.name,
+      costUsd: 0,
+      totalMs,
+      sttMs: sttResult?.ms ?? 0,
+      sttText: sttResult?.text ?? null,
+      sttProvider: sttResult?.provider ?? null,
+      prewarmMs,
+      steps: trace.length,
+      actionsExecuted,
+      modelMsTotal,
+      avgModelMs: trace.length ? Math.round(modelMsTotal / trace.length) : 0,
+      perceptionMsTotal,
+      execMsTotal,
+      escalations: escalatedCount,
+      visionFrames,
+      plannedActions: dryRun ? plannedActions : undefined,
+      trace,
+    };
+  }
+}
