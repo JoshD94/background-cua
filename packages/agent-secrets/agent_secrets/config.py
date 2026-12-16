@@ -1,10 +1,15 @@
 import json
 import os
+import re
 import stat
+import tempfile
 
 DEFAULTS = {
     "server_url": None,
     "extra_ca_file": None,
+    "extra_vaults": [],
+    "brave_passwords": True,
+    "brave_login_data_path": None,
     "bw_path": None,
     "fill_backend": "tabs",
     "hands_socket": None,
@@ -19,6 +24,8 @@ DEFAULTS = {
     "list_show_usernames": False,
 }
 
+VAULT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
 
 def home():
     return os.path.expanduser(os.environ.get("AGENT_SECRETS_HOME", "~/.config/agent-secrets"))
@@ -32,8 +39,12 @@ def secrets_dir():
     return os.path.join(home(), "secrets")
 
 
-def bw_data_dir():
-    return os.path.join(home(), "bw")
+def bw_data_dir(name=None):
+    if not name:
+        return os.path.join(home(), "bw")
+    if not VAULT_NAME_RE.match(name):
+        raise ValueError("invalid vault name %r" % name)
+    return os.path.join(home(), "bw-" + name)
 
 
 def config_path():
@@ -59,3 +70,24 @@ def load():
             raise ValueError("unknown config keys in %s: %s" % (p, ", ".join(sorted(unknown))))
         cfg.update(user)
     return cfg
+
+
+def save_user(updates):
+    d = ensure_private_dir(home())
+    p = config_path()
+    current = {}
+    if os.path.exists(p):
+        with open(p) as f:
+            current = json.load(f)
+    current.update(updates)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".config-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(current, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, p)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise

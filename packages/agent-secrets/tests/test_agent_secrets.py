@@ -296,6 +296,82 @@ class StoreTests(TempHome):
         with self.assertRaises(ValueError):
             audit.record("x", password="nope")
 
+    def test_extra_vault_secret_names_and_brave_key(self):
+        store.put("bw-alora-client-id", "user.test")
+        store.put("bw-alora-client-secret", "sec-test")
+        store.put("bw-alora-master-password", "mp-test")
+        store.put("brave-safe-storage", "bss-test")
+        self.assertEqual(store.get("bw-alora-client-id"), "user.test")
+        self.assertEqual(store.get("brave-safe-storage"), "bss-test")
+        st = store.status(["alora"])
+        self.assertTrue(st["bw-alora-client-id"])
+        self.assertTrue(st["brave-safe-storage"])
+        with self.assertRaises(store.StoreError):
+            store.put("bw-../evil-master-password", "nope")
+
+
+class MultiVaultAndBraveTests(TempHome):
+    def _make_brave_db(self, rows):
+        import sqlite3
+        db = os.path.join(self.tmp.name, "Login Data")
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE logins (origin_url TEXT, action_url TEXT, username_value TEXT, "
+            "password_value BLOB, blacklisted_by_user INTEGER, times_used INTEGER, date_last_used INTEGER)"
+        )
+        for origin, action, user, pw, bl in rows:
+            conn.execute("INSERT INTO logins VALUES (?, ?, ?, ?, ?, 1, 100)", (origin, action, user, pw, bl))
+        conn.commit()
+        conn.close()
+        return db
+
+    def test_vault_pool_merges_configured_vaults_and_skips_unconfigured(self):
+        from agent_secrets.vault import VaultPool
+
+        class DummyNamedVault(FakeVault):
+            def __init__(self, name, items, is_configured=True):
+                super().__init__(items)
+                self.name = name
+                self._configured = is_configured
+
+            def configured(self):
+                return self._configured
+
+        primary = DummyNamedVault(None, [dict(login("PersonalSite", ["https://personal.example.com"]), _vault="personal")], True)
+        alora = DummyNamedVault("alora", [dict(login("AloraSite", ["https://board.alorawork.com"]), _vault="alora")], True)
+        unconfigured = DummyNamedVault("unused", [dict(login("ShouldNotAppear", ["https://nope.example.com"]), _vault="unused")], False)
+        pool = VaultPool(cfg=dict(config.DEFAULTS, brave_passwords=False), primary=primary, extras=[alora, unconfigured])
+        b = Broker(cfg=dict(config.DEFAULTS, brave_passwords=False), vault=pool, engine=FakeEngine())
+        listed = b.list_credentials()
+        names = [x["name"] for x in listed]
+        self.assertEqual(names, ["AloraSite", "PersonalSite"])
+        by_name = {x["name"]: x["vault"] for x in listed}
+        self.assertEqual(by_name["AloraSite"], "alora")
+        self.assertEqual(by_name["PersonalSite"], "personal")
+
+    def test_brave_saved_passwords_dedup_lazy_fill_and_phishing_guard(self):
+        db = self._make_brave_db([
+            ("https://example.com/login", "", "agent-test-user", b"plain-dup", 0),
+            ("https://braveonly.example.org/sign-in", "", "josh@example.org", b"brave-secret-123", 0),
+            ("https://blocked.example.org/", "", "x", b"ignored", 1),
+        ])
+        b = self.broker(
+            [login("Example", ["https://example.com"], username="agent-test-user")],
+            engine=FakeEngine(url="https://braveonly.example.org/sign-in"),
+            brave_passwords=True,
+            brave_login_data_path=db,
+        )
+        listed = b.list_credentials()
+        self.assertEqual(len(listed), 2)
+        brave_entry = next(x for x in listed if x["vault"] == "brave")
+        self.assertIn("braveonly.example.org", brave_entry["name"])
+        self.assertNotIn("brave-secret-123", json.dumps(listed))
+        ok = {"url": "https://braveonly.example.org/sign-in", "app_id": "com.brave.Browser", "element_kind": "secure"}
+        self.assertEqual(b.resolve("password", ok, context={"engine": "test"}), "brave-secret-123")
+        with self.assertRaises(Refused):
+            b.resolve("password", dict(ok, url="https://braveonly.example.org.evil.io/"))
+        self.assertNotIn("brave-secret-123", self.audit_text())
+
 
 if __name__ == "__main__":
     unittest.main()
