@@ -146,7 +146,7 @@ export async function runSkydive({
     if (!resolvedGoal) throw new Error("Skydive needs a non-empty goal or audio command");
 
     if (!binding) {
-      const inferred = url ? { kind: "url", value: url } : (app ? { kind: "app", value: app } : extractEarlyTarget(resolvedGoal));
+      const inferred = url ? { kind: "url", value: url } : (app ? { kind: "app", value: app } : (!liveMode ? extractEarlyTarget(resolvedGoal) : null));
       if (inferred?.kind === "url") {
         binding = await cua.useTab(inferred.value, { state: false });
         targetLabel = `tab ${binding.id} (${inferred.value})`;

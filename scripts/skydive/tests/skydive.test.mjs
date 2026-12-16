@@ -266,3 +266,33 @@ test("runSkydive liveMode streams overlay actions once without duplicating on co
   assert.equal(overlays[0].op, "draw");
   assert.equal(overlays[1].op, "bubble");
 });
+
+test("focus_app streams immediately as an overlay op without confirmation", async () => {
+  const overlays = [];
+  const cua = { async finalize() { return "ok"; }, async listTabs() { return []; } };
+  const engine = {
+    name: "mock-live",
+    async decide(_prompt, { onAction }) {
+      const act = { op: "focus_app", app: "Brave Browser" };
+      onAction?.(act, 210);
+      return {
+        engine: "mock-live",
+        ms: 250,
+        firstActionMs: 210,
+        escalated: false,
+        decision: { actions: [act, { op: "done", summary: "Switched to Brave" }], c: 0.99 },
+      };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    goal: "Go to my Brave browser",
+    engine,
+    liveMode: true,
+    finalizeOnExit: false,
+    onOverlay: act => overlays.push(act),
+  });
+  assert.equal(res.status, "done");
+  assert.equal(overlays.length, 1);
+  assert.deepEqual(overlays[0], { op: "focus_app", app: "Brave Browser" });
+});

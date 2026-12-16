@@ -20,9 +20,7 @@ struct OverlayItem {
     let x2: CGFloat
     let y2: CGFloat
     let text: String
-    let title: String
     let colorName: String
-    let hasAnchor: Bool
     let createdAt: TimeInterval
 }
 
@@ -36,104 +34,90 @@ final class SkydiveCanvasView: NSView {
     private func paletteColor(_ name: String) -> NSColor {
         switch name.lowercased() {
         case "amber", "yellow", "orange":
-            return NSColor(calibratedRed: 0.98, green: 0.65, blue: 0.16, alpha: 1.0)
+            return NSColor(calibratedRed: 0.98, green: 0.68, blue: 0.22, alpha: 1.0)
         case "cyan", "blue":
-            return NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+            return NSColor(calibratedRed: 0.32, green: 0.78, blue: 0.98, alpha: 1.0)
         case "green", "emerald":
-            return NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.55, alpha: 1.0)
+            return NSColor(calibratedRed: 0.24, green: 0.84, blue: 0.58, alpha: 1.0)
         default:
-            return NSColor(calibratedRed: 0.99, green: 0.36, blue: 0.36, alpha: 1.0)
+            return NSColor(calibratedRed: 0.98, green: 0.40, blue: 0.38, alpha: 1.0)
         }
     }
 
-    private func drawPillLabel(_ text: String, at origin: CGPoint, bg: NSColor) {
+    private func drawPillLabel(_ text: String, at origin: CGPoint, accent: NSColor) {
         guard !text.isEmpty else { return }
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: NSColor.white
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.96)
         ]
         let str = NSAttributedString(string: text, attributes: attrs)
         let sz = str.size()
-        let padX: CGFloat = 9
-        let padY: CGFloat = 4
+        let padX: CGFloat = 10
+        let padY: CGFloat = 5
         let rect = CGRect(
-            x: max(8, min(bounds.width - sz.width - padX * 2 - 8, origin.x)),
-            y: max(28, min(bounds.height - sz.height - padY * 2 - 8, origin.y)),
+            x: max(12, min(bounds.width - sz.width - padX * 2 - 12, origin.x)),
+            y: max(36, min(bounds.height - sz.height - padY * 2 - 12, origin.y)),
             width: sz.width + padX * 2,
             height: sz.height + padY * 2
         )
-        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        bg.withAlphaComponent(0.92).setFill()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        shadow.shadowBlurRadius = 10
+        shadow.shadowOffset = NSSize(width: 0, height: -2)
+        shadow.set()
+        let path = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
+        NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.14, alpha: 0.88).setFill()
         path.fill()
+        accent.withAlphaComponent(0.65).setStroke()
+        path.lineWidth = 1.2
+        path.stroke()
+        NSShadow().set()
         str.draw(at: CGPoint(x: rect.minX + padX, y: rect.minY + padY))
     }
 
-    private func drawBubble(_ item: OverlayItem, stackIndex: Int) {
-        let maxW: CGFloat = 340
-        let padX: CGFloat = 14
+    private func drawAnchoredBubble(_ item: OverlayItem) {
+        let maxW: CGFloat = 320
+        let padX: CGFloat = 16
         let padY: CGFloat = 11
-        let titleFont = NSFont.systemFont(ofSize: 12, weight: .bold)
-        let bodyFont = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: titleFont,
-            .foregroundColor: NSColor(calibratedRed: 0.56, green: 0.86, blue: 1.0, alpha: 1.0)
-        ]
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
         let bodyAttrs: [NSAttributedString.Key: Any] = [
-            .font: bodyFont,
-            .foregroundColor: NSColor.white
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+            .paragraphStyle: paragraph
         ]
         let bodyRect = (item.text as NSString).boundingRect(
-            with: NSSize(width: maxW - padX * 2, height: 240),
+            with: NSSize(width: maxW - padX * 2, height: 220),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: bodyAttrs
         )
-        let titleH: CGFloat = item.title.isEmpty ? 0 : 18
         let w = max(140, min(maxW, ceil(bodyRect.width) + padX * 2 + 4))
-        let h = ceil(bodyRect.height) + titleH + padY * 2 + 2
-
-        var ox: CGFloat
-        var oy: CGFloat
-        if item.hasAnchor {
-            ox = (item.x / 1000.0) * bounds.width + 14
-            oy = (item.y / 1000.0) * bounds.height - h / 2
-            if ox + w > bounds.width - 16 {
-                ox = (item.x / 1000.0) * bounds.width - w - 14
-            }
-        } else {
-            ox = bounds.width - w - 24
-            oy = 56 + CGFloat(stackIndex) * (h + 12)
+        let h = ceil(bodyRect.height) + padY * 2 + 2
+        var ox = (item.x / 1000.0) * bounds.width + 18
+        var oy = (item.y / 1000.0) * bounds.height - h / 2
+        if ox + w > bounds.width - 18 {
+            ox = (item.x / 1000.0) * bounds.width - w - 18
         }
-        ox = max(14, min(bounds.width - w - 14, ox))
-        oy = max(36, min(bounds.height - h - 76, oy))
+        ox = max(18, min(bounds.width - w - 18, ox))
+        oy = max(56, min(bounds.height - h - 40, oy))
 
         let rect = CGRect(x: ox, y: oy, width: w, height: h)
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-        shadow.shadowBlurRadius = 16
-        shadow.shadowOffset = NSSize(width: 0, height: -4)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.34)
+        shadow.shadowBlurRadius = 22
+        shadow.shadowOffset = NSSize(width: 0, height: -6)
         shadow.set()
 
-        let bgPath = NSBezierPath(roundedRect: rect, xRadius: 14, yRadius: 14)
-        NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.90).setFill()
+        let bgPath = NSBezierPath(roundedRect: rect, xRadius: 16, yRadius: 16)
+        NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.15, alpha: 0.88).setFill()
         bgPath.fill()
-
-        NSColor(calibratedRed: 0.36, green: 0.78, blue: 1.0, alpha: 0.55).setStroke()
-        bgPath.lineWidth = 1.5
+        NSColor.white.withAlphaComponent(0.15).setStroke()
+        bgPath.lineWidth = 1.0
         bgPath.stroke()
+        NSShadow().set()
 
-        let resetShadow = NSShadow()
-        resetShadow.set()
-
-        var textY = rect.minY + padY
-        if !item.title.isEmpty {
-            (item.title as NSString).draw(
-                in: CGRect(x: rect.minX + padX, y: textY, width: w - padX * 2, height: 18),
-                withAttributes: titleAttrs
-            )
-            textY += titleH
-        }
         (item.text as NSString).draw(
-            in: CGRect(x: rect.minX + padX, y: textY, width: w - padX * 2, height: ceil(bodyRect.height) + 4),
+            in: CGRect(x: rect.minX + padX, y: rect.minY + padY, width: w - padX * 2, height: ceil(bodyRect.height) + 4),
             withAttributes: bodyAttrs
         )
     }
@@ -142,52 +126,58 @@ final class SkydiveCanvasView: NSView {
         NSColor.clear.setFill()
         dirtyRect.fill()
 
-        var bubbleStack = 0
         for item in items {
             if item.kind == "bubble" {
-                drawBubble(item, stackIndex: bubbleStack)
-                if !item.hasAnchor { bubbleStack += 1 }
+                drawAnchoredBubble(item)
                 continue
             }
             let color = paletteColor(item.colorName)
             let px = (item.x / 1000.0) * bounds.width
             let py = (item.y / 1000.0) * bounds.height
 
+            let glow = NSShadow()
+            glow.shadowColor = color.withAlphaComponent(0.42)
+            glow.shadowBlurRadius = 10
+            glow.shadowOffset = .zero
+            glow.set()
+
             if item.shape == "circle" {
-                let rad = max(18, (item.r > 0 ? item.r : 36) * (bounds.width / 1000.0))
+                let rad = max(18, (item.r > 0 ? item.r : 34) * (bounds.width / 1000.0))
                 let rect = CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)
                 let path = NSBezierPath(ovalIn: rect)
-                color.withAlphaComponent(0.14).setFill()
+                color.withAlphaComponent(0.10).setFill()
                 path.fill()
                 color.setStroke()
-                path.lineWidth = 3.5
+                path.lineWidth = 2.8
                 path.stroke()
-                drawPillLabel(item.text, at: CGPoint(x: rect.minX, y: rect.minY - 28), bg: color)
+                NSShadow().set()
+                drawPillLabel(item.text, at: CGPoint(x: rect.minX, y: rect.minY - 30), accent: color)
             } else if item.shape == "box" || item.shape == "highlight" {
                 let bw = max(32, (item.w > 0 ? item.w : 110) * (bounds.width / 1000.0))
                 let bh = max(24, (item.h > 0 ? item.h : 44) * (bounds.height / 1000.0))
                 let rect = CGRect(x: px - bw / 2, y: py - bh / 2, width: bw, height: bh)
-                let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
-                color.withAlphaComponent(0.14).setFill()
+                let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
+                color.withAlphaComponent(0.10).setFill()
                 path.fill()
                 color.setStroke()
-                path.lineWidth = 3.2
+                path.lineWidth = 2.6
                 path.stroke()
-                drawPillLabel(item.text, at: CGPoint(x: rect.minX, y: rect.minY - 28), bg: color)
+                NSShadow().set()
+                drawPillLabel(item.text, at: CGPoint(x: rect.minX, y: rect.minY - 30), accent: color)
             } else if item.shape == "arrow" {
                 let p2x = (item.x2 / 1000.0) * bounds.width
                 let p2y = (item.y2 / 1000.0) * bounds.height
                 let line = NSBezierPath()
                 line.move(to: CGPoint(x: px, y: py))
                 line.line(to: CGPoint(x: p2x, y: p2y))
-                line.lineWidth = 3.6
+                line.lineWidth = 2.8
                 line.lineCapStyle = .round
                 color.setStroke()
                 line.stroke()
 
                 let angle = atan2(p2y - py, p2x - px)
-                let headLen: CGFloat = 15
-                let spread: CGFloat = 0.45
+                let headLen: CGFloat = 13
+                let spread: CGFloat = 0.44
                 let head = NSBezierPath()
                 head.move(to: CGPoint(x: p2x, y: p2y))
                 head.line(to: CGPoint(x: p2x - headLen * cos(angle - spread), y: p2y - headLen * sin(angle - spread)))
@@ -195,15 +185,17 @@ final class SkydiveCanvasView: NSView {
                 head.close()
                 color.setFill()
                 head.fill()
-                drawPillLabel(item.text, at: CGPoint(x: px - 20, y: py - 28), bg: color)
+                NSShadow().set()
+                drawPillLabel(item.text, at: CGPoint(x: px - 16, y: py - 30), accent: color)
             } else {
-                let outer = NSBezierPath(ovalIn: CGRect(x: px - 14, y: py - 14, width: 28, height: 28))
-                color.withAlphaComponent(0.24).setFill()
+                let outer = NSBezierPath(ovalIn: CGRect(x: px - 12, y: py - 12, width: 24, height: 24))
+                color.withAlphaComponent(0.20).setFill()
                 outer.fill()
-                let inner = NSBezierPath(ovalIn: CGRect(x: px - 6, y: py - 6, width: 12, height: 12))
+                let inner = NSBezierPath(ovalIn: CGRect(x: px - 5, y: py - 5, width: 10, height: 10))
                 color.setFill()
                 inner.fill()
-                drawPillLabel(item.text, at: CGPoint(x: px + 14, y: py - 14), bg: color)
+                NSShadow().set()
+                drawPillLabel(item.text, at: CGPoint(x: px + 14, y: py - 14), accent: color)
             }
         }
     }
@@ -243,14 +235,43 @@ final class SkydiveOverlayController {
         self.canvas = view
     }
 
-    func applyAction(_ action: [String: Any]) {
+    func showAnchoredBubble(text: String, x: CGFloat, y: CGFloat) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let op = (action["op"] as? String) ?? ""
-            if op == "clear_overlay" {
-                self.clear()
-                return
-            }
+            self.ensureWindow()
+            self.items.removeAll { $0.kind == "bubble" }
+            self.items.append(OverlayItem(
+                kind: "bubble",
+                shape: "bubble",
+                x: x,
+                y: y,
+                w: 0,
+                h: 0,
+                r: 0,
+                x2: 0,
+                y2: 0,
+                text: text,
+                colorName: "cyan",
+                createdAt: ProcessInfo.processInfo.systemUptime
+            ))
+            self.canvas?.items = self.items
+            self.panel?.orderFrontRegardless()
+            self.schedulePrune()
+        }
+    }
+
+    func clearBubblesOnly() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.items.removeAll { $0.kind == "bubble" }
+            self.canvas?.items = self.items
+            if self.items.isEmpty { self.panel?.orderOut(nil) }
+        }
+    }
+
+    func applyDrawAction(_ action: [String: Any]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.ensureWindow()
             let now = ProcessInfo.processInfo.systemUptime
             let num: (String, CGFloat) -> CGFloat = { key, fallback in
@@ -258,49 +279,23 @@ final class SkydiveOverlayController {
                 if let i = action[key] as? Int { return CGFloat(i) }
                 return fallback
             }
-            if op == "bubble" {
-                let text = (action["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return }
-                let hasAnchor = action["x"] != nil && action["y"] != nil
-                let item = OverlayItem(
-                    kind: "bubble",
-                    shape: "bubble",
-                    x: num("x", 0),
-                    y: num("y", 0),
-                    w: 0,
-                    h: 0,
-                    r: 0,
-                    x2: 0,
-                    y2: 0,
-                    text: text,
-                    title: (action["title"] as? String) ?? "Skydive",
-                    colorName: "cyan",
-                    hasAnchor: hasAnchor,
-                    createdAt: now
-                )
-                self.items.append(item)
-                if self.items.count > 12 { self.items.removeFirst(self.items.count - 12) }
-            } else if op == "draw" {
-                let shape = (action["shape"] as? String) ?? "circle"
-                let item = OverlayItem(
-                    kind: "draw",
-                    shape: shape,
-                    x: num("x", 500),
-                    y: num("y", 500),
-                    w: num("w", 110),
-                    h: num("h", 44),
-                    r: num("r", 38),
-                    x2: num("x2", num("x", 500) + 80),
-                    y2: num("y2", num("y", 500) + 40),
-                    text: (action["label"] as? String) ?? "",
-                    title: "",
-                    colorName: (action["color"] as? String) ?? "coral",
-                    hasAnchor: true,
-                    createdAt: now
-                )
-                self.items.append(item)
-                if self.items.count > 12 { self.items.removeFirst(self.items.count - 12) }
-            }
+            self.items.removeAll { $0.kind == "draw" && now - $0.createdAt > 4.0 }
+            let shape = (action["shape"] as? String) ?? "circle"
+            self.items.append(OverlayItem(
+                kind: "draw",
+                shape: shape,
+                x: num("x", 500),
+                y: num("y", 500),
+                w: num("w", 110),
+                h: num("h", 44),
+                r: num("r", 34),
+                x2: num("x2", num("x", 500) + 80),
+                y2: num("y2", num("y", 500) + 40),
+                text: (action["label"] as? String) ?? "",
+                colorName: (action["color"] as? String) ?? "coral",
+                createdAt: now
+            ))
+            if self.items.count > 6 { self.items.removeFirst(self.items.count - 6) }
             self.canvas?.items = self.items
             self.panel?.orderFrontRegardless()
             self.schedulePrune()
@@ -320,10 +315,13 @@ final class SkydiveOverlayController {
 
     private func schedulePrune() {
         pruneTimer?.invalidate()
-        pruneTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        pruneTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            let kept = self.items.filter { now - $0.createdAt < 22.0 }
+            let kept = self.items.filter { item in
+                let ttl: TimeInterval = item.kind == "bubble" ? 8.0 : 14.0
+                return now - item.createdAt < ttl
+            }
             if kept.count != self.items.count {
                 self.items = kept
                 self.canvas?.items = kept
@@ -345,75 +343,69 @@ final class OrbView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
         dirtyRect.fill()
-        let inset: CGFloat = 5
-        let circleRect = bounds.insetBy(dx: inset, dy: inset)
-        let shadow = NSShadow()
+        let rect = bounds.insetBy(dx: 5, dy: 5)
         let glowColor: NSColor
-        let topColor: NSColor
-        let bottomColor: NSColor
+        let centerColor: NSColor
+        let edgeColor: NSColor
         if mode == "acting" {
-            glowColor = NSColor(calibratedRed: 0.25, green: 0.90, blue: 0.65, alpha: 0.70)
-            topColor = NSColor(calibratedRed: 0.72, green: 1.0, blue: 0.90, alpha: 0.98)
-            bottomColor = NSColor(calibratedRed: 0.14, green: 0.76, blue: 0.56, alpha: 0.98)
+            glowColor = NSColor(calibratedRed: 0.34, green: 0.86, blue: 0.74, alpha: 0.48)
+            centerColor = NSColor(calibratedRed: 0.90, green: 0.99, blue: 0.96, alpha: 0.98)
+            edgeColor = NSColor(calibratedRed: 0.34, green: 0.78, blue: 0.68, alpha: 0.96)
+        } else if mode == "confirm" {
+            glowColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.28, alpha: 0.48)
+            centerColor = NSColor(calibratedRed: 1.0, green: 0.95, blue: 0.84, alpha: 0.98)
+            edgeColor = NSColor(calibratedRed: 0.94, green: 0.62, blue: 0.20, alpha: 0.96)
         } else {
-            glowColor = NSColor(calibratedRed: 0.36, green: 0.80, blue: 1.0, alpha: 0.72)
-            topColor = NSColor(calibratedRed: 0.86, green: 0.96, blue: 1.0, alpha: 0.98)
-            bottomColor = NSColor(calibratedRed: 0.30, green: 0.72, blue: 0.92, alpha: 0.98)
+            glowColor = NSColor(calibratedRed: 0.64, green: 0.84, blue: 0.94, alpha: 0.46)
+            centerColor = NSColor(calibratedRed: 0.95, green: 0.98, blue: 1.0, alpha: 0.98)
+            edgeColor = NSColor(calibratedRed: 0.56, green: 0.76, blue: 0.84, alpha: 0.96)
         }
+
+        let shadow = NSShadow()
         shadow.shadowColor = glowColor
-        shadow.shadowBlurRadius = 10
+        shadow.shadowBlurRadius = 9
         shadow.shadowOffset = .zero
         shadow.set()
-        let path = NSBezierPath(ovalIn: circleRect)
-        if let grad = NSGradient(starting: topColor, ending: bottomColor) {
-            grad.draw(in: path, angle: -90)
+
+        let path = NSBezierPath(ovalIn: rect)
+        if let grad = NSGradient(starting: centerColor, ending: edgeColor) {
+            grad.draw(in: path, relativeCenterPosition: NSPoint(x: -0.22, y: 0.28))
         } else {
-            bottomColor.setFill()
+            edgeColor.setFill()
             path.fill()
         }
+        NSShadow().set()
         NSColor.white.withAlphaComponent(0.55).setStroke()
-        path.lineWidth = 1.2
+        path.lineWidth = 0.8
         path.stroke()
     }
 }
 
-final class SkydiveHud {
+final class SkydiveStageHud {
     private var panel: NonActivatingPanel?
     private var orbView: OrbView?
-    private var pillContainer: NSVisualEffectView?
+    private var cardView: NSVisualEffectView?
     private var label: NSTextField?
     private var hideWork: DispatchWorkItem?
+    private var cardClearWork: DispatchWorkItem?
 
-    func show(_ text: String, mode: String = "listening", showOrb: Bool = true, autoHideAfter: TimeInterval? = nil) {
+    func showOrbOnly(mode: String = "listening") {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.hideWork?.cancel()
+            self.cardClearWork?.cancel()
             self.ensurePanel()
-            guard let panel = self.panel, let label = self.label,
-                  let pill = self.pillContainer, let orb = self.orbView else { return }
-            orb.mode = mode
-            orb.isHidden = !showOrb
-            label.stringValue = text
-            let maxWidth: CGFloat = 620
-            let size = label.sizeThatFits(NSSize(width: maxWidth - 32, height: 80))
-            let pillW = max(140, min(maxWidth, ceil(size.width) + 32))
-            let pillH = max(32, ceil(size.height) + 14)
-            let orbSize: CGFloat = showOrb ? 42 : 0
-            let gap: CGFloat = showOrb ? 6 : 0
-            let totalW = max(pillW, orbSize + 16)
-            let totalH = orbSize + gap + pillH
-            if let screen = NSScreen.main ?? NSScreen.screens.first {
-                let frame = screen.visibleFrame
-                let originX = frame.midX - totalW / 2
-                let originY = frame.maxY - totalH - 10
-                panel.setFrame(NSRect(x: originX, y: originY, width: totalW, height: totalH), display: true)
-            }
-            if showOrb {
-                orb.frame = NSRect(x: (totalW - orbSize) / 2, y: pillH + gap, width: orbSize, height: orbSize)
-            }
-            pill.frame = NSRect(x: (totalW - pillW) / 2, y: 0, width: pillW, height: pillH)
-            label.frame = NSRect(x: 16, y: 7, width: pillW - 32, height: pillH - 14)
-            panel.orderFrontRegardless()
+            self.layout(text: "", mode: mode, showOrb: true, isAnswer: false)
+        }
+    }
+
+    func showCaption(_ text: String, mode: String = "listening", showOrb: Bool = true, autoHideAfter: TimeInterval? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hideWork?.cancel()
+            self.cardClearWork?.cancel()
+            self.ensurePanel()
+            self.layout(text: text, mode: mode, showOrb: showOrb, isAnswer: false)
             if let delay = autoHideAfter {
                 let work = DispatchWorkItem { [weak self] in self?.hide() }
                 self.hideWork = work
@@ -422,17 +414,98 @@ final class SkydiveHud {
         }
     }
 
+    func showAnswer(_ text: String, mode: String = "listening", keepOrb: Bool = true, fadeCardAfter: TimeInterval = 7.0) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hideWork?.cancel()
+            self.cardClearWork?.cancel()
+            self.ensurePanel()
+            self.layout(text: text, mode: mode, showOrb: keepOrb, isAnswer: true)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if keepOrb {
+                    self.layout(text: "", mode: "listening", showOrb: true, isAnswer: false)
+                } else {
+                    self.hide()
+                }
+            }
+            self.cardClearWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + fadeCardAfter, execute: work)
+        }
+    }
+
     func hide() {
         DispatchQueue.main.async { [weak self] in
             self?.hideWork?.cancel()
+            self?.cardClearWork?.cancel()
             self?.panel?.orderOut(nil)
         }
+    }
+
+    private func layout(text: String, mode: String, showOrb: Bool, isAnswer: Bool) {
+        guard let panel = self.panel, let orb = self.orbView,
+              let card = self.cardView, let label = self.label else { return }
+        orb.mode = mode
+        orb.isHidden = !showOrb
+
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCard = !clean.isEmpty
+        card.isHidden = !hasCard
+
+        let orbSize: CGFloat = showOrb ? 38 : 0
+        let gap: CGFloat = (showOrb && hasCard) ? 7 : 0
+        var cardW: CGFloat = 0
+        var cardH: CGFloat = 0
+
+        if hasCard {
+            let maxW: CGFloat = isAnswer ? 440 : 520
+            let padX: CGFloat = isAnswer ? 18 : 16
+            let padY: CGFloat = isAnswer ? 13 : 9
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = isAnswer ? .left : .center
+            paragraph.lineSpacing = isAnswer ? 3.0 : 1.5
+            let font = isAnswer
+                ? NSFont.systemFont(ofSize: 14, weight: .regular)
+                : NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+                .paragraphStyle: paragraph
+            ]
+            label.attributedStringValue = NSAttributedString(string: clean, attributes: attrs)
+            label.maximumNumberOfLines = isAnswer ? 6 : 2
+            let measured = (clean as NSString).boundingRect(
+                with: NSSize(width: maxW - padX * 2, height: 180),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            cardW = max(isAnswer ? 160 : 96, min(maxW, ceil(measured.width) + padX * 2 + 4))
+            cardH = max(32, ceil(measured.height) + padY * 2 + 2)
+            card.layer?.cornerRadius = isAnswer ? 16 : min(17, cardH / 2)
+            label.frame = NSRect(x: padX, y: padY, width: cardW - padX * 2, height: cardH - padY * 2)
+        }
+
+        let totalW = max(cardW, orbSize) + 24
+        let totalH = orbSize + gap + cardH + 16
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let frame = screen.visibleFrame
+            let ox = round(frame.midX - totalW / 2)
+            let oy = round(frame.maxY - totalH - 6)
+            panel.setFrame(NSRect(x: ox, y: oy, width: totalW, height: totalH), display: true)
+        }
+        if showOrb {
+            orb.frame = NSRect(x: round((totalW - orbSize) / 2), y: cardH + gap + 8, width: orbSize, height: orbSize)
+        }
+        if hasCard {
+            card.frame = NSRect(x: round((totalW - cardW) / 2), y: 8, width: cardW, height: cardH)
+        }
+        panel.orderFrontRegardless()
     }
 
     private func ensurePanel() {
         if panel != nil { return }
         let newPanel = NonActivatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 260, height: 84),
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 84),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -440,31 +513,38 @@ final class SkydiveHud {
         newPanel.level = .floating
         newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
-        newPanel.hasShadow = false
+        newPanel.hasShadow = true
         newPanel.ignoresMouseEvents = true
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 84))
-        let orb = OrbView(frame: NSRect(x: 109, y: 40, width: 42, height: 42))
-        let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 260, height: 34))
-        container.material = .hudWindow
-        container.blendingMode = .behindWindow
-        container.state = .active
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 15
-        container.layer?.masksToBounds = true
-        let field = NSTextField(labelWithString: "")
-        field.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        field.textColor = .labelColor
-        field.lineBreakMode = .byTruncatingMiddle
-        field.maximumNumberOfLines = 2
-        field.alignment = .center
-        container.addSubview(field)
+        newPanel.appearance = NSAppearance(named: .darkAqua)
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 84))
+        let orb = OrbView(frame: NSRect(x: 101, y: 40, width: 38, height: 38))
+        let card = NSVisualEffectView(frame: NSRect(x: 12, y: 8, width: 216, height: 34))
+        card.material = .hudWindow
+        card.blendingMode = .behindWindow
+        card.state = .active
+        card.appearance = NSAppearance(named: .darkAqua)
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 16
+        card.layer?.masksToBounds = true
+        card.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.12, alpha: 0.72).cgColor
+        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        card.layer?.borderWidth = 1.0
+
+        let field = NSTextField(wrappingLabelWithString: "")
+        field.isEditable = false
+        field.isSelectable = false
+        field.drawsBackground = false
+        field.isBezeled = false
+        field.lineBreakMode = .byWordWrapping
+        card.addSubview(field)
         root.addSubview(orb)
-        root.addSubview(container)
+        root.addSubview(card)
         newPanel.contentView = root
         self.panel = newPanel
         self.orbView = orb
-        self.pillContainer = container
+        self.cardView = card
         self.label = field
     }
 }
@@ -517,7 +597,7 @@ struct LiveClauseTracker {
         let tail = stripDispatchedPrefix(from: committed)
         dispatchedWords.removeAll()
         let words = tail.split(whereSeparator: { $0.isWhitespace })
-        guard words.count >= 2 || tail.count >= 5 else { return nil }
+        guard words.count >= 1 && tail.count >= 3 else { return nil }
         return tail
     }
 
@@ -527,6 +607,197 @@ struct LiveClauseTracker {
 }
 
 enum ScreenTools {
+    static let appAliases: [String: String] = [
+        "brave": "Brave Browser",
+        "brave browser": "Brave Browser",
+        "browser": "Brave Browser",
+        "safari": "Safari",
+        "chrome": "Google Chrome",
+        "google chrome": "Google Chrome",
+        "arc": "Arc",
+        "slack": "Slack",
+        "whatsapp": "WhatsApp",
+        "messages": "Messages",
+        "imessage": "Messages",
+        "mail": "Mail",
+        "notes": "Notes",
+        "finder": "Finder",
+        "calendar": "Calendar",
+        "music": "Music",
+        "apple music": "Music",
+        "spotify": "Spotify",
+        "terminal": "Terminal",
+        "cursor": "Cursor",
+        "vs code": "Visual Studio Code",
+        "vscode": "Visual Studio Code",
+        "xcode": "Xcode",
+        "calculator": "Calculator",
+        "settings": "System Settings",
+        "system settings": "System Settings",
+        "zoom": "zoom.us",
+        "figma": "Figma",
+        "notion": "Notion",
+        "discord": "Discord",
+        "t3": "T3 Code",
+        "t3 code": "T3 Code",
+        "chatgpt": "ChatGPT",
+        "claude": "Claude"
+    ]
+
+    static func resolveAppURL(_ rawName: String) -> URL? {
+        let cleaned = rawName.lowercased()
+            .replacingOccurrences(of: "my ", with: "")
+            .replacingOccurrences(of: "the ", with: "")
+            .replacingOccurrences(of: " app", with: "")
+            .replacingOccurrences(of: " tab", with: "")
+            .replacingOccurrences(of: " window", with: "")
+            .replacingOccurrences(of: " please", with: "")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !cleaned.isEmpty else { return nil }
+        let targetName = appAliases[cleaned] ?? cleaned
+        let dirs = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
+        ]
+        let fm = FileManager.default
+        let targetLower = targetName.lowercased()
+        for dir in dirs {
+            let direct = (dir as NSString).appendingPathComponent("\(targetName).app")
+            if fm.fileExists(atPath: direct) {
+                return URL(fileURLWithPath: direct)
+            }
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for entry in entries where entry.hasSuffix(".app") {
+                let stem = String(entry.dropLast(4)).lowercased()
+                if stem == targetLower || stem.hasPrefix(targetLower) {
+                    return URL(fileURLWithPath: (dir as NSString).appendingPathComponent(entry))
+                }
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func focusApp(_ rawName: String) -> String? {
+        guard let url = resolveAppURL(rawName) else { return nil }
+        let appName = url.deletingPathExtension().lastPathComponent
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+        return appName
+    }
+
+    static func extractAppSwitchTarget(_ clause: String) -> String? {
+        let low = clause.lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let stripped = low
+            .replacingOccurrences(of: "^(hey|ok|okay|all right|alright|yeah|yes|um|uh|just|please|can you|could you|now)[,.!?]?\\s+", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "^(can you|could you|just|please)[,.!?]?\\s+", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "[,.!?]?\\s+(please|now)$", with: "", options: .regularExpression)
+        let prefixes = [
+            "go to my ", "go to the ", "go to ",
+            "switch to my ", "switch to the ", "switch to ",
+            "move the screen to ", "move screen to ", "move to my ", "move to ",
+            "open my ", "open the ", "open ",
+            "show my ", "show the ", "show ",
+            "bring up my ", "bring up the ", "bring up ",
+            "focus my ", "focus "
+        ]
+        for prefix in prefixes where stripped.hasPrefix(prefix) {
+            let rest = String(stripped.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            if rest.contains(" and ") || rest.contains(" then ") { return nil }
+            let words = rest.split(whereSeparator: { $0.isWhitespace })
+            if words.count >= 1 && words.count <= 3 {
+                return rest
+            }
+        }
+        return nil
+    }
+
+    static func postKeyCombo(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
+            down.flags = flags
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(10_000)
+        if let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+            up.flags = flags
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func scrollScreen(lines: Int32) {
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func tryFastLocalCommand(_ clause: String) -> String? {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        if let appQuery = extractAppSwitchTarget(clause), let opened = focusApp(appQuery) {
+            return "Switched to \(opened)"
+        }
+        if low == "scroll down" || low == "scroll down a bit" || low == "page down" {
+            scrollScreen(lines: -12)
+            return "Scrolled down"
+        }
+        if low == "scroll up" || low == "scroll up a bit" || low == "page up" {
+            scrollScreen(lines: 12)
+            return "Scrolled up"
+        }
+        if low == "make that full screen" || low == "full screen" || low == "enter full screen" || low == "exit full screen" {
+            postKeyCombo(3, flags: [.maskControl, .maskCommand])
+            return "Full screen"
+        }
+        if low == "new tab" || low == "open a new tab" {
+            postKeyCombo(17, flags: [.maskCommand])
+            return "New tab"
+        }
+        if low == "close tab" || low == "close this tab" {
+            postKeyCombo(13, flags: [.maskCommand])
+            return "Closed tab"
+        }
+        if low == "next tab" {
+            postKeyCombo(48, flags: [.maskControl])
+            return "Next tab"
+        }
+        if low == "previous tab" {
+            postKeyCombo(48, flags: [.maskControl, .maskShift])
+            return "Previous tab"
+        }
+        if low == "go back" {
+            postKeyCombo(33, flags: [.maskCommand])
+            return "Back"
+        }
+        if low == "go forward" {
+            postKeyCombo(30, flags: [.maskCommand])
+            return "Forward"
+        }
+        if low == "refresh" || low == "reload" || low == "reload page" {
+            postKeyCombo(15, flags: [.maskCommand])
+            return "Refreshed"
+        }
+        if low == "play music" || low == "play some music" || low == "resume music" {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", "tell application \"Music\" to play"]
+            try? p.run()
+            return "Playing Music"
+        }
+        if low == "pause music" || low == "pause it" || low == "pause the music" {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", "tell application \"Music\" to pause"]
+            try? p.run()
+            return "Paused Music"
+        }
+        return nil
+    }
+
     static func captureScreenJpegBase64(maxEdge: CGFloat = 768) -> [String: Any]? {
         let tmpPath = "/tmp/skydive-live-\(UUID().uuidString).jpg"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
@@ -568,7 +839,7 @@ enum ScreenTools {
             image.draw(in: NSRect(x: 0, y: 0, width: dstW, height: dstH))
         }
         NSGraphicsContext.restoreGraphicsState()
-        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.62]) else {
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.60]) else {
             return nil
         }
         return [
@@ -577,68 +848,6 @@ enum ScreenTools {
             "width": dstW,
             "height": dstH
         ]
-    }
-
-    static func postKeyCombo(_ keyCode: CGKeyCode, flags: CGEventFlags) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
-            down.flags = flags
-            down.post(tap: .cghidEventTap)
-        }
-        usleep(12_000)
-        if let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
-            up.flags = flags
-            up.post(tap: .cghidEventTap)
-        }
-    }
-
-    static func scrollScreen(lines: Int32) {
-        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
-            ev.post(tap: .cghidEventTap)
-        }
-    }
-
-    static func tryFastLocalCommand(_ clause: String) -> String? {
-        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        if low == "scroll down" || low == "scroll down a bit" || low == "page down" {
-            scrollScreen(lines: -10)
-            return "Scrolled down"
-        }
-        if low == "scroll up" || low == "scroll up a bit" || low == "page up" {
-            scrollScreen(lines: 10)
-            return "Scrolled up"
-        }
-        if low == "make that full screen" || low == "full screen" || low == "enter full screen" || low == "exit full screen" {
-            postKeyCombo(3, flags: [.maskControl, .maskCommand])
-            return "Toggled full screen"
-        }
-        if low == "new tab" || low == "open a new tab" {
-            postKeyCombo(17, flags: [.maskCommand])
-            return "Opened new tab"
-        }
-        if low == "go back" {
-            postKeyCombo(33, flags: [.maskCommand])
-            return "Went back"
-        }
-        if low == "go forward" {
-            postKeyCombo(30, flags: [.maskCommand])
-            return "Went forward"
-        }
-        if low == "play music" || low == "play some music" || low == "resume music" {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "tell application \"Music\" to play"]
-            try? p.run()
-            return "Playing music"
-        }
-        if low == "pause music" || low == "pause it" || low == "pause the music" {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "tell application \"Music\" to pause"]
-            try? p.run()
-            return "Paused music"
-        }
-        return nil
     }
 
     static func typeOnScreen(_ text: String) {
@@ -660,6 +869,108 @@ enum ScreenTools {
             offset = end
             usleep(4_000)
         }
+    }
+
+    static func renderUiPreview(to outPath: String) -> Bool {
+        let size = NSSize(width: 960, height: 420)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width),
+            pixelsHigh: Int(size.height),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return false }
+        NSGraphicsContext.current = ctx
+        let bg = NSGradient(
+            starting: NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.34, alpha: 1.0),
+            ending: NSColor(calibratedRed: 0.06, green: 0.10, blue: 0.18, alpha: 1.0)
+        )
+        bg?.draw(in: NSRect(origin: .zero, size: size), angle: -90)
+
+        let orb = OrbView(frame: NSRect(x: 461, y: 364, width: 38, height: 38))
+        orb.mode = "listening"
+        ctx.saveGraphicsState()
+        NSAffineTransform(transform: {
+            let t = AffineTransform(translationByX: orb.frame.minX, byY: orb.frame.minY)
+            return t
+        }()).concat()
+        orb.draw(orb.bounds)
+        ctx.restoreGraphicsState()
+
+        let cardRect = NSRect(x: 270, y: 290, width: 420, height: 64)
+        let cardShadow = NSShadow()
+        cardShadow.shadowColor = NSColor.black.withAlphaComponent(0.36)
+        cardShadow.shadowBlurRadius = 22
+        cardShadow.shadowOffset = NSSize(width: 0, height: -6)
+        cardShadow.set()
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 16, yRadius: 16)
+        NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.84).setFill()
+        cardPath.fill()
+        NSColor.white.withAlphaComponent(0.15).setStroke()
+        cardPath.lineWidth = 1.0
+        cardPath.stroke()
+        NSShadow().set()
+
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 3
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 14, weight: .regular),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+            .paragraphStyle: para
+        ]
+        ("Press Control + Command + Q to lock your Mac right away. I also circled the settings button below." as NSString)
+            .draw(in: cardRect.insetBy(dx: 18, dy: 12), withAttributes: attrs)
+
+        let canvas = SkydiveCanvasView(frame: NSRect(origin: .zero, size: size))
+        canvas.items = [
+            OverlayItem(
+                kind: "draw",
+                shape: "circle",
+                x: 280,
+                y: 660,
+                w: 0,
+                h: 0,
+                r: 36,
+                x2: 0,
+                y2: 0,
+                text: "Settings",
+                colorName: "coral",
+                createdAt: 0
+            ),
+            OverlayItem(
+                kind: "draw",
+                shape: "arrow",
+                x: 420,
+                y: 720,
+                w: 0,
+                h: 0,
+                r: 0,
+                x2: 325,
+                y2: 675,
+                text: "Click here",
+                colorName: "amber",
+                createdAt: 0
+            )
+        ]
+        ctx.saveGraphicsState()
+        let cg = ctx.cgContext
+        cg.translateBy(x: 0, y: size.height)
+        cg.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        canvas.draw(canvas.bounds)
+        NSGraphicsContext.current = ctx
+        ctx.restoreGraphicsState()
+
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+        return (try? png.write(to: URL(fileURLWithPath: outPath))) != nil
     }
 }
 
@@ -773,7 +1084,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.45&min_speech_duration_ms=120&language_code=en"
+            + "&vad_silence_threshold_secs=0.35&min_speech_duration_ms=100&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
             return
@@ -826,7 +1137,7 @@ final class ContinuousElevenLabsStreamer {
             self.sendQueue.async { [weak self] in
                 guard let self, self.active else { return }
                 self.pcmBuffer.append(data)
-                if self.sessionReady && self.pcmBuffer.count >= 3200 {
+                if self.sessionReady && self.pcmBuffer.count >= 2560 {
                     let chunk = self.pcmBuffer
                     self.pcmBuffer.removeAll(keepingCapacity: true)
                     self.sendChunk(chunk)
@@ -862,7 +1173,7 @@ final class ContinuousElevenLabsStreamer {
             case .failure(let err):
                 guard self.active, self.task === wsTask else { return }
                 self.sessionReady = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     guard let self, self.active else { return }
                     self.openSocket()
                 }
@@ -908,7 +1219,7 @@ final class ContinuousElevenLabsStreamer {
 final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
-    private let hud = SkydiveHud()
+    private let stage = SkydiveStageHud()
     private let overlay = SkydiveOverlayController()
     private let daemon = DaemonClient()
     private var streamer: ContinuousElevenLabsStreamer?
@@ -950,7 +1261,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             streamer = ContinuousElevenLabsStreamer(apiKey: key)
         } else {
             log("missing ElevenLabs API key")
-            hud.show("Skydive: missing ElevenLabs API key", autoHideAfter: 5)
+            stage.showCaption("Missing ElevenLabs API key", showOrb: false, autoHideAfter: 4)
         }
         setupHotkeys()
         checkAndRequestPermissions(prompt: true)
@@ -1012,13 +1323,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
         let menu = NSMenu()
-        menu.addItem(withTitle: "Tap Right Option (⌥) or Click SD to Toggle Live", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Tap Right Option (⌥) or Click SD to Toggle", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Double-tap Esc to Stop & Clear", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         let toggle = NSMenuItem(title: "Toggle Live Skydive", action: #selector(toggleLive), keyEquivalent: "")
         toggle.target = self
         menu.addItem(toggle)
-        let clear = NSMenuItem(title: "Clear Screen Drawings", action: #selector(clearDrawings), keyEquivalent: "")
+        let clear = NSMenuItem(title: "Clear Drawings", action: #selector(clearDrawings), keyEquivalent: "")
         clear.target = self
         menu.addItem(clear)
         let perms = NSMenuItem(title: "Request Permissions", action: #selector(requestPermsMenu), keyEquivalent: "")
@@ -1042,7 +1353,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
             if let menu = statusMenu {
-                statusItem?.popUpMenu(menu)
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
             }
         } else {
             toggleLive()
@@ -1099,6 +1410,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func clearDrawings() {
         overlay.clear()
+        if isLive { stage.showOrbOnly(mode: "listening") }
     }
 
     @objc private func requestPermsMenu() {
@@ -1108,37 +1420,38 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func checkStatus() {
         daemon.send(["op": "status"]) { [weak self] res in
             guard let res else {
-                self?.hud.show("Skydive daemon offline", autoHideAfter: 3)
+                self?.stage.showCaption("Skydive daemon offline", showOrb: false, autoHideAfter: 3)
                 return
             }
             let eng = res["engine"] as? String ?? "ready"
             let runs = res["runs"] as? Int ?? 0
-            self?.hud.show("Skydive ready · \(eng) · \(runs) runs", mode: "listening", showOrb: false, autoHideAfter: 3)
+            self?.stage.showCaption("Ready · \(eng) · \(runs) runs", showOrb: false, autoHideAfter: 2.5)
         }
     }
 
     @objc private func quitApp() {
         streamer?.stop()
         overlay.clear()
+        stage.hide()
         NSApp.terminate(nil)
     }
 
     private func startLive() {
         guard let streamer else {
-            hud.show("Skydive: missing ElevenLabs key", autoHideAfter: 3)
+            stage.showCaption("Missing ElevenLabs API key", showOrb: false, autoHideAfter: 3)
             return
         }
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         if micStatus == .denied || micStatus == .restricted {
             log("startLive blocked: mic denied")
-            hud.show("Skydive needs Microphone permission in System Settings", autoHideAfter: 5)
+            stage.showCaption("Enable Microphone for Skydive in System Settings", showOrb: false, autoHideAfter: 4)
             return
         }
         if micStatus == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     if granted { self?.startLive() }
-                    else { self?.hud.show("Skydive: Microphone permission denied", autoHideAfter: 4) }
+                    else { self?.stage.showCaption("Microphone permission denied", showOrb: false, autoHideAfter: 3) }
                 }
             }
             return
@@ -1149,11 +1462,12 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         clauseTracker.reset()
         refreshBadge()
         log("live session started")
-        hud.show("● Live Skydive — speak anytime (tap ⌥ or click SD to stop)")
+        stage.showOrbOnly(mode: "listening")
         streamer.start(
             onPartial: { [weak self] partial in
                 guard let self, self.isLive else { return }
-                self.hud.show("● \(partial)")
+                self.overlay.clearBubblesOnly()
+                self.stage.showCaption(partial, mode: "listening", showOrb: true)
                 if partial.count >= 8 && partial != self.lastPrewarmed {
                     self.lastPrewarmed = partial
                     self.daemon.send(["op": "prewarm_target", "text": partial]) { _ in }
@@ -1172,7 +1486,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             },
             onError: { [weak self] msg in
                 self?.log("streamer error: \(msg)")
-                self?.hud.show("Skydive audio: \(msg)", autoHideAfter: 3.5)
+                self?.stage.showCaption("Audio error: \(msg)", showOrb: true, autoHideAfter: 3)
             }
         )
     }
@@ -1184,27 +1498,27 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         streamer?.stop()
         clauseTracker.reset()
         overlay.clear()
+        stage.hide()
         refreshBadge()
         log("live session stopped (\(reason))")
-        hud.show("Skydive off", mode: "listening", showOrb: false, autoHideAfter: 1.5)
         daemon.send(["op": "live_end", "reason": reason]) { _ in }
     }
 
     private func looksVisualOrScreenFocused(_ clause: String) -> Bool {
         let low = clause.lowercased()
         let hints = [
-            "circle", "draw", "arrow", "box", "point", "highlight", "bubble",
-            "screen", "this", "here", "what", "explain", "tell me", "read",
-            "summarize", "where", "help", "look", "show me", "color", "chart"
+            "circle", "draw", "arrow", "highlight", "point to", "what's on my screen",
+            "what is on my screen", "what is this", "look at", "explain this",
+            "read this", "summarize this", "what color", "chart", "diagram", "where is"
         ]
         return hints.contains { low.contains($0) }
     }
 
     private func dispatchLiveClause(_ clause: String) {
-        let low = clause.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if low == "clear" || low == "clear screen" || low == "clear drawings" || low == "clear overlay" {
             overlay.clear()
-            hud.show("Cleared drawings", mode: "listening", showOrb: true)
+            stage.showOrbOnly(mode: "listening")
             return
         }
         if low == "stop" || low == "stop skydive" || low == "stop listening" || low == "turn off" {
@@ -1218,21 +1532,22 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         if let localSummary = ScreenTools.tryFastLocalCommand(clause) {
             log("local fast-path: \(localSummary)")
-            hud.show("⚡ \(localSummary)", mode: "acting", showOrb: true)
+            stage.showAnswer(localSummary, mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
             return
         }
         if isActing {
-            hud.show("↪ \(clause)", mode: "acting", showOrb: true)
+            stage.showCaption(clause, mode: "acting", showOrb: true)
             daemon.send(["op": "steer", "text": clause]) { _ in }
             return
         }
 
         isActing = true
         refreshBadge()
-        hud.show(clause, mode: "acting", showOrb: true)
+        stage.showCaption(clause, mode: "acting", showOrb: true)
 
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
         let wantSnap = looksVisualOrScreenFocused(clause)
+        var showedAnswer = false
 
         turnQueue.async { [weak self] in
             guard let self, self.isLive else { return }
@@ -1252,23 +1567,32 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     if kind == "overlay", let action = ev["action"] as? [String: Any] {
                         let op = action["op"] as? String ?? ""
                         self.log("overlay action: \(op)")
-                        if op == "write_screen", let txt = action["text"] as? String {
+                        if op == "focus_app", let appName = action["app"] as? String {
+                            if let opened = ScreenTools.focusApp(appName) {
+                                self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
+                                showedAnswer = true
+                            }
+                        } else if op == "write_screen", let txt = action["text"] as? String {
                             ScreenTools.typeOnScreen(txt)
-                            self.hud.show("✍️ Wrote on screen")
-                        } else {
-                            self.overlay.applyAction(action)
-                            if op == "draw" {
-                                let lbl = (action["label"] as? String) ?? (action["shape"] as? String ?? "shape")
-                                self.hud.show("◯ Drew \(lbl)")
-                            } else if op == "bubble" {
-                                self.hud.show("💬 Answered on screen")
+                            showedAnswer = true
+                        } else if op == "clear_overlay" {
+                            self.overlay.clear()
+                            self.stage.showOrbOnly(mode: "listening")
+                        } else if op == "draw" {
+                            self.overlay.applyDrawAction(action)
+                        } else if op == "bubble" {
+                            let txt = (action["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !txt.isEmpty else { return }
+                            showedAnswer = true
+                            if let ax = (action["x"] as? Double).map({ CGFloat($0) }) ?? (action["x"] as? Int).map({ CGFloat($0) }),
+                               let ay = (action["y"] as? Double).map({ CGFloat($0) }) ?? (action["y"] as? Int).map({ CGFloat($0) }) {
+                                self.stage.showOrbOnly(mode: "listening")
+                                self.overlay.showAnchoredBubble(text: txt, x: ax, y: ay)
+                            } else {
+                                self.overlay.clearBubblesOnly()
+                                self.stage.showAnswer(txt, mode: "listening", keepOrb: true, fadeCardAfter: 7.5)
                             }
                         }
-                    } else if kind == "step",
-                              let step = ev["step"] as? [String: Any],
-                              let actions = step["actions"] as? [[String: Any]] {
-                        let ops = actions.compactMap { $0["op"] as? String }.joined(separator: ", ")
-                        if !ops.isEmpty { self.hud.show("⚡ \(ops)") }
                     }
                 },
                 completion: { [weak self] res in
@@ -1277,27 +1601,29 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     self.refreshBadge()
                     guard self.isLive else { return }
                     guard let res else {
-                        self.hud.show("● Daemon did not answer (still listening)")
+                        self.stage.showAnswer("Daemon did not answer", mode: "confirm", keepOrb: true, fadeCardAfter: 3.0)
                         return
                     }
                     let status = res["status"] as? String ?? "done"
-                    let summary = res["summary"] as? String ?? status
-                    let firstMs = res["firstActionMs"] as? Int ?? res["totalMs"] as? Int ?? 0
-                    let sec = String(format: "%.2fs", Double(firstMs) / 1000.0)
+                    let summary = (res["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     if status == "confirm_required" {
-                        self.overlay.applyAction([
-                            "op": "bubble",
-                            "title": "Confirm first",
-                            "text": summary
-                        ])
-                        self.hud.show("⚠️ \(summary)")
-                    } else {
-                        self.hud.show("● Live · ✓ \(summary) (\(sec))")
+                        self.overlay.clearBubblesOnly()
+                        self.stage.showAnswer("Confirm? \(summary)", mode: "confirm", keepOrb: true, fadeCardAfter: 6.0)
+                    } else if !showedAnswer && !summary.isEmpty && summary != "done" {
+                        self.stage.showAnswer(summary, mode: "listening", keepOrb: true, fadeCardAfter: 4.0)
+                    } else if !showedAnswer {
+                        self.stage.showOrbOnly(mode: "listening")
                     }
                 }
             )
         }
     }
+}
+
+if let idx = CommandLine.arguments.firstIndex(of: "--render-preview"), idx + 1 < CommandLine.arguments.count {
+    let outPath = CommandLine.arguments[idx + 1]
+    let ok = ScreenTools.renderUiPreview(to: outPath)
+    exit(ok ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--self-test") {
@@ -1309,11 +1635,15 @@ if CommandLine.arguments.contains("--self-test") {
     let c1 = tracker.consumePartial("Circle the submit button. Now open")
     let c2 = tracker.consumeCommit("Circle the submit button. Now open Calculator.")
     let trackerOk = (c1 == "Circle the submit button.") && (c2 == "Now open Calculator.")
-    guard hasKey, targetFmt != nil, trackerOk else {
-        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), c1=\(String(describing: c1)), c2=\(String(describing: c2)))\n", stderr)
+    let braveMatch = ScreenTools.extractAppSwitchTarget("All right. Can you go to my Brave tab, please?")
+    let braveMove = ScreenTools.extractAppSwitchTarget("Just move the screen to Brave.")
+    let braveURL = braveMatch.flatMap { ScreenTools.resolveAppURL($0) }
+    let appRouteOk = (braveMatch == "brave tab") && (braveMove == "brave") && (braveURL != nil)
+    guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
+        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), braveMatch=\(String(describing: braveMatch)), braveMove=\(String(describing: braveMove)), braveURL=\(String(describing: braveURL)))\n", stderr)
         exit(1)
     }
-    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok)")
+    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok)")
     exit(0)
 }
 
