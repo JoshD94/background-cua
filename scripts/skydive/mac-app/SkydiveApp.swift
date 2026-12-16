@@ -679,41 +679,80 @@ enum ScreenTools {
         return nil
     }
 
+    static func findDockItem(named appName: String) -> AXUIElement? {
+        guard let dock = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" }) else {
+            return nil
+        }
+        let dockEl = AXUIElementCreateApplication(dock.processIdentifier)
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(dockEl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return nil
+        }
+        let needle = appName.lowercased()
+        var prefixMatch: AXUIElement?
+        for child in children {
+            var subRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXChildrenAttribute as CFString, &subRef) == .success,
+                  let items = subRef as? [AXUIElement] else { continue }
+            for item in items {
+                var titleRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(item, kAXTitleAttribute as CFString, &titleRef) == .success,
+                      let title = titleRef as? String else { continue }
+                let low = title.lowercased()
+                if low == needle { return item }
+                if prefixMatch == nil && (low.hasPrefix(needle) || needle.hasPrefix(low)) {
+                    prefixMatch = item
+                }
+            }
+        }
+        return prefixMatch
+    }
+
+    @discardableResult
+    static func pressDockItem(named appName: String) -> Bool {
+        guard let item = findDockItem(named: appName) else { return false }
+        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+    }
+
+    static func openUrlInFront(_ urlStr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", "/Applications/Brave Browser.app", urlStr]
+        try? proc.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            _ = pressDockItem(named: "Brave Browser")
+        }
+    }
+
     @discardableResult
     static func focusApp(_ rawName: String, onDone: ((String, String) -> Void)? = nil) -> String? {
         guard let url = resolveAppURL(rawName) else { return nil }
         let appName = url.deletingPathExtension().lastPathComponent
         let bundleId = Bundle(url: url)?.bundleIdentifier
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-a", url.path]
-        try? proc.run()
-
         DispatchQueue.main.async {
-            let matching = NSWorkspace.shared.runningApplications.first { app in
-                if let bid = bundleId, app.bundleIdentifier == bid { return true }
-                return app.bundleURL?.standardizedFileURL == url.standardizedFileURL
-                    || (app.localizedName?.lowercased() == appName.lowercased())
-            }
-            if let running = matching {
-                running.unhide()
-                running.activate(options: [.activateAllWindows])
-                let axApp = AXUIElementCreateApplication(running.processIdentifier)
-                AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                var winsRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
-                   let wins = winsRef as? [AXUIElement], let firstWin = wins.first {
-                    AXUIElementSetAttributeValue(firstWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                    AXUIElementPerformAction(firstWin, kAXRaiseAction as CFString)
+            let pressedDock = pressDockItem(named: appName)
+            if !pressedDock {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-a", url.path]
+                try? proc.run()
+                let matching = NSWorkspace.shared.runningApplications.first { app in
+                    if let bid = bundleId, app.bundleIdentifier == bid { return true }
+                    return app.bundleURL?.standardizedFileURL == url.standardizedFileURL
+                        || (app.localizedName?.lowercased() == appName.lowercased())
                 }
-            } else {
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+                if let running = matching {
+                    running.unhide()
+                    running.activate(options: [.activateAllWindows])
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                    _ = pressDockItem(named: appName)
+                }
             }
             if let onDone {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
                     onDone(appName, front)
                 }
@@ -773,6 +812,18 @@ enum ScreenTools {
         let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if let appQuery = extractAppSwitchTarget(clause), let opened = focusApp(appQuery) {
             return "Switched to \(opened)"
+        }
+        if low == "swipe left" || low == "previous space" || low == "previous screen" || low == "screen left" {
+            postKeyCombo(123, flags: [.maskControl])
+            return "Swiped left"
+        }
+        if low == "swipe right" || low == "next space" || low == "next screen" || low == "screen right" {
+            postKeyCombo(124, flags: [.maskControl])
+            return "Swiped right"
+        }
+        if low == "mission control" || low == "show all windows" {
+            postKeyCombo(126, flags: [.maskControl])
+            return "Mission Control"
         }
         if low == "scroll down" || low == "scroll down a bit" || low == "page down" {
             scrollScreen(lines: -12)
@@ -1610,7 +1661,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     if kind == "overlay", let action = ev["action"] as? [String: Any] {
                         let op = action["op"] as? String ?? ""
                         self.log("overlay action: \(op)")
-                        if op == "focus_app", let appName = action["app"] as? String {
+                        if op == "open_url_front", let urlStr = action["url"] as? String {
+                            ScreenTools.openUrlInFront(urlStr)
+                            showedAnswer = true
+                        } else if op == "focus_app", let appName = action["app"] as? String {
                             if let opened = ScreenTools.focusApp(appName, onDone: { [weak self] target, front in
                                 self?.log("focusApp(\(target)) -> frontmost=\(front)")
                             }) {
@@ -1683,12 +1737,13 @@ if CommandLine.arguments.contains("--self-test") {
     let braveMatch = ScreenTools.extractAppSwitchTarget("All right. Can you go to my Brave tab, please?")
     let braveMove = ScreenTools.extractAppSwitchTarget("Just move the screen to Brave.")
     let braveURL = braveMatch.flatMap { ScreenTools.resolveAppURL($0) }
+    let dockFound = ScreenTools.findDockItem(named: "Brave Browser") != nil
     let appRouteOk = (braveMatch == "brave tab") && (braveMove == "brave") && (braveURL != nil)
     guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
         fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), braveMatch=\(String(describing: braveMatch)), braveMove=\(String(describing: braveMove)), braveURL=\(String(describing: braveURL)))\n", stderr)
         exit(1)
     }
-    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok)")
+    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok, dock_brave=\(dockFound))")
     exit(0)
 }
 
