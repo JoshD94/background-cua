@@ -1,5 +1,5 @@
-const DESTRUCTIVE_RE = /\b(send|post|publish|tweet|reply|pay|purchase|checkout|buy now|place order|confirm order|submit order|delete|remove forever|erase|trash|transfer|wire|deactivate|close account|sign out|log out|reset password)\b/i;
-const VISUAL_GOAL_RE = /\b(look at|what color|what does .* look like|what is this|what's on|explain this|tell me|read this|summarize this|help me|on my screen|this page|this app|screenshot|canvas|draw|circle|arrow|box|bubble|diagram|chart|graph|image|picture|photo|icon|highlight|annotate|point to|where is)\b/i;
+const DESTRUCTIVE_RE = /\b(send|publish|pay now|purchase|checkout|buy now|place order|confirm order|submit order|delete|erase all|wire money|transfer funds|deactivate account|close account|reset password)\b/i;
+const VISUAL_GOAL_RE = /\b(look at|what color|what does .* look like|what is this|what's on my screen|what is on my screen|explain this|read this|summarize this|on my screen|screenshot|canvas|draw|circle|arrow|box|diagram|chart|graph|image|picture|photo|icon|highlight|annotate|point to|where is)\b/i;
 
 const KNOWN_SITES = [
   [/\bhacker\s*news\b/i, "https://news.ycombinator.com"],
@@ -14,6 +14,7 @@ const KNOWN_SITES = [
 ];
 
 const KNOWN_APPS = [
+  [/\bbrave(\s+browser)?\b/i, "Brave Browser"],
   [/\bcalculator\b/i, "Calculator"],
   [/\bnotes?\b/i, "Notes"],
   [/\bfinder\b/i, "Finder"],
@@ -24,25 +25,18 @@ const KNOWN_APPS = [
   [/\bcalendar\s+app\b/i, "Calendar"],
 ];
 
-export const OVERLAY_OPS = new Set(["draw", "bubble", "clear_overlay", "write_screen"]);
+export const OVERLAY_OPS = new Set(["draw", "bubble", "clear_overlay", "write_screen", "focus_app"]);
 
 export const SYSTEM_PROMPT = [
-  "You are Live Skydive, a real-time macOS voice+screen companion and background GUI engine.",
-  "Output ONLY compact NDJSON (one JSON object per line, NO markdown fences, NO prose, NO tool calls).",
-  "Each line is one action:",
-  '{"op":"draw","shape":"circle"|"box"|"arrow"|"point","x":0..1000,"y":0..1000,"r":int,"w":int,"h":int,"x2":0..1000,"y2":0..1000,"label":str,"color":"coral"|"amber"|"cyan"|"green"}',
-  '{"op":"bubble","text":str,"x":0..1000,"y":0..1000,"title":str}',
-  '{"op":"write_screen","text":str}',
-  '{"op":"clear_overlay"}',
-  '{"op":"click_el"|"fill_el"|"select_el"|"check_el"|"click_xy"|"type_text"|"press_key"|"scroll"|"open_url"|"use_tab"|"switch_app"|"login"|"annotate"|"wait"|"confirm"|"done","el":int,"text":str,"value":str,"checked":bool,"x":int,"y":int,"direction":"up"|"down"|"left"|"right","pages":num,"url":str,"query":str,"app":str,"label":str,"ms":int,"reason":str,"summary":str,"c":0..1}.',
+  "You are Live Skydive, an ultra-fast macOS voice companion. Output ONLY compact NDJSON (one JSON object per line, no fences, no prose).",
+  'Ops: {"op":"focus_app","app":str} | {"op":"draw","shape":"circle"|"box"|"arrow"|"point","x":0..1000,"y":0..1000,"r":int,"w":int,"h":int,"x2":int,"y2":int,"label":str,"color":"coral"|"amber"|"cyan"|"green"} | {"op":"bubble","text":str,"x":int,"y":int} | {"op":"write_screen","text":str} | {"op":"clear_overlay"} | {"op":"click_el"|"fill_el"|"select_el"|"check_el"|"click_xy"|"type_text"|"press_key"|"scroll"|"open_url"|"use_tab"|"switch_app"|"login"|"annotate"|"wait"|"confirm"|"done",...}.',
   "Rules:",
-  "1. Emit immediate visual actions FIRST (draw/bubble/write_screen) on their own lines so they appear on screen instantly while you stream.",
-  "2. Use normalized 0..1000 screen coordinates (0,0 top-left; 1000,1000 bottom-right) for draw and bubble.",
-  "3. For questions or explanations about the screen, emit a concise bubble (1-3 short sentences) and draw a circle/arrow if pointing to a specific spot, then done.",
-  "4. For writing/dictating onto the user's current focused field, emit write_screen (NEVER auto-submit/send).",
-  "5. For background browser/app tasks, prefer closed-candidate element IDs (click_el/fill_el/select_el/check_el) and batch consecutive steps.",
-  "6. NEVER execute Send, Post, Publish, Pay, Purchase, Checkout, Delete, or password/2FA/CAPTCHA actions: emit op:\"confirm\" with reason instead.",
-  "7. End with {\"op\":\"done\",\"summary\":str,\"c\":0..1} when satisfied. Omit optional fields.",
+  "1. Act immediately with zero friction. NEVER ask confirm to open/switch/focus apps (use focus_app), open/switch tabs, scroll, click normal controls, fill fields, type, draw, or answer questions.",
+  "2. ONLY emit confirm for truly irreversible high-stakes actions: paying/purchasing/checkout, permanently deleting data/accounts, or sending an email/message to someone.",
+  "3. Emit at most ONE concise bubble (1-2 short sentences) when answering or explaining; omit bubbles for simple actions like focusing an app.",
+  "4. Emit visual/screen ops FIRST (focus_app/draw/bubble/write_screen) on their own line so they execute instantly while streaming.",
+  "5. For background browser/app tasks, prefer element IDs (click_el/fill_el/select_el/check_el) and batch consecutive steps.",
+  '6. End with {"op":"done","summary":str,"c":0..1}.',
 ].join(" ");
 
 export function isOverlayOp(op) {
@@ -186,7 +180,7 @@ export function formatObservationPrompt({
     const recent = history.slice(-4).map(h => `s${h.step}:${h.op}${h.el !== undefined ? `(${h.el})` : ""}=${h.ok ? "ok" : `err:${h.error}`}`);
     parts.push(`Recent: ${recent.join("; ")}`);
   }
-  const clipped = String(stateText ?? "").slice(0, 5500);
+  const clipped = String(stateText ?? "").slice(0, 5000);
   if (clipped) parts.push(`State:\n${clipped}`);
   return parts.join("\n");
 }
