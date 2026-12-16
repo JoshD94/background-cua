@@ -12,6 +12,7 @@ mkdir -p "$HOME/Applications" "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resou
 swiftc -O \
   -target arm64-apple-macosx14.2 \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework AVFoundation \
   -framework CoreAudio \
   -framework CoreGraphics \

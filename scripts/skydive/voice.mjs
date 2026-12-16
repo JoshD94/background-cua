@@ -62,6 +62,8 @@ function contentTypeForAudio(filePath) {
 export async function transcribeElevenLabsRealtimePcm(pcmInput, {
   modelId = "scribe_v2_realtime",
   languageCode = "en",
+  commitStrategy = "manual",
+  vadSilenceSecs = 0.45,
   chunkDelayMs = 20,
   onPartial = null,
   apiKey = readSecret("ELEVENLABS_API_KEY", "elevenlabs-api-key"),
@@ -69,7 +71,8 @@ export async function transcribeElevenLabsRealtimePcm(pcmInput, {
 } = {}) {
   if (!apiKey) throw new Error("Missing ElevenLabs API key (ELEVENLABS_API_KEY or secrets/personal/elevenlabs-api-key)");
   const pcm = Buffer.isBuffer(pcmInput) ? pcmInput : readFileSync(pcmInput);
-  const wsUrl = `${REALTIME_STT_URL}?model_id=${encodeURIComponent(modelId)}&audio_format=pcm_16000&commit_strategy=manual&language_code=${encodeURIComponent(languageCode)}`;
+  const vadQs = commitStrategy === "vad" ? `&vad_silence_threshold_secs=${encodeURIComponent(String(vadSilenceSecs))}` : "";
+  const wsUrl = `${REALTIME_STT_URL}?model_id=${encodeURIComponent(modelId)}&audio_format=pcm_16000&commit_strategy=${encodeURIComponent(commitStrategy)}${vadQs}&language_code=${encodeURIComponent(languageCode)}`;
   return new Promise((resolve, reject) => {
     const t0 = performance.now();
     const ws = new WebSocketImpl(wsUrl, { headers: { "xi-api-key": apiKey } });

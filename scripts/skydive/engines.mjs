@@ -3,7 +3,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { SYSTEM_PROMPT, extractJsonDecision } from "./schema.mjs";
+import { SYSTEM_PROMPT, extractJsonDecision, parseNdjsonActionLine } from "./schema.mjs";
 
 const CLAUDE_MODELS = {
   "claude-haiku": { model: "haiku", effort: "low", label: "Claude Haiku 5.5 (Personal)" },
@@ -74,6 +74,7 @@ export class ClaudeStreamEngine {
       "--no-session-persistence",
       "--input-format", "stream-json",
       "--output-format", "stream-json",
+      "--include-partial-messages",
       "--verbose",
       "--system-prompt", this.systemPrompt,
     ];
@@ -84,11 +85,38 @@ export class ClaudeStreamEngine {
     rl.on("line", line => {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
+      if (msg.type === "stream_event" && this.pending && msg.event?.type === "content_block_delta" && msg.event.delta?.type === "text_delta") {
+        const delta = String(msg.event.delta.text ?? "");
+        if (delta) {
+          this.pending.lineBuf += delta;
+          let nl = this.pending.lineBuf.indexOf("\n");
+          while (nl !== -1) {
+            const candidate = this.pending.lineBuf.slice(0, nl);
+            this.pending.lineBuf = this.pending.lineBuf.slice(nl + 1);
+            const act = parseNdjsonActionLine(candidate);
+            if (act) {
+              if (this.pending.firstActionMs === null) {
+                this.pending.firstActionMs = Math.round(performance.now() - this.pending.startedAt);
+              }
+              try { this.pending.onAction?.(act, this.pending.firstActionMs); } catch {}
+            }
+            nl = this.pending.lineBuf.indexOf("\n");
+          }
+        }
+      }
       if (msg.type === "result" && this.pending) {
-        const { resolve, timer } = this.pending;
+        const { resolve, timer, lineBuf, onAction, startedAt } = this.pending;
+        let firstActionMs = this.pending.firstActionMs;
+        if (lineBuf.trim()) {
+          const act = parseNdjsonActionLine(lineBuf);
+          if (act) {
+            if (firstActionMs === null) firstActionMs = Math.round(performance.now() - startedAt);
+            try { onAction?.(act, firstActionMs); } catch {}
+          }
+        }
         this.pending = null;
         clearTimeout(timer);
-        resolve(msg);
+        resolve({ msg, firstActionMs });
       }
     });
     this.proc.on("exit", code => {
@@ -112,7 +140,7 @@ export class ClaudeStreamEngine {
     return Math.round(performance.now() - t0);
   }
 
-  async decide(prompt, { image = null } = {}) {
+  async decide(prompt, { image = null, onAction = null } = {}) {
     this.#ensureStarted();
     this.calls++;
     const t0 = performance.now();
@@ -122,12 +150,12 @@ export class ClaudeStreamEngine {
           { type: "text", text: prompt },
         ]
       : prompt;
-    const msg = await new Promise((resolve, reject) => {
+    const { msg, firstActionMs } = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = null;
         reject(new Error(`${this.name} timed out after ${this.timeoutMs} ms`));
       }, this.timeoutMs);
-      this.pending = { resolve, reject, timer };
+      this.pending = { resolve, reject, timer, lineBuf: "", onAction, startedAt: t0, firstActionMs: null };
       this.proc.stdin.write(`${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`);
     });
     const ms = Math.round(performance.now() - t0);
@@ -136,6 +164,7 @@ export class ClaudeStreamEngine {
     return {
       engine: this.name,
       ms,
+      firstActionMs: firstActionMs ?? ms,
       raw,
       decision,
       costUsd: 0,
@@ -273,15 +302,15 @@ export function createTieredEngine({
     async prewarm() {
       return fast.prewarm ? fast.prewarm() : 0;
     },
-    async decide(prompt, { image = null, forceEscalate = false } = {}) {
+    async decide(prompt, { image = null, forceEscalate = false, onAction = null } = {}) {
       if (forceEscalate && getStrong()) {
-        const res = await getStrong().decide(prompt, { image });
+        const res = await getStrong().decide(prompt, { image, onAction });
         return { ...res, escalated: true };
       }
-      const first = await fast.decide(prompt, { image });
+      const first = await fast.decide(prompt, { image, onAction });
       const lowConf = !first.decision || first.decision.c < confidenceFloor;
       if (lowConf && getStrong()) {
-        const second = await getStrong().decide(prompt, { image });
+        const second = await getStrong().decide(prompt, { image, onAction });
         return {
           ...second,
           ms: first.ms + second.ms,
