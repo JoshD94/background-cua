@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { runSkydiveBenchmark } from "./bench.mjs";
 import { createCuaClient } from "./cua-client.mjs";
+import { DEFAULT_SOCKET_PATH, sendDaemonRequest, startSkydiveDaemon } from "./daemon.mjs";
 import { runSkydive } from "./runner.mjs";
 import { createSteerController, synthesizeElevenLabs, transcribeAudio } from "./voice.mjs";
 
@@ -40,8 +41,36 @@ async function cmdRun(pos, flags) {
   const goal = pos.join(" ").trim();
   const audioPath = typeof flags.audio === "string" ? flags.audio : null;
   if (!goal && !audioPath) {
-    process.stderr.write("usage: skydive run [goal] [--audio file.mp3] [--engine claude-haiku|claude-sonnet|agy-hydrogen|agy-neon] [--escalate claude-sonnet|none] [--url URL] [--app APP] [--dry-run] [--vision auto|always|never] [--allow-destructive] [--speak] [--json]\n");
+    process.stderr.write("usage: skydive run [goal] [--audio file.pcm|file.mp3] [--engine claude-haiku|claude-sonnet|agy-hydrogen|agy-neon] [--escalate claude-sonnet|none] [--url URL] [--app APP] [--dry-run] [--vision auto|always|never] [--allow-destructive] [--speak] [--no-daemon] [--json]\n");
     process.exit(2);
+  }
+  const useDaemon = !flags["no-daemon"] && !flags.engine && !flags.escalate && existsSync(DEFAULT_SOCKET_PATH);
+  if (useDaemon) {
+    try {
+      const res = await sendDaemonRequest({
+        op: "run",
+        goal,
+        audioPath,
+        url: typeof flags.url === "string" ? flags.url : null,
+        app: typeof flags.app === "string" ? flags.app : null,
+        dryRun: Boolean(flags["dry-run"]),
+        allowDestructive: Boolean(flags["allow-destructive"]),
+        keepDeliverable: Boolean(flags.keep),
+        speak: Boolean(flags.speak),
+        sttProvider: typeof flags.stt === "string" ? flags.stt : "elevenlabs",
+      }, {
+        onEvent: step => {
+          if (!flags.json) {
+            const ops = (step.actions ?? []).map(a => a.op + (a.el !== undefined ? `(${a.el})` : "")).join(", ");
+            process.stderr.write(`[step ${step.step}] ${step.engine} perc=${step.perceptionMs}ms model=${step.modelMs}ms exec=${step.execMs}ms c=${step.c ?? "?"} -> ${ops}${step.blocked ? ` BLOCKED: ${step.blocked}` : ""}\n`);
+          }
+        },
+      });
+      if (flags.json) process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      else process.stdout.write(`[${res.status}] ${res.summary} (${res.steps} steps, ${res.actionsExecuted} actions, ${res.totalMs} ms total, avg model ${res.avgModelMs} ms, cost $0)\n`);
+      process.exitCode = res.ok || res.status === "confirm_required" ? 0 : 1;
+      return;
+    } catch {}
   }
   const { cua, close } = createCuaClient();
   const steer = createSteerController();
@@ -62,7 +91,7 @@ async function cmdRun(pos, flags) {
       allowDestructive: Boolean(flags["allow-destructive"]),
       keepDeliverable: Boolean(flags.keep),
       speak: Boolean(flags.speak),
-      sttProvider: typeof flags.stt === "string" ? flags.stt : "auto",
+      sttProvider: typeof flags.stt === "string" ? flags.stt : "elevenlabs",
       steerController: steer,
       onStep: step => {
         if (!flags.json) {
@@ -78,6 +107,17 @@ async function cmdRun(pos, flags) {
     detachKeys();
     await close();
   }
+}
+
+async function cmdDaemon(flags) {
+  const daemon = await startSkydiveDaemon({
+    primary: typeof flags.engine === "string" ? flags.engine : "claude-haiku",
+    escalate: flags.escalate === "none" ? null : (typeof flags.escalate === "string" ? flags.escalate : "claude-sonnet"),
+  });
+  process.stderr.write(`skydive daemon ready on ${daemon.socketPath} (prewarm ${daemon.prewarmMs} ms)\n`);
+  const shutdown = () => { void daemon.stop().finally(() => process.exit(0)); };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
 async function cmdSpeak(pos, flags) {
@@ -122,10 +162,11 @@ async function main() {
   const [sub, ...rest] = process.argv.slice(2);
   const { pos, flags } = parseArgs(rest);
   if (sub === "run") return cmdRun(pos, flags);
+  if (sub === "daemon") return cmdDaemon(flags);
   if (sub === "speak") return cmdSpeak(pos, flags);
   if (sub === "transcribe") return cmdTranscribe(pos, flags);
   if (sub === "bench") return cmdBench(flags);
-  process.stderr.write("usage: skydive <run|speak|transcribe|bench> [args...]\n");
+  process.stderr.write("usage: skydive <run|daemon|speak|transcribe|bench> [args...]\n");
   process.exit(2);
 }
 

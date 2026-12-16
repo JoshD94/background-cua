@@ -117,6 +117,7 @@ export function createMcpCuaClient({ mcpBin = path.join(os.homedir(), ".local/bi
       async fill(el, text) { await evalCua(`await ${varName}.fill(${JSON.stringify(el)}, ${JSON.stringify(text)}); return "__SKYDIVE_JSON__true";`); },
       async select(el, val) { await evalCua(`await ${varName}.select(${JSON.stringify(el)}, ${JSON.stringify(val)}); return "__SKYDIVE_JSON__true";`); },
       async check(el, checked) { await evalCua(`await ${varName}.check(${JSON.stringify(el)}, ${Boolean(checked)}); return "__SKYDIVE_JSON__true";`); },
+      async run(steps, opts = {}) { await evalCua(`await ${varName}.run(${JSON.stringify(steps)}, ${JSON.stringify(opts)}); return "__SKYDIVE_JSON__true";`); },
       async clickAt(pt, opts = {}) { await evalCua(`await ${varName}.clickAt(${JSON.stringify(pt)}, ${JSON.stringify(opts)}); return "__SKYDIVE_JSON__true";`); },
       async type(text) { await evalCua(`await ${varName}.type(${JSON.stringify(text)}); return "__SKYDIVE_JSON__true";`); },
       async press(key) { await evalCua(`await ${varName}.press(${JSON.stringify(key)}); return "__SKYDIVE_JSON__true";`); },

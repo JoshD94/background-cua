@@ -170,3 +170,48 @@ test("runSkydive triggers hybrid vision automatically on sparse canvas UI", asyn
   assert.equal(sawImage, true);
   assert.equal(res.visionFrames, 1);
 });
+
+test("runSkydive batches consecutive tab DOM actions into one binding.run call and uses preloadedState", async () => {
+  const runCalls = [];
+  let axCalls = 0;
+  const tab = {
+    kind: "tab",
+    id: 99,
+    url: "https://httpbin.org/forms/post",
+    title: "Form",
+    async getAXState() { axCalls++; return '0 textbox "Name"\n1 textbox "Tel"\n2 checkbox "Bacon"\n3 button "Save"'; },
+    async run(steps, opts) { runCalls.push({ steps, opts }); },
+  };
+  const cua = { async finalize() { return "ok"; } };
+  const engine = {
+    name: "mock-haiku",
+    async decide() {
+      return {
+        engine: "mock-haiku",
+        ms: 100,
+        escalated: false,
+        decision: {
+          actions: [
+            { op: "fill_el", el: 0, text: "Joshua" },
+            { op: "fill_el", el: 1, text: "555" },
+            { op: "check_el", el: 2, checked: true },
+            { op: "done", summary: "batched" },
+          ],
+          c: 0.96,
+        },
+      };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    target: tab,
+    preloadedState: '0 textbox "Name"\n1 textbox "Tel"\n2 checkbox "Bacon"\n3 button "Save"',
+    goal: "Fill form",
+    engine,
+  });
+  assert.equal(res.status, "done");
+  assert.equal(axCalls, 0);
+  assert.equal(runCalls.length, 1);
+  assert.deepEqual(runCalls[0].steps, [["fill", 0, "Joshua"], ["fill", 1, "555"], ["check", 2, true]]);
+  assert.deepEqual(runCalls[0].opts, { state: false });
+});
