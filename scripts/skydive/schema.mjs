@@ -78,13 +78,14 @@ export function goalNeedsVision(goal) {
 export function extractEarlyTarget(partialText) {
   const text = String(partialText ?? "").trim();
   if (!text) return null;
-  const urlMatch = /\bhttps?:\/\/[^\s"'<>]+/i.exec(text);
+  const cleaned = text.replace(/\S+@\S+/g, " ");
+  const urlMatch = /\bhttps?:\/\/[^\s"'<>]+/i.exec(cleaned);
   if (urlMatch) return { kind: "url", value: urlMatch[0].replace(/[.,;:!?)]+$/, "") };
   for (const [re, url] of KNOWN_SITES) {
-    if (re.test(text)) return { kind: "url", value: url };
+    if (re.test(cleaned)) return { kind: "url", value: url };
   }
   for (const [re, app] of KNOWN_APPS) {
-    if (re.test(text)) return { kind: "app", value: app };
+    if (re.test(cleaned)) return { kind: "app", value: app };
   }
   return null;
 }

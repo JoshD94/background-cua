@@ -113,6 +113,7 @@ export async function transcribeElevenLabsRealtimePcm(pcmInput, {
           text: String(msg.text ?? "").trim(),
           confidence: null,
           ms: commitMs,
+          commitMs,
           connMs,
           totalStreamMs: Math.round(performance.now() - t0),
           partialCount,
