@@ -1,0 +1,172 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createTieredEngine } from "../engines.mjs";
+import { runSkydive } from "../runner.mjs";
+import {
+  extractEarlyTarget,
+  extractJsonDecision,
+  goalNeedsVision,
+  isDestructiveAction,
+  parseElementsFromState,
+} from "../schema.mjs";
+import { createSteerController } from "../voice.mjs";
+
+test("extractJsonDecision parses clean, fenced, and rejects invalid outputs", () => {
+  const a = extractJsonDecision('{"actions":[{"op":"click_el","el":2}],"c":0.95}');
+  assert.deepEqual(a, { actions: [{ op: "click_el", el: 2 }], c: 0.95 });
+
+  const b = extractJsonDecision('```json\n{"actions":[{"op":"done","summary":"ok"}],"confidence":0.88}\n```');
+  assert.deepEqual(b, { actions: [{ op: "done", summary: "ok" }], c: 0.88 });
+
+  assert.equal(extractJsonDecision("not json at all"), null);
+  assert.equal(extractJsonDecision('{"no_actions":true}'), null);
+});
+
+test("code-level safety gate blocks destructive clicks and shortcuts even if model omits confirm", () => {
+  const els = parseElementsFromState('0 textbox "To"\n1 button "Save draft"\n2 button "Send"\n3 button "Delete permanently"');
+  assert.equal(isDestructiveAction({ op: "click_el", el: 1 }, els), null);
+  assert.match(isDestructiveAction({ op: "click_el", el: 2 }, els), /Send/);
+  assert.match(isDestructiveAction({ op: "click_el", el: 3 }, els), /Delete/);
+  assert.match(isDestructiveAction({ op: "press_key", key: "cmd+Backspace" }, els), /Backspace/);
+  assert.match(isDestructiveAction({ op: "confirm", reason: "pay $50" }, els), /pay \$50/);
+});
+
+test("early target extraction and vision intent detection work on natural voice phrasing", () => {
+  assert.deepEqual(extractEarlyTarget("open Hacker News and find the top story"), { kind: "url", value: "https://news.ycombinator.com" });
+  assert.deepEqual(extractEarlyTarget("go to https://example.com/foo."), { kind: "url", value: "https://example.com/foo" });
+  assert.deepEqual(extractEarlyTarget("in Calculator multiply 12 by 8"), { kind: "app", value: "Calculator" });
+  assert.equal(goalNeedsVision("click the search button"), false);
+  assert.equal(goalNeedsVision("highlight the login icon and tell me what color it is"), true);
+});
+
+test("steer controller supports double-Escape emergency stop, voice cancel, and mid-flight steer", () => {
+  let t = 1000;
+  const ctrl = createSteerController({ doubleEscWindowMs: 450, now: () => t });
+  assert.equal(ctrl.feedKey("\u001b"), false);
+  assert.equal(ctrl.aborted, false);
+  t += 600;
+  assert.equal(ctrl.feedKey("\u001b"), false);
+  t += 200;
+  assert.equal(ctrl.feedKey("\u001b"), true);
+  assert.equal(ctrl.aborted, true);
+  assert.match(ctrl.abortReason, /double-Escape/);
+
+  const ctrl2 = createSteerController();
+  ctrl2.steer("actually pick the second link");
+  assert.deepEqual(ctrl2.drainSteer(), ["actually pick the second link"]);
+  ctrl2.steer("stop");
+  assert.equal(ctrl2.aborted, true);
+});
+
+test("tiered engine stays on fast System-1 when confident and escalates on low confidence", async () => {
+  const calls = [];
+  const fast = {
+    name: "claude-haiku",
+    async decide(prompt) {
+      calls.push(["fast", prompt]);
+      if (prompt.includes("ambiguous")) return { engine: "claude-haiku", ms: 400, decision: { actions: [{ op: "click_el", el: 1 }], c: 0.45 }, costUsd: 0 };
+      return { engine: "claude-haiku", ms: 350, decision: { actions: [{ op: "click_el", el: 2 }], c: 0.96 }, costUsd: 0 };
+    },
+  };
+  const strong = {
+    name: "claude-sonnet",
+    async decide(prompt) {
+      calls.push(["strong", prompt]);
+      return { engine: "claude-sonnet", ms: 700, decision: { actions: [{ op: "click_el", el: 5 }], c: 0.94 }, costUsd: 0 };
+    },
+  };
+  const tiered = createTieredEngine({ primary: fast, escalate: strong, confidenceFloor: 0.72 });
+
+  const r1 = await tiered.decide("clear click");
+  assert.equal(r1.escalated, false);
+  assert.equal(r1.decision.actions[0].el, 2);
+
+  const r2 = await tiered.decide("ambiguous layout");
+  assert.equal(r2.escalated, true);
+  assert.equal(r2.decision.actions[0].el, 5);
+  assert.equal(r2.ms, 1100);
+  assert.equal(calls.length, 3);
+});
+
+test("runSkydive executes batched actions, enforces code-level safety gate, supports dry-run, and auto-finalizes", async () => {
+  const ops = [];
+  let finalized = 0;
+  let shots = 0;
+  let stepIdx = 0;
+  const tab = {
+    kind: "tab",
+    id: 77,
+    url: "https://scholar.google.com",
+    title: "Google Scholar",
+    async getAXState() {
+      if (stepIdx === 0) return '0 link "Profile"\n1 link "Library"\n2 textbox "Search"\n3 button "Search"\n4 button "Send"';
+      return '0 textbox "Search" value="climate"\n1 link "Result 1"\n2 link "Result 2"\n3 button "Send"\n4 link "Next"';
+    },
+    async fill(el, text) { ops.push(["fill", el, text]); stepIdx++; },
+    async click(el) { ops.push(["click", el]); },
+    async screenshot() { shots++; return { bytes: Buffer.from("img"), mimeType: "image/jpeg", width: 768, height: 480 }; },
+  };
+  const cua = {
+    async useTab() { return tab; },
+    async finalize() { finalized++; return "ok"; },
+  };
+
+  let turn = 0;
+  const mockEngine = {
+    name: "mock-haiku",
+    async prewarm() { return 5; },
+    async decide() {
+      turn++;
+      if (turn === 1) return { engine: "mock-haiku", ms: 200, escalated: false, decision: { actions: [{ op: "fill_el", el: 2, text: "climate" }, { op: "click_el", el: 3 }], c: 0.97 } };
+      return { engine: "mock-haiku", ms: 180, escalated: false, decision: { actions: [{ op: "done", summary: "Searched climate" }], c: 0.99 } };
+    },
+  };
+
+  const res = await runSkydive({ cua, target: tab, goal: 'Search "climate"', engine: mockEngine });
+  assert.equal(res.status, "done");
+  assert.equal(res.actionsExecuted, 2);
+  assert.equal(shots, 0);
+  assert.equal(finalized, 1);
+  assert.deepEqual(ops, [["fill", 2, "climate"], ["click", 3]]);
+
+  stepIdx = 0;
+  ops.length = 0;
+  const dangerEngine = {
+    name: "mock-haiku",
+    async decide() {
+      return { engine: "mock-haiku", ms: 150, escalated: false, decision: { actions: [{ op: "click_el", el: 4 }], c: 0.95 } };
+    },
+  };
+  const blocked = await runSkydive({ cua, target: tab, goal: "Send it", engine: dangerEngine });
+  assert.equal(blocked.status, "confirm_required");
+  assert.deepEqual(ops, []);
+
+  const dry = await runSkydive({ cua, target: tab, goal: "Search climate", engine: { name: "mock-haiku", async decide() { return { engine: "mock-haiku", ms: 100, escalated: false, decision: { actions: [{ op: "fill_el", el: 2, text: "climate" }], c: 0.95 } }; } }, dryRun: true });
+  assert.equal(dry.status, "dry_run");
+  assert.equal(dry.plannedActions.length, 1);
+  assert.deepEqual(ops, []);
+});
+
+test("runSkydive triggers hybrid vision automatically on sparse canvas UI", async () => {
+  let sawImage = false;
+  const tab = {
+    kind: "tab",
+    id: 88,
+    url: "https://canvas.app",
+    title: "Canvas",
+    async getAXState() { return '0 button "Menu"'; },
+    async screenshot() { return { bytes: Buffer.from("fakejpeg"), mimeType: "image/jpeg", width: 768, height: 480 }; },
+  };
+  const cua = { async finalize() { return "ok"; } };
+  const engine = {
+    name: "mock-haiku",
+    async decide(prompt, { image }) {
+      sawImage = Boolean(image?.base64);
+      return { engine: "mock-haiku", ms: 120, escalated: false, decision: { actions: [{ op: "done", summary: "seen" }], c: 0.95 } };
+    },
+  };
+  const res = await runSkydive({ cua, target: tab, goal: "Inspect canvas", engine });
+  assert.equal(res.status, "done");
+  assert.equal(sawImage, true);
+  assert.equal(res.visionFrames, 1);
+});

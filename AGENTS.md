@@ -8,6 +8,7 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 ## Layout
 
 - `scripts/cua/`: the MCP server (Node, no dependencies).
+- `scripts/skydive/`: Background Skydive — TypeSafe-Jev-style System-1 voice & component-grounded GUI engine running silently in the background via `cua` (zero focus steal), powered by Joshua's Personal Claude (`claude-haiku` / `claude-sonnet` persistent `stream-json`, `$0` API cost) or Antigravity (`agy-hydrogen` / `agy-neon`) subscriptions, with ElevenLabs/Deepgram/Apple Speech voice pipeline, code-level safety gates, dry-run mode, visual `annotate`, and `skydive bench`.
   - `cua-mcp.mjs`: stdio MCP protocol, the three tools (`cua`, `cua_status`, `cua_reset`), shutdown.
   - `repl.mjs` + `cua-kernel.mjs`: one worker thread running a persistent REPL, started on the first call;
     a timeout terminates and restarts it.
