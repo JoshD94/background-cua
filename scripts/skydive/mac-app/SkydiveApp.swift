@@ -680,12 +680,45 @@ enum ScreenTools {
     }
 
     @discardableResult
-    static func focusApp(_ rawName: String) -> String? {
+    static func focusApp(_ rawName: String, onDone: ((String, String) -> Void)? = nil) -> String? {
         guard let url = resolveAppURL(rawName) else { return nil }
         let appName = url.deletingPathExtension().lastPathComponent
-        let cfg = NSWorkspace.OpenConfiguration()
-        cfg.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+        let bundleId = Bundle(url: url)?.bundleIdentifier
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", url.path]
+        try? proc.run()
+
+        DispatchQueue.main.async {
+            let matching = NSWorkspace.shared.runningApplications.first { app in
+                if let bid = bundleId, app.bundleIdentifier == bid { return true }
+                return app.bundleURL?.standardizedFileURL == url.standardizedFileURL
+                    || (app.localizedName?.lowercased() == appName.lowercased())
+            }
+            if let running = matching {
+                running.unhide()
+                running.activate(options: [.activateAllWindows])
+                let axApp = AXUIElementCreateApplication(running.processIdentifier)
+                AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                var winsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+                   let wins = winsRef as? [AXUIElement], let firstWin = wins.first {
+                    AXUIElementSetAttributeValue(firstWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    AXUIElementPerformAction(firstWin, kAXRaiseAction as CFString)
+                }
+            } else {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+            }
+            if let onDone {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
+                    onDone(appName, front)
+                }
+            }
+        }
         return appName
     }
 
@@ -799,6 +832,7 @@ enum ScreenTools {
     }
 
     static func captureScreenJpegBase64(maxEdge: CGFloat = 768) -> [String: Any]? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
         let tmpPath = "/tmp/skydive-live-\(UUID().uuidString).jpg"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
         let proc = Process()
@@ -1271,7 +1305,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let axOpts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         let axOk = AXIsProcessTrustedWithOptions(axOpts)
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        log("permissions: ax=\(axOk) micStatus=\(micStatus.rawValue)")
+        let screenOk = CGPreflightScreenCaptureAccess()
+        log("permissions: ax=\(axOk) micStatus=\(micStatus.rawValue) screenCapture=\(screenOk)")
         if micStatus == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 self?.log("microphone access granted=\(granted)")
@@ -1530,6 +1565,14 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             ScreenTools.postKeyCombo(12, flags: [.maskControl, .maskCommand])
             return
         }
+        if let appQuery = ScreenTools.extractAppSwitchTarget(clause),
+           let opened = ScreenTools.focusApp(appQuery, onDone: { [weak self] target, front in
+               self?.log("focusApp(\(target)) -> frontmost=\(front)")
+           }) {
+            log("local fast-path: Switched to \(opened)")
+            stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
+            return
+        }
         if let localSummary = ScreenTools.tryFastLocalCommand(clause) {
             log("local fast-path: \(localSummary)")
             stage.showAnswer(localSummary, mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
@@ -1568,7 +1611,9 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                         let op = action["op"] as? String ?? ""
                         self.log("overlay action: \(op)")
                         if op == "focus_app", let appName = action["app"] as? String {
-                            if let opened = ScreenTools.focusApp(appName) {
+                            if let opened = ScreenTools.focusApp(appName, onDone: { [weak self] target, front in
+                                self?.log("focusApp(\(target)) -> frontmost=\(front)")
+                            }) {
                                 self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
                                 showedAnswer = true
                             }
