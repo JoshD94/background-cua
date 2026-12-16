@@ -412,14 +412,25 @@ export async function runSkydive({
     try {
       switch (action.op) {
         case "open_url": {
+          if (liveMode) {
+            try { onOverlay({ op: "open_url_front", url: String(action.url) }); } catch {}
+            return { ok: true };
+          }
           binding = await cua.open(String(action.url), { state: false });
           return { ok: true };
         }
         case "use_tab": {
           binding = await cua.useTab(String(action.query || action.url), { state: false });
+          if (liveMode) {
+            try { onOverlay({ op: "focus_app", app: "Brave Browser" }); } catch {}
+          }
           return { ok: true };
         }
         case "switch_app": {
+          if (liveMode) {
+            try { onOverlay({ op: "focus_app", app: String(action.app) }); } catch {}
+            return { ok: true };
+          }
           binding = await cua.getApp(String(action.app), { initialState: false });
           return { ok: true };
         }
