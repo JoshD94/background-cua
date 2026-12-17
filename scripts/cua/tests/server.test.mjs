@@ -162,3 +162,14 @@ test("app labels match loosely when one candidate is equal, and a miss lists the
     await new Promise(r => s.child.once("exit", r));
   }
 });
+
+test("secrets in an app's fields never leave the server, even when the code prints them", async () => {
+  const s = start();
+  try {
+    const r = await s.call("cua", { code: 'var form = await cua.getApp("Form"); print("Planted-" + "hunter2"); print("4111 1111 1111 " + "1111"); throw new Error("typed Planted-" + "hunter2")' });
+    assert.doesNotMatch(JSON.stringify(r), /Planted-hunter2|4111/);
+    assert.match(text(r), /1 text field \(settable, string\) Search Value: mouse/);
+    assert.match(text(r), /2 text field \(settable, string\) Description: Password \(sensitive, filled\), Secondary Actions: Raise/);
+    assert.match(text(r), /Error: typed \(sensitive\)/);
+  } finally { s.child.stdin.end(); }
+});

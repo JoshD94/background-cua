@@ -21,6 +21,9 @@ Claude ── stdio (or ssh from Yoga) ── cua-mcp.mjs
 - `recipes.mjs`: labels that worked per site (`~/.local/share/cua/recipes.json`, `CUA_RECIPES_FILE=off` disables), learned
   from successful label-targeted actions on buttons and form fields only (no links or rich-text editors, no values,
   nothing with `@`, long digit runs, password fields or a label equal to the field's value). Shown by `cua.recipe(url?)`, on a label miss and on `cua.open(url, { state: false })`.
+- `sensitive.mjs`: secret-looking field values (passwords, card data, codes, tokens, anything the vault filled) are masked on
+  the host side, before they reach the REPL, and scrubbed again from every text result. Screenshots and recordings are not
+  masked. Fields show `(sensitive, filled)`; keyword, autocomplete and Luhn rules live there.
 - `cua.open`, `tab.login`, `tab.read`, `tab.run`, `cua.use(module)` are the high-level helpers.
 - Yoga's relay probes the Mac's ssh port while ssh connects; no answer in 2.5 s (`CUA_RELAY_PROBE_MS`) fails the call
   at once with a pointer to `yoga-browser` instead of waiting out two 10 s ssh timeouts.

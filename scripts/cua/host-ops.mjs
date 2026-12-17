@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } f
 import os from "node:os";
 import path from "node:path";
 import { elementKind } from "./elements.mjs";
+import { createShield } from "./sensitive.mjs";
 
 const FIELDS = /^(username|password|totp|field:.+)$/;
 
@@ -24,7 +25,7 @@ export function sessionAlive(session, kill = process.kill) {
   try { kill(pid, 0); return true; } catch (error) { return error?.code !== "ESRCH"; }
 }
 
-export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId = null, recordingsDir = path.join(os.homedir(), "Library/Caches/cua/recordings") }) {
+export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId = null, shield = createShield(), recordingsDir = path.join(os.homedir(), "Library/Caches/cua/recordings") }) {
   const sealed = new Set();
   const tabRecordings = new Map();
 
@@ -42,6 +43,7 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     const context = { engine: "cua/tab", app: `tab ${tabId}`, element };
     const reply = await secrets.ask({ op: "resolve", field, item, target: facts, context });
     if (!reply.ok) return `refused: ${reply.refused}`;
+    shield.credential(`tab:${tabId}`, field, reply.value);
     let filled;
     try {
       filled = await quiet(tabId, "fill", element, reply.value, { guard: { origin: originOf(snap.url), masked: kind === "secure", tag: target.tag } });
@@ -74,6 +76,7 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     const context = { engine: "cua/app", app, element };
     const reply = await secrets.ask({ op: "resolve", field, item, target: { url: facts.url ?? null, app_id: facts.app_id ?? null, url_lossy: false, url_truncated: false, element_kind: facts.element_kind ?? "other" }, context });
     if (!reply.ok) return `refused: ${reply.refused}`;
+    shield.credential(`app:${app}`, field, reply.value);
     const result = await ocu.call("set_value", { ...args, value: reply.value });
     reply.value = null;
     if (result?.isError) {

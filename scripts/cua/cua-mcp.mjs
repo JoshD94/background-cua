@@ -11,6 +11,7 @@ import { CUA_DESCRIPTION, SERVER_INSTRUCTIONS } from "./cua-docs.mjs";
 import { createHostOps } from "./host-ops.mjs";
 import { createTabJanitor } from "./janitor.mjs";
 import { ReplHost, errorResult } from "./repl.mjs";
+import { createShield } from "./sensitive.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
@@ -63,13 +64,14 @@ export function runServer() {
   const client = process.env.CUA_CLIENT || "mac";
   const threadId = process.env.CUA_THREAD_ID || process.env.T3CODE_THREAD_ID || null;
   const adeRegistry = createAdeRegistry();
-  const host = createHostOps({ obu, ocu, secrets: new SecretsEngine(), adeRegistry, threadId });
+  const shield = createShield();
+  const host = createHostOps({ obu, ocu, secrets: new SecretsEngine(), adeRegistry, threadId, shield });
   let trace = null;
   const appLocks = createAppLockManager({
     sessionId: session,
     onWait: ({ app, key, waitedMs, holder }) => log.write({ ts: new Date().toISOString(), session, client, ev: "app_lock_wait", app, key, ms: waitedMs, holder }),
   });
-  const router = createRouter({ ocu, obu, host, appLocks });
+  const router = createRouter({ ocu, obu, host, appLocks, shield });
   const janitor = createTabJanitor({
     request: (method, params, timeoutMs) => router.request(method, params, timeoutMs),
     busy: () => trace !== null,
@@ -111,6 +113,7 @@ export function runServer() {
     try { result = await dispatch(params); }
     catch (error) { result = errorResult(error?.message ?? error); }
     finally { appLocks.setBusy(false); appLocks.cancelWaiters("cua call ended"); }
+    result = shield.cleanOutput(result);
     log.write(callEntry({ tool: params?.name, session, client, started, ms: performance.now() - t0, result, trace }));
     trace = null;
     return result;

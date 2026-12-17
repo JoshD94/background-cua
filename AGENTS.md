@@ -21,6 +21,8 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   - `remote-relay.mjs`: Yoga's `cua-mcp` (stdio over ssh); a dropped link is reopened on the next call instead of
     leaving the MCP server disconnected for the rest of the Claude session. A TCP probe of the Mac's ssh port fails a
     sleeping Mac in 2.5 s with a `yoga-browser` hint.
+  - `sensitive.mjs`: masks secret-looking field values in every state, query, read and tool result (one shield per server,
+    applied in `createRouter` and on the final result). New output paths must go through it.
   - `recipes.mjs`: per-site labels that worked (`cua.recipe`), stored on the Mac in `~/.local/share/cua/recipes.json`.
   - `host-ops.mjs`: credential fills with guards and tab recording, on the host side of the REPL.
   - `modules/`: bundled `cua.use()` recipes. `bench/`: task bench and footprint. `tests/`: node tests.
