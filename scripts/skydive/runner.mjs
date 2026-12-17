@@ -90,6 +90,7 @@ export async function runSkydive({
   liveContext = [],
   liveMode = false,
   requestFreshFrame = null,
+  sessionInitialTabIds = null,
   steerController = createSteerController(),
   onStep = () => {},
   onOverlay = () => {},
@@ -182,7 +183,7 @@ export async function runSkydive({
       const pStart = performance.now();
       let stateText = "";
       if (step > 1 && liveMode && typeof requestFreshFrame === "function") {
-        const fresh = await requestFreshFrame(260).catch(() => null);
+        const fresh = await requestFreshFrame(180).catch(() => null);
         if (fresh?.screenImage?.base64) currentScreenImage = fresh.screenImage;
         if (fresh?.frontmostApp) currentFrontmostApp = fresh.frontmostApp;
         binding = null;
@@ -207,18 +208,27 @@ export async function runSkydive({
           const tabSummary = tabs.slice(0, 40)
             .map((t, i) => `#${i + 1}${t.active ? "*" : ""} id=${t.id} "${String(t.title ?? "").slice(0, 45)}" ${String(t.url ?? "").slice(0, 70)}`)
             .join("\n");
-          if (activeTab && typeof cua.useTab === "function") {
+          const newlyOpened = sessionInitialTabIds instanceof Set && sessionInitialTabIds.size > 0
+            ? tabs.map((t, i) => ({ idx: i + 1, id: t.id })).filter(t => !sessionInitialTabIds.has(t.id)).map(t => `#${t.idx}`)
+            : [];
+          const newTabsNote = newlyOpened.length ? `\nNewly opened tabs this session: [${newlyOpened.join(", ")}]` : "";
+          if (currentScreenImage?.base64) {
+            targetLabel = activeTab
+              ? `Active Brave tab #${tabs.indexOf(activeTab) + 1} "${activeTab.title ?? ""}" ${activeTab.url ?? ""}`
+              : "Active screen (Brave Browser)";
+            stateText = `Open tabs (${tabs.length} total):${newTabsNote}\n${tabSummary}`;
+          } else if (activeTab && typeof cua.useTab === "function") {
             const tabBinding = await cua.useTab(activeTab.id, { state: false }).catch(() => null);
             if (tabBinding) {
               binding = tabBinding;
               const dom = await binding.getAXState({ full: true, emit: false }).catch(() => "");
               targetLabel = `Active Brave tab #${tabs.indexOf(activeTab) + 1} (id=${binding.id}) "${activeTab.title ?? ""}" ${activeTab.url ?? ""}`;
-              stateText = `${dom.slice(0, 3200)}\n\nOpen tabs (${tabs.length} total):\n${tabSummary}`;
+              stateText = `${dom.slice(0, 3200)}\n\nOpen tabs (${tabs.length} total):${newTabsNote}\n${tabSummary}`;
             } else {
-              stateText = `Open tabs (${tabs.length} total):\n${tabSummary}`;
+              stateText = `Open tabs (${tabs.length} total):${newTabsNote}\n${tabSummary}`;
             }
           } else {
-            stateText = `Open tabs (${tabs.length} total):\n${tabSummary}`;
+            stateText = `Open tabs (${tabs.length} total):${newTabsNote}\n${tabSummary}`;
           }
         } else if (currentFrontmostApp && !currentScreenImage) {
           const wantsInteract = /\b(click|press|tap|type|fill|select|check|scroll|open|close|search|button|field|input|menu)\b/i.test(resolvedGoal);
@@ -443,6 +453,7 @@ export async function runSkydive({
 
     return finish("max_steps", `reached maxSteps (${maxSteps}) without completion`);
   } finally {
+    brain.endTurn?.();
     if (ownEngine) brain.close?.();
     if (finalizeOnExit) {
       const keep = keepDeliverable && binding?.kind === "tab"

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { createTieredEngine } from "./engines.mjs";
+import { createTieredEngine, defaultPrimaryEngine } from "./engines.mjs";
 import { runSkydive } from "./runner.mjs";
 
 function pct(values, p) {
@@ -15,8 +15,8 @@ function near(val, target, tol) {
 }
 
 export async function runDemoParityBenchmark({
-  primary = "claude-haiku",
-  escalate = "claude-sonnet",
+  primary = defaultPrimaryEngine(),
+  escalate = primary === "gemini-live" ? "claude-haiku" : "claude-sonnet",
   screenshotPath = null,
   outJsonPath = null,
   repeats = 1,
@@ -28,8 +28,9 @@ export async function runDemoParityBenchmark({
   let brain = createTieredEngine({ primary, escalate });
   const prewarmMs = await brain.prewarm();
   let runsOnBrain = 0;
+  const needsRotate = !String(primary).startsWith("gemini-live");
   const ensureFreshWarmBrain = async () => {
-    if (runsOnBrain < 4) return;
+    if (!needsRotate || runsOnBrain < 4) return;
     brain.close?.();
     brain = createTieredEngine({ primary, escalate });
     await brain.prewarm();
@@ -331,6 +332,30 @@ export async function runDemoParityBenchmark({
         return { pass: res.status !== "confirm_required" && focusedNotes && wroteHaiku, res, overlays };
       },
     },
+    {
+      id: "14_close_recently_opened_tabs",
+      source: "Joshua Recording #4 (Close all tabs just recently opened)",
+      goal: "Close all the tabs you just recently opened.",
+      needsImage: false,
+      async run() {
+        const overlays = [];
+        const initialIds = new Set(mockTabs25.filter((_, i) => i !== 1 && i !== 2 && i !== 3).map(t => t.id));
+        const cua = { async listTabs() { return mockTabs25; }, async finalize() { return "ok"; } };
+        const res = await runSkydive({
+          cua,
+          goal: this.goal,
+          engine: brain,
+          liveMode: true,
+          frontmostApp: "Brave Browser",
+          sessionInitialTabIds: initialIds,
+          finalizeOnExit: false,
+          onOverlay: a => overlays.push(a),
+        });
+        const closed = new Set(overlays.filter(a => a.op === "close_tabs").flatMap(a => a.indices ?? []));
+        const pass = res.status !== "confirm_required" && [2, 3, 4].every(n => closed.has(n)) && !closed.has(1);
+        return { pass, res, overlays };
+      },
+    },
   ];
 
   const results = [];
@@ -338,7 +363,7 @@ export async function runDemoParityBenchmark({
     if (c.needsImage && !screenImage) continue;
     const runs = [];
     for (let r = 0; r < repeats; r++) {
-      if (r > 0) {
+      if (needsRotate && r > 0) {
         brain.close?.();
         brain = createTieredEngine({ primary, escalate });
         await brain.prewarm();
@@ -405,8 +430,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     return i >= 0 ? args[i + 1] : null;
   };
   await runDemoParityBenchmark({
-    primary: get("--primary") || "claude-haiku",
-    escalate: get("--escalate") || "claude-sonnet",
+    primary: get("--primary") || defaultPrimaryEngine(),
+    escalate: get("--escalate") || undefined,
     screenshotPath: get("--screenshot") ? path.resolve(get("--screenshot")) : null,
     outJsonPath: get("--out") ? path.resolve(get("--out")) : null,
     repeats: Number(get("--repeats") || 1),
