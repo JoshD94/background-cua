@@ -6,6 +6,7 @@ import { inspect } from "node:util";
 import { keyEvents, typingCommands } from "./keys.mjs";
 import { compactText, findSubmit, imageSize, loginFields, pickElement, tabRole, textChanges } from "./elements.mjs";
 import { runPilot } from "./pilot.mjs";
+import { FILLED_MASK, sanitizeSnapshot } from "./sensitive.mjs";
 import { clip, isLabel, isObject, sleep, waitBudget } from "./util.mjs";
 
 const BRAVE = "com.brave.Browser";
@@ -26,7 +27,8 @@ const FENCE = "untrusted-page-text";
 const unfence = text => String(text).replace(/<\/?untrusted-page-text>/gi, "");
 export const fenced = text => `<${FENCE}>\n${unfence(text)}\n</${FENCE}>`;
 
-export function renderTabParts(tabId, snap, options = {}) {
+export function renderTabParts(tabId, raw, options = {}) {
+  const snap = sanitizeSnapshot(raw);
   const head = `Tab ${tabId} "${clip(snap.title, 120)}" ${snap.url} [${snap.visibility ?? "?"}${snap.hasFocus ? ", user focused" : ""}]${isBotWall(snap) ? `\n${botNote(tabId)}` : ""}`;
   const text = clip(snap.text ?? "", options.textLimit ?? 1000);
   const all = snap.elements ?? [];
@@ -36,8 +38,9 @@ export function renderTabParts(tabId, snap, options = {}) {
     const role = tabRole(e);
     const secret = e.tag === "input" && String(e.type ?? "").toLowerCase() === "password";
     let line = `${e.index} ${role}`;
-    if (e.label && !(secret && e.value !== undefined && e.label === String(e.value).trim().slice(0, 120))) line += ` "${clip(e.label, 80)}"`;
+    if (e.label) line += ` "${clip(e.label, 80)}"`;
     if (secret) line += e.filled || (e.value !== undefined && e.value !== "") ? " (password, filled)" : " (password)";
+    else if (e.sensitive) line += ` ${FILLED_MASK}`;
     else if (e.value !== undefined && e.value !== "" && role !== "button") line += ` value="${clip(e.value, 80)}"`;
     if (e.checked !== undefined) line += e.checked ? " checked" : " unchecked";
     if (e.href) line += ` → ${clip(shortHref(e.href, snap.url), 80)}`;
@@ -295,7 +298,7 @@ export function createTabs(ctx) {
     }
     async function resolve(target, purpose) {
       if (Number.isSafeInteger(target) && target >= 0) return { index: target };
-      const line = typeof target === "string" ? /^(\d+) [a-z]+( "|$| →| value=)/.exec(target) : null;
+      const line = typeof target === "string" ? /^(\d+) [a-z]+( "|$| →| value=| \()/.exec(target) : null;
       if (line) return { index: Number(line[1]) };
       if (!isLabel(target)) throw new Error(`Pass an element number from the latest tab state or its label text, got ${target === undefined ? "undefined (a variable or property you passed has no value)" : inspect(target, { depth: 1 })}`);
       const first = (await snapshot(600, 0)).elements ?? [];

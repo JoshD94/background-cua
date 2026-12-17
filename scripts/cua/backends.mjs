@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
+import { createShield } from "./sensitive.mjs";
 
 const OCU_APP = "/Applications/Open Computer Use.app/Contents/MacOS/OpenComputerUse";
 
@@ -293,7 +294,7 @@ export class SecretsEngine {
 
 const UNLOCKED_OCU_TOOLS = new Set(["list_apps", "window_list", "release_apps"]);
 
-export function createRouter({ ocu, obu, host, appLocks = null }) {
+export function createRouter({ ocu, obu, host, appLocks = null, shield = createShield() }) {
   const attached = new Set();
   const router = {
     async request(method, params = {}, timeoutMs) {
@@ -307,7 +308,7 @@ export function createRouter({ ocu, obu, host, appLocks = null }) {
         if (appLocks && !UNLOCKED_OCU_TOOLS.has(name) && typeof params.app === "string" && params.app.trim()) {
           await appLocks.acquire(params.app, { timeoutMs: timeoutMs ?? 30_000 });
         }
-        return ocu.call(name, params, timeoutMs ?? 30_000);
+        return shield.clean(method, params, await ocu.call(name, params, timeoutMs ?? 30_000));
       }
       if (backend === "host" && Object.hasOwn(host, name)) {
         if (appLocks && name === "fillAppCredential" && typeof params.app === "string" && params.app.trim()) {
@@ -320,7 +321,7 @@ export function createRouter({ ocu, obu, host, appLocks = null }) {
       const result = await obu.request(name, params, timeoutMs ?? 15_000);
       if (name === "attach") attached.add(params.tabId);
       if (name === "finalizeTabs") attached.clear();
-      return result;
+      return shield.clean(method, params, result);
     },
     detachAll: (send = router.request) => Promise.all([...attached].map(tabId => send("obu:detach", { tabId }, 5000).catch(() => {}))),
     endSession: () => Promise.resolve().then(() => ocu.endSession()).finally(() => appLocks?.releaseAll()),

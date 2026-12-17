@@ -22,7 +22,7 @@ Apps (SkyLight default for coords/drag/scroll/keys; closed apps open hidden; Bra
   app = await cua.getApp("Notes", { windowId?, initialState? }) · app.query("Send") · app.getAXState({ windowPlacement?: "agent_display" | "restore" })
   app.click(t | [x, y], { button?, count?, normalized?, method? }) · app.hover([x, y]) · app.drag(from, to) · app.scroll(t | [x, y], "down") · app.batch([...])
   app.setValue(t, text) · app.typeText(text, { element?, method? }) · app.pressKey("cmd+s" | ",")
-Vault: cua.credentials("site") · tab.fillCredential(t, { field: "username" | "password" | "totp", item? }) · app.fillCredential(t, { field }). "refused: …" is a guard: never work around it.
+Vault: cua.credentials("site") · tab.fillCredential(t, { field: "username" | "password" | "totp", item? }) · app.fillCredential(t, { field }). "refused: …" is a guard: never work around it. "(sensitive, filled)" = a secret is in that field; its value is never shown.
 Inventory: cua.listTabs() (* = user's active tab; background calls won't steal focus, never close his tabs unless asked) · cua.listApps() · cua.listWindows(app?)
 Capture: x.screenshot({ maxEdge? }) · cua.screenshot({ app, title? } | { windowId } | { tab }) · rec = await x.record(); await rec.stop() → MP4
 Modules: cua.recipe(url?) labels that worked on a site before · await cua.use("forms") · cua.modules() · cua.saveModule(name, "export default cua => ({ … })")

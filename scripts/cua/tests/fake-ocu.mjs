@@ -30,6 +30,9 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   }
   const windowId = a.window_id ?? (a.window_title === "B" || a.title === "B" ? 43 : 42);
   if (name === "get_app_state" && a.include_screenshot) return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${tree()}\nwindow_id=${windowId}` }, { type: "image", data: sizedPng(2000, 1000), mimeType: "image/png" }] } });
+  if (name === "get_app_state" && a.app === "Form") return text(["App=com.example.form (pid 2)", 'Window: "Form", App: Form.', "0 standard window Form",
+    "\t1 text field (settable, string) Search Value: mouse", "\t2 text field (settable, string) Description: Password, Value: Planted-hunter2, Secondary Actions: Raise",
+    "\t3 text Echo Planted-hunter2", "", "The focused UI element is 2 text field (settable, string) Description: Password, Value: Planted-hunter2."].join("\n"));
   if (name === "get_app_state") return text(tree());
   if (name === "release_apps") {
     if (process.env.CUA_FAKE_RELEASE_LOG) appendFileSync(process.env.CUA_FAKE_RELEASE_LOG, `release launched=${launched}\n`);
