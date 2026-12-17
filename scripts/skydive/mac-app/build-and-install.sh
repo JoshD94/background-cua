@@ -16,6 +16,7 @@ swiftc -O \
   -framework AVFoundation \
   -framework CoreAudio \
   -framework CoreGraphics \
+  -framework Speech \
   -framework Vision \
   "$SRC_DIR/SkydiveApp.swift" \
   -o "$APP_DIR/Contents/MacOS/Skydive"

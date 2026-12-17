@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import Foundation
+import Speech
 import Vision
 
 final class NonActivatingPanel: NSPanel {
@@ -207,6 +208,29 @@ final class SkydiveCanvasView: NSView {
                     at: CGPoint(x: (first.x / 1000.0) * bounds.width, y: (first.y / 1000.0) * bounds.height - 28),
                     accent: color
                 )
+            } else if item.shape == "badge" {
+                NSShadow().set()
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .bold),
+                    .foregroundColor: NSColor.white
+                ]
+                let label = NSAttributedString(string: item.text, attributes: attrs)
+                let sz = label.size()
+                let bw = max(20, ceil(sz.width) + 10)
+                let bh = max(18, ceil(sz.height) + 4)
+                let rect = CGRect(
+                    x: max(4, min(bounds.width - bw - 4, px - bw / 2)),
+                    y: max(28, min(bounds.height - bh - 4, py - bh / 2)),
+                    width: bw,
+                    height: bh
+                )
+                let bg = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+                NSColor(calibratedRed: 0.08, green: 0.42, blue: 0.68, alpha: 0.92).setFill()
+                bg.fill()
+                NSColor.white.withAlphaComponent(0.75).setStroke()
+                bg.lineWidth = 1.0
+                bg.stroke()
+                label.draw(at: CGPoint(x: rect.minX + (bw - sz.width) / 2, y: rect.minY + (bh - sz.height) / 2))
             } else {
                 let outer = NSBezierPath(ovalIn: CGRect(x: px - 12, y: py - 12, width: 24, height: 24))
                 color.withAlphaComponent(0.20).setFill()
@@ -286,6 +310,44 @@ final class SkydiveOverlayController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.items.removeAll { $0.kind == "bubble" }
+            self.canvas?.items = self.items
+            if self.items.isEmpty { self.panel?.orderOut(nil) }
+        }
+    }
+
+    func showNumberBadges(_ targets: [AxElementInfo]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.ensureWindow()
+            let now = ProcessInfo.processInfo.systemUptime
+            self.items.removeAll { $0.shape == "badge" }
+            for (idx, el) in targets.prefix(36).enumerated() {
+                self.items.append(OverlayItem(
+                    kind: "draw",
+                    shape: "badge",
+                    x: el.rect.midX,
+                    y: el.rect.midY,
+                    w: 0,
+                    h: 0,
+                    r: 0,
+                    x2: 0,
+                    y2: 0,
+                    points: [],
+                    text: "\(idx + 1)",
+                    colorName: "cyan",
+                    createdAt: now
+                ))
+            }
+            self.canvas?.items = self.items
+            self.panel?.orderFrontRegardless()
+            self.schedulePrune()
+        }
+    }
+
+    func clearNumberBadges() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.items.removeAll { $0.shape == "badge" }
             self.canvas?.items = self.items
             if self.items.isEmpty { self.panel?.orderOut(nil) }
         }
@@ -652,6 +714,8 @@ struct LiveClauseTracker {
         let exact: Set<String> = [
             "okay", "ok", "all right", "alright", "yeah", "yes", "nice", "cool", "great",
             "there it is", "here it is", "um", "uh", "hmm", "so", "well", "right",
+            "let's see", "one second", "hold on a sec", "interesting", "wait a second",
+            "oh cool", "thanks", "thank you", "got it", "nice job", "good job",
             "okay here's my desktop", "ok here's my desktop", "here's my desktop"
         ]
         if exact.contains(low) { return true }
@@ -659,6 +723,340 @@ struct LiveClauseTracker {
             return true
         }
         return false
+    }
+}
+
+struct AxElementInfo {
+    let role: String
+    let label: String
+    let rect: CGRect
+}
+
+enum AxElementScanner {
+    private static let actionableRoles: Set<String> = [
+        "AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXCheckBox",
+        "AXRadioButton", "AXTab", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSwitch"
+    ]
+
+    static func scanFrontmost(maxItems: Int = 36) -> [AxElementInfo] {
+        guard AXIsProcessTrusted(),
+              let front = NSWorkspace.shared.frontmostApplication,
+              !ScreenTools.isPrivacyBlockedApp(front.localizedName),
+              let screen = NSScreen.main ?? NSScreen.screens.first else {
+            return []
+        }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        var winRef: CFTypeRef?
+        let root: AXUIElement
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+           let w = winRef, CFGetTypeID(w) == AXUIElementGetTypeID() {
+            root = unsafeBitCast(w, to: AXUIElement.self)
+        } else {
+            root = appEl
+        }
+        let frame = screen.frame
+        guard frame.width > 0, frame.height > 0 else { return [] }
+        var out: [AxElementInfo] = []
+        var visited = 0
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var head = 0
+        while head < queue.count && visited < 320 && out.count < maxItems {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String ?? "")
+                : ""
+            if role == "AXSecureTextField" { continue }
+            if actionableRoles.contains(role), let rect = normalizedRect(of: el, in: frame) {
+                let label = elementLabel(of: el)
+                if !label.isEmpty && rect.width >= 4 && rect.height >= 4 {
+                    let shortRole = role.replacingOccurrences(of: "AX", with: "").lowercased()
+                    out.append(AxElementInfo(role: shortRole, label: String(label.prefix(48)), rect: rect))
+                }
+            }
+            if depth < 8 {
+                var kidsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+                   let kids = kidsRef as? [AXUIElement] {
+                    for kid in kids.prefix(48) {
+                        queue.append((kid, depth + 1))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    static func match(label: String, in elements: [AxElementInfo]) -> AxElementInfo? {
+        let needle = label.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !needle.isEmpty else { return nil }
+        var exact: [AxElementInfo] = []
+        var partial: [AxElementInfo] = []
+        for el in elements {
+            let cand = el.label.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            if cand == needle {
+                exact.append(el)
+            } else if needle.count >= 3 && cand.contains(needle) {
+                partial.append(el)
+            }
+        }
+        if exact.count == 1 { return exact[0] }
+        if exact.isEmpty && partial.count == 1 { return partial[0] }
+        return nil
+    }
+
+    static func formatSummary(_ elements: [AxElementInfo]) -> String {
+        elements.prefix(28).enumerated().map { idx, el in
+            "\(idx + 1). \(el.role) \"\(el.label)\" @(\(Int(el.rect.midX)),\(Int(el.rect.midY)))"
+        }.joined(separator: "\n")
+    }
+
+    static func parseNumberPick(_ clause: String) -> Int? {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let words: [String: Int] = [
+            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+            "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+            "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20
+        ]
+        let pat = #"^(?:click(?:\s+number)?|number|pick|select)\s+([a-z0-9]+)$"#
+        if let rx = try? NSRegularExpression(pattern: pat),
+           let m = rx.firstMatch(in: low, range: NSRange(location: 0, length: (low as NSString).length)),
+           m.numberOfRanges >= 2 {
+            let tok = (low as NSString).substring(with: m.range(at: 1))
+            if let num = Int(tok), num >= 1, num <= 36 { return num }
+            if let num = words[tok] { return num }
+        }
+        if let num = Int(low), num >= 1, num <= 36 { return num }
+        return nil
+    }
+
+    private static func elementLabel(of el: AXUIElement) -> String {
+        let attrs = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute]
+        for attr in attrs {
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+               let s = val as? String {
+                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { return clean }
+            }
+        }
+        return ""
+    }
+
+    private static func normalizedRect(of el: AXUIElement, in screen: CGRect) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pRaw = posRef, let sRaw = sizeRef,
+              CFGetTypeID(pRaw) == AXValueGetTypeID(), CFGetTypeID(sRaw) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(unsafeBitCast(pRaw, to: AXValue.self), .cgPoint, &pt),
+              AXValueGetValue(unsafeBitCast(sRaw, to: AXValue.self), .cgSize, &sz),
+              pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite,
+              sz.width > 1, sz.height > 1 else {
+            return nil
+        }
+        let nx = (pt.x / screen.width) * 1000.0
+        let ny = (pt.y / screen.height) * 1000.0
+        let nw = (sz.width / screen.width) * 1000.0
+        let nh = (sz.height / screen.height) * 1000.0
+        guard nx >= -20, ny >= -20, nx + nw <= 1020, ny + nh <= 1020 else { return nil }
+        return CGRect(x: max(0, nx), y: max(0, ny), width: min(1000, nw), height: min(1000, nh))
+    }
+}
+
+struct FrameDiffResult {
+    let changed: Bool
+    let rect: [Int]?
+}
+
+final class FrameDiffGate {
+    static let cols = 64
+    static let rows = 40
+    private let lock = NSLock()
+    private var lastGrid: [UInt8]?
+
+    static func sampleGrid(rep: NSBitmapImageRep) -> [UInt8] {
+        guard let data = rep.bitmapData else { return [] }
+        let w = rep.pixelsWide
+        let h = rep.pixelsHigh
+        let bpr = rep.bytesPerRow
+        guard w > 0, h > 0, bpr > 0 else { return [] }
+        var grid = [UInt8](repeating: 0, count: cols * rows)
+        for row in 0..<rows {
+            let py = min(h - 1, (row * h + h / 2) / rows)
+            let rowPtr = data.advanced(by: py * bpr)
+            for col in 0..<cols {
+                let px = min(w - 1, (col * w + w / 2) / cols) * 4
+                let luma = (Int(rowPtr[px]) * 77 + Int(rowPtr[px + 1]) * 150 + Int(rowPtr[px + 2]) * 29) >> 8
+                grid[row * cols + col] = UInt8(luma)
+            }
+        }
+        return grid
+    }
+
+    func reset() {
+        lock.lock()
+        lastGrid = nil
+        lock.unlock()
+    }
+
+    func feed(_ grid: [UInt8], threshold: Int = 8) -> FrameDiffResult {
+        guard !grid.isEmpty else { return FrameDiffResult(changed: true, rect: nil) }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let prev = lastGrid, prev.count == grid.count else {
+            lastGrid = grid
+            return FrameDiffResult(changed: true, rect: nil)
+        }
+        var minC = Int.max
+        var minR = Int.max
+        var maxC = -1
+        var maxR = -1
+        for idx in 0..<grid.count where abs(Int(grid[idx]) - Int(prev[idx])) > threshold {
+            let r = idx / Self.cols
+            let c = idx % Self.cols
+            if c < minC { minC = c }
+            if c > maxC { maxC = c }
+            if r < minR { minR = r }
+            if r > maxR { maxR = r }
+        }
+        guard maxC >= 0 else { return FrameDiffResult(changed: false, rect: nil) }
+        lastGrid = grid
+        let x = Int(round(Double(minC) / Double(Self.cols) * 1000.0))
+        let y = Int(round(Double(minR) / Double(Self.rows) * 1000.0))
+        let x2 = Int(round(Double(maxC + 1) / Double(Self.cols) * 1000.0))
+        let y2 = Int(round(Double(maxR + 1) / Double(Self.rows) * 1000.0))
+        return FrameDiffResult(changed: true, rect: [x, y, max(1, x2 - x), max(1, y2 - y)])
+    }
+}
+
+final class LocalSpeechStreamer {
+    private let engine = AVAudioEngine()
+    private var recognizer: SFSpeechRecognizer?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var active = false
+    private var lastText = ""
+    private var silenceTimer: Timer?
+    private var onPartial: ((String) -> Void)?
+    private var onCommit: ((String) -> Void)?
+    private var onError: ((String) -> Void)?
+
+    func start(
+        onPartial: @escaping (String) -> Void,
+        onCommit: @escaping (String) -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        guard !active else { return }
+        self.onPartial = onPartial
+        self.onCommit = onCommit
+        self.onError = onError
+        let auth = SFSpeechRecognizer.authorizationStatus()
+        if auth == .notDetermined {
+            SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                DispatchQueue.main.async {
+                    if status == .authorized { self?.beginListening() }
+                    else { onError("Enable Speech Recognition for $0 local voice") }
+                }
+            }
+            return
+        }
+        guard auth == .authorized else {
+            onError("Speech Recognition permission denied")
+            return
+        }
+        beginListening()
+    }
+
+    func stop() {
+        active = false
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        task?.cancel()
+        task = nil
+        request?.endAudio()
+        request = nil
+        engine.inputNode.removeTap(onBus: 0)
+        if engine.isRunning { engine.stop() }
+        lastText = ""
+    }
+
+    private func beginListening() {
+        let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        guard let rec, rec.isAvailable else {
+            onError?("Local macOS speech recognizer unavailable")
+            return
+        }
+        recognizer = rec
+        active = true
+        let input = engine.inputNode
+        let fmt = input.outputFormat(forBus: 0)
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
+            self?.request?.append(buf)
+        }
+        do {
+            engine.prepare()
+            try engine.start()
+            restartTask()
+        } catch {
+            onError?("Local mic failed: \(error.localizedDescription)")
+            stop()
+        }
+    }
+
+    private func restartTask() {
+        guard active, let rec = recognizer else { return }
+        task?.cancel()
+        request?.endAudio()
+        lastText = ""
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.taskHint = .dictation
+        if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        request = req
+        task = rec.recognitionTask(with: req) { [weak self] result, err in
+            guard let self, self.active else { return }
+            if let res = result {
+                let txt = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty && txt != self.lastText {
+                    self.lastText = txt
+                    self.onPartial?(txt)
+                    DispatchQueue.main.async {
+                        self.silenceTimer?.invalidate()
+                        self.silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: false) { [weak self] _ in
+                            guard let self, self.active else { return }
+                            let commit = self.lastText
+                            self.lastText = ""
+                            if !commit.isEmpty { self.onCommit?(commit) }
+                            self.restartTask()
+                        }
+                    }
+                }
+                if res.isFinal {
+                    DispatchQueue.main.async {
+                        self.silenceTimer?.invalidate()
+                        let commit = self.lastText
+                        self.lastText = ""
+                        if !commit.isEmpty { self.onCommit?(commit) }
+                        self.restartTask()
+                    }
+                }
+            }
+            if err != nil && self.active {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, self.active else { return }
+                    self.restartTask()
+                }
+            }
+        }
     }
 }
 
@@ -1555,7 +1953,7 @@ enum ScreenTools {
         return String(hash, radix: 16)
     }
 
-    static func captureScreenJpegBase64(maxEdge: CGFloat = 1024) -> [String: Any]? {
+    static func captureScreenJpegBase64(maxEdge: CGFloat = 768, diffGate: FrameDiffGate? = nil) -> [String: Any]? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         let frontName = NSWorkspace.shared.frontmostApplication?.localizedName
         if isPrivacyBlockedApp(frontName) { return nil }
@@ -1608,16 +2006,22 @@ enum ScreenTools {
             image.draw(in: NSRect(x: 0, y: 0, width: dstW, height: dstH))
         }
         NSGraphicsContext.restoreGraphicsState()
-        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.60]) else {
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.58]) else {
             return nil
         }
-        return [
+        var out: [String: Any] = [
             "base64": jpeg.base64EncodedString(),
             "mimeType": "image/jpeg",
             "width": dstW,
             "height": dstH,
             "frameHash": computeFrameHash(rep: rep)
         ]
+        if let gate = diffGate {
+            let diff = gate.feed(FrameDiffGate.sampleGrid(rep: rep))
+            out["changed"] = diff.changed
+            if let rect = diff.rect { out["changedRect"] = rect }
+        }
+        return out
     }
 
     static func typeOnScreen(_ text: String) {
@@ -2039,14 +2443,14 @@ final class ScreenFrameBuffer {
             age = ProcessInfo.processInfo.systemUptime - latestAt
         }
         if let cached, age <= maxAgeSecs { return cached }
-        return ScreenTools.captureScreenJpegBase64(maxEdge: 1024)
+        return ScreenTools.captureScreenJpegBase64(maxEdge: 768)
     }
 
     private func captureOnce() {
         guard !capturing, CGPreflightScreenCaptureAccess() else { return }
         capturing = true
         defer { capturing = false }
-        if let frame = ScreenTools.captureScreenJpegBase64(maxEdge: 1024) {
+        if let frame = ScreenTools.captureScreenJpegBase64(maxEdge: 768) {
             latestFrame = frame
             latestAt = ProcessInfo.processInfo.systemUptime
         }
@@ -2062,11 +2466,16 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private let frameBuffer = ScreenFrameBuffer()
     private let daemon = DaemonClient()
     private var streamer: ContinuousElevenLabsStreamer?
+    private let localStreamer = LocalSpeechStreamer()
+    private var voiceMode = "elevenlabs"
     private var clauseTracker = LiveClauseTracker()
     private var mouseTracker = MouseTakeoverTracker()
+    private var numberedTargets: [AxElementInfo] = []
     private var geminiMenuItem: NSMenuItem?
     private var haikuMenuItem: NSMenuItem?
-    private var activeEnginePrimary = "gemini-live"
+    private var elevenVoiceMenuItem: NSMenuItem?
+    private var localVoiceMenuItem: NSMenuItem?
+    private var activeEnginePrimary = "claude-haiku"
     private var isLive = false
     private var isActing = false
     private var activeTurnId = 0
@@ -2104,10 +2513,12 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         log("Skydive.app started (pid=\(ProcessInfo.processInfo.processIdentifier))")
         if let key = loadElevenLabsKey() {
             streamer = ContinuousElevenLabsStreamer(apiKey: key)
+            voiceMode = "elevenlabs"
         } else {
-            log("missing ElevenLabs API key")
-            stage.showCaption("Missing ElevenLabs API key", showOrb: false, autoHideAfter: 4)
+            log("no ElevenLabs key; defaulting to $0 local macOS speech")
+            voiceMode = "local"
         }
+        syncVoiceMenuState()
         setupHotkeys()
         ScreenTools.onSyntheticInput = { [weak self] in
             self?.mouseTracker.noteSyntheticInput(now: ProcessInfo.processInfo.systemUptime)
@@ -2191,15 +2602,25 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         clear.target = self
         menu.addItem(clear)
         menu.addItem(.separator())
-        let engGemini = NSMenuItem(title: "Engine: Gemini 4 Live (Fastest · API)", action: #selector(useGeminiLiveEngine), keyEquivalent: "")
-        engGemini.target = self
-        menu.addItem(engGemini)
-        let engHaiku = NSMenuItem(title: "Engine: Claude Haiku ($0 Sub)", action: #selector(useClaudeHaikuEngine), keyEquivalent: "")
+        let engHaiku = NSMenuItem(title: "Engine: Claude Haiku ($0 Sub · Default)", action: #selector(useClaudeHaikuEngine), keyEquivalent: "")
         engHaiku.target = self
         menu.addItem(engHaiku)
+        let engGemini = NSMenuItem(title: "Engine: Gemini 4 Live (Turbo · API)", action: #selector(useGeminiLiveEngine), keyEquivalent: "")
+        engGemini.target = self
+        menu.addItem(engGemini)
         self.geminiMenuItem = engGemini
         self.haikuMenuItem = engHaiku
         syncEngineMenuState()
+        menu.addItem(.separator())
+        let vEleven = NSMenuItem(title: "Voice: ElevenLabs Realtime (Fastest)", action: #selector(useElevenLabsVoice), keyEquivalent: "")
+        vEleven.target = self
+        menu.addItem(vEleven)
+        let vLocal = NSMenuItem(title: "Voice: Local macOS ($0 Offline)", action: #selector(useLocalVoice), keyEquivalent: "")
+        vLocal.target = self
+        menu.addItem(vLocal)
+        self.elevenVoiceMenuItem = vEleven
+        self.localVoiceMenuItem = vLocal
+        syncVoiceMenuState()
         menu.addItem(.separator())
         let perms = NSMenuItem(title: "Request Permissions", action: #selector(requestPermsMenu), keyEquivalent: "")
         perms.target = self
@@ -2298,6 +2719,32 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func syncVoiceMenuState() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.elevenVoiceMenuItem?.state = self.voiceMode == "elevenlabs" ? .on : .off
+            self.localVoiceMenuItem?.state = self.voiceMode == "local" ? .on : .off
+        }
+    }
+
+    @objc private func useElevenLabsVoice() {
+        guard streamer != nil else {
+            stage.showAnswer("No ElevenLabs API key found", mode: "confirm", keepOrb: isLive, fadeCardAfter: 3.0)
+            return
+        }
+        voiceMode = "elevenlabs"
+        syncVoiceMenuState()
+        if isLive { stopLive(reason: "voice switch"); startLive() }
+        else { stage.showAnswer("Voice: ElevenLabs Realtime", mode: "listening", keepOrb: false, fadeCardAfter: 2.0) }
+    }
+
+    @objc private func useLocalVoice() {
+        voiceMode = "local"
+        syncVoiceMenuState()
+        if isLive { stopLive(reason: "voice switch"); startLive() }
+        else { stage.showAnswer("Voice: Local macOS ($0 Offline)", mode: "listening", keepOrb: false, fadeCardAfter: 2.0) }
+    }
+
     @objc private func openCommandBar() {
         commandBar.toggle { [weak self] text in
             guard let self else { return }
@@ -2361,16 +2808,14 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quitApp() {
         streamer?.stop()
+        localStreamer.stop()
         overlay.clear()
         stage.hide()
         NSApp.terminate(nil)
     }
 
     private func startLive() {
-        guard let streamer else {
-            stage.showCaption("Missing ElevenLabs API key", showOrb: false, autoHideAfter: 3)
-            return
-        }
+        let useLocal = (voiceMode == "local") || (streamer == nil)
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         if micStatus == .denied || micStatus == .restricted {
             log("startLive blocked: mic denied")
@@ -2391,35 +2836,38 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         lastPrewarmed = ""
         clauseTracker.reset()
         refreshBadge()
-        log("live session started")
+        log("live session started (voice=\(useLocal ? "local" : "elevenlabs"))")
         frameBuffer.start()
         stage.showOrbOnly(mode: "listening")
-        streamer.start(
-            onPartial: { [weak self] partial in
-                guard let self, self.isLive else { return }
-                self.overlay.clearBubblesOnly()
-                self.stage.showCaption(partial, mode: "listening", showOrb: true)
-                if partial.count >= 8 && partial != self.lastPrewarmed {
-                    self.lastPrewarmed = partial
-                    self.daemon.send(["op": "prewarm_target", "text": partial]) { _ in }
-                }
-                if let clause = self.clauseTracker.consumePartial(partial) {
-                    self.log("mid-speech clause: \(clause)")
-                    self.dispatchLiveClause(clause)
-                }
-            },
-            onCommit: { [weak self] committed in
-                guard let self, self.isLive else { return }
-                if let tail = self.clauseTracker.consumeCommit(committed) {
-                    self.log("vad commit clause: \(tail)")
-                    self.dispatchLiveClause(tail)
-                }
-            },
-            onError: { [weak self] msg in
-                self?.log("streamer error: \(msg)")
-                self?.stage.showCaption("Audio error: \(msg)", showOrb: true, autoHideAfter: 3)
+        let handlePartial: (String) -> Void = { [weak self] partial in
+            guard let self, self.isLive else { return }
+            self.overlay.clearBubblesOnly()
+            self.stage.showCaption(partial, mode: "listening", showOrb: true)
+            if partial.count >= 8 && partial != self.lastPrewarmed {
+                self.lastPrewarmed = partial
+                self.daemon.send(["op": "prewarm_target", "text": partial]) { _ in }
             }
-        )
+            if let clause = self.clauseTracker.consumePartial(partial) {
+                self.log("mid-speech clause: \(clause)")
+                self.dispatchLiveClause(clause)
+            }
+        }
+        let handleCommit: (String) -> Void = { [weak self] committed in
+            guard let self, self.isLive else { return }
+            if let tail = self.clauseTracker.consumeCommit(committed) {
+                self.log("vad commit clause: \(tail)")
+                self.dispatchLiveClause(tail)
+            }
+        }
+        let handleError: (String) -> Void = { [weak self] msg in
+            self?.log("streamer error: \(msg)")
+            self?.stage.showCaption("Audio error: \(msg)", showOrb: true, autoHideAfter: 3)
+        }
+        if useLocal {
+            localStreamer.start(onPartial: handlePartial, onCommit: handleCommit, onError: handleError)
+        } else {
+            streamer?.start(onPartial: handlePartial, onCommit: handleCommit, onError: handleError)
+        }
     }
 
     private func stopLive(reason: String) {
@@ -2427,6 +2875,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         isLive = false
         isActing = false
         streamer?.stop()
+        localStreamer.stop()
+        numberedTargets.removeAll()
         frameBuffer.stop()
         clauseTracker.reset()
         overlay.clear()
@@ -2480,33 +2930,75 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
             return
         }
+        if low == "show numbers" || low == "show the numbers" || low == "number everything" {
+            let scanned = AxElementScanner.scanFrontmost(maxItems: 36)
+            numberedTargets = scanned
+            if scanned.isEmpty {
+                stage.showAnswer("No clickable controls found", mode: "listening", keepOrb: isLive, fadeCardAfter: 2.0)
+            } else {
+                overlay.showNumberBadges(scanned)
+                stage.showAnswer("Showing \(scanned.count) controls — say a number to click", mode: "listening", keepOrb: isLive, fadeCardAfter: 3.0)
+            }
+            return
+        }
+        if low == "hide numbers" || low == "hide the numbers" {
+            numberedTargets.removeAll()
+            overlay.clearNumberBadges()
+            if isLive { stage.showOrbOnly(mode: "listening") }
+            return
+        }
+        if !numberedTargets.isEmpty, let pick = AxElementScanner.parseNumberPick(clause), pick <= numberedTargets.count {
+            let target = numberedTargets[pick - 1]
+            numberedTargets.removeAll()
+            overlay.clearNumberBadges()
+            overlay.applyDrawAction(["shape": "point", "x": Double(target.rect.midX), "y": Double(target.rect.midY), "color": "cyan"])
+            motorQueue.async { ScreenTools.clickScreen(normX: target.rect.midX, normY: target.rect.midY) }
+            stage.showAnswer("Clicked #\(pick) \"\(target.label)\"", mode: "acting", keepOrb: isLive, fadeCardAfter: 1.8)
+            log("local Set-of-Mark click #\(pick): \(target.label)")
+            return
+        }
         if let localSummary = ScreenTools.tryFastLocalCommand(clause) {
             log("local fast-path: \(localSummary)")
             stage.showAnswer(localSummary, mode: "acting", keepOrb: isLive, fadeCardAfter: 2.0)
             return
         }
         if let ocrIntent = LocalOcrMatcher.parse(clause),
-           !ScreenTools.isPrivacyBlockedApp(NSWorkspace.shared.frontmostApplication?.localizedName),
-           let cgImg = ScreenTools.captureMainDisplayImage(),
-           let box = LocalOcrMatcher.findOnScreen(label: ocrIntent.label, in: cgImg) {
-            let cx = box.midX
-            let cy = box.midY
-            log("local OCR fast-path: \(ocrIntent.verb) \"\(ocrIntent.label)\" @ (\(Int(cx)),\(Int(cy)))")
-            if ocrIntent.verb == "circle" {
-                overlay.applyDrawAction([
-                    "shape": "box", "x": Double(cx), "y": Double(cy),
-                    "w": Double(max(44, box.width + 18)), "h": Double(max(26, box.height + 12)),
-                    "label": ocrIntent.label, "color": "coral"
-                ])
-                stage.showAnswer("Highlighted \"\(ocrIntent.label)\"", mode: "listening", keepOrb: isLive, fadeCardAfter: 2.2)
+           !ScreenTools.isPrivacyBlockedApp(NSWorkspace.shared.frontmostApplication?.localizedName) {
+            let axElements = AxElementScanner.scanFrontmost(maxItems: 36)
+            let axRect = AxElementScanner.match(label: ocrIntent.label, in: axElements)?.rect
+            let matchedBox: CGRect?
+            let via: String
+            if let r = axRect {
+                matchedBox = r
+                via = "AX"
+            } else if let cgImg = ScreenTools.captureMainDisplayImage(),
+                      let r = LocalOcrMatcher.findOnScreen(label: ocrIntent.label, in: cgImg) {
+                matchedBox = r
+                via = "OCR"
             } else {
-                overlay.applyDrawAction(["shape": "point", "x": Double(cx), "y": Double(cy), "color": "cyan"])
-                let count = ocrIntent.verb == "double_click" ? 2 : 1
-                let btn = ocrIntent.verb == "right_click" ? "right" : "left"
-                motorQueue.async { ScreenTools.clickScreen(normX: cx, normY: cy, count: count, button: btn) }
-                stage.showAnswer("Clicked \"\(ocrIntent.label)\"", mode: "acting", keepOrb: isLive, fadeCardAfter: 1.8)
+                matchedBox = nil
+                via = ""
             }
-            return
+            if let box = matchedBox {
+                let cx = box.midX
+                let cy = box.midY
+                log("local \(via) fast-path: \(ocrIntent.verb) \"\(ocrIntent.label)\" @ (\(Int(cx)),\(Int(cy)))")
+                if ocrIntent.verb == "circle" {
+                    overlay.applyDrawAction([
+                        "shape": "box", "x": Double(cx), "y": Double(cy),
+                        "w": Double(max(44, box.width + 18)), "h": Double(max(26, box.height + 12)),
+                        "label": ocrIntent.label, "color": "coral"
+                    ])
+                    stage.showAnswer("Highlighted \"\(ocrIntent.label)\"", mode: "listening", keepOrb: isLive, fadeCardAfter: 2.2)
+                } else {
+                    overlay.applyDrawAction(["shape": "point", "x": Double(cx), "y": Double(cy), "color": "cyan"])
+                    let count = ocrIntent.verb == "double_click" ? 2 : 1
+                    let btn = ocrIntent.verb == "right_click" ? "right" : "left"
+                    motorQueue.async { ScreenTools.clickScreen(normX: cx, normY: cy, count: count, button: btn) }
+                    stage.showAnswer("Clicked \"\(ocrIntent.label)\"", mode: "acting", keepOrb: isLive, fadeCardAfter: 1.8)
+                }
+                return
+            }
         }
         if isActing {
             activeTurnId += 1
@@ -2524,6 +3016,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         var showedAnswer = false
 
         let keepOrb = isLive
+        let initialAx = AxElementScanner.formatSummary(AxElementScanner.scanFrontmost(maxItems: 28))
+        let turnDiffGate = FrameDiffGate()
         turnQueue.async { [weak self] in
             guard let self, self.activeTurnId == turnId else { return }
             var payload: [String: Any] = [
@@ -2532,7 +3026,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 "frontmostApp": frontApp,
                 "supportsFrames": true
             ]
-            if let snap = self.frameBuffer.freshOrCapture(maxAgeSecs: 2.0) {
+            if !initialAx.isEmpty { payload["axSummary"] = initialAx }
+            if let snap = ScreenTools.captureScreenJpegBase64(maxEdge: 768, diffGate: turnDiffGate) ?? self.frameBuffer.freshOrCapture(maxAgeSecs: 2.0) {
                 payload["screenImage"] = snap
             }
             self.daemon.send(
@@ -2548,11 +3043,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             let freshFront = DispatchQueue.main.sync {
                                 NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
                             }
+                            let freshAx = AxElementScanner.formatSummary(AxElementScanner.scanFrontmost(maxItems: 28))
                             var frameMsg: [String: Any] = [
                                 "op": "frame",
                                 "frontmostApp": freshFront
                             ]
-                            if let freshSnap = ScreenTools.captureScreenJpegBase64(maxEdge: 1024) {
+                            if !freshAx.isEmpty { frameMsg["axSummary"] = freshAx }
+                            if let freshSnap = ScreenTools.captureScreenJpegBase64(maxEdge: 768, diffGate: turnDiffGate) {
                                 frameMsg["screenImage"] = freshSnap
                             }
                             self.log("sent fresh post-action frame (front=\(freshFront))")
@@ -2705,9 +3202,25 @@ if CommandLine.arguments.contains("--self-test") {
     let triggeredMove = !mouseTakeover.recordMouseMove(at: CGPoint(x: 100, y: 100), now: 2.0)
         && mouseTakeover.recordMouseMove(at: CGPoint(x: 160, y: 100), now: 2.05)
     let privacyOk = ScreenTools.isPrivacyBlockedApp("1Password") && !ScreenTools.isPrivacyBlockedApp("Brave Browser")
+    let sampleAx = [
+        AxElementInfo(role: "button", label: "Compose", rect: CGRect(x: 40, y: 120, width: 80, height: 32)),
+        AxElementInfo(role: "button", label: "Settings", rect: CGRect(x: 900, y: 80, width: 40, height: 32))
+    ]
+    let axHit = AxElementScanner.match(label: "Compose", in: sampleAx)?.rect.midX == 80
+    let numPick = AxElementScanner.parseNumberPick("click number 7") == 7 && AxElementScanner.parseNumberPick("click twelve") == 12
+    let diffGate = FrameDiffGate()
+    let g1 = [UInt8](repeating: 100, count: FrameDiffGate.cols * FrameDiffGate.rows)
+    var g2 = g1
+    g2[10 * FrameDiffGate.cols + 20] = 200
+    let d1 = diffGate.feed(g1)
+    let dSame = diffGate.feed(g1)
+    let dChanged = diffGate.feed(g2)
+    let diffOk = d1.changed && !dSame.changed && dChanged.changed && dChanged.rect != nil
+    let chatterOk = LiveClauseTracker.isFillerClause("let's see") && LiveClauseTracker.isFillerClause("thanks")
+    let v8Ok = axHit && numPick && diffOk && chatterOk
     let v7Ok = (ocrClick?.verb == "click" && ocrClick?.label == "Settings")
         && (ocrCircle?.verb == "circle" && ocrCircle?.label == "New mix")
-        && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk
+        && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk && v8Ok
     let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil) && (tab1 == 1) && (tabLast == 9) && (tabCloseNoSwitch == nil) && (closeTabs == [3, 2]) && (multiClauseApp == nil) && keyOk && v7Ok
     guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
         fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), closeTabs=\(closeTabs), multiClauseApp=\(String(describing: multiClauseApp)))\n", stderr)
