@@ -114,6 +114,7 @@ export async function startSkydiveDaemon({
         frontmostApp: req.frontmostApp ?? null,
         screenImage,
         axSummary: typeof req.axSummary === "string" ? req.axSummary : "",
+        braveTabs: Array.isArray(req.braveTabs) ? req.braveTabs : null,
         memoryNotes: loadMemory(),
         liveContext: liveMode ? liveContext : [],
         liveMode,
@@ -164,6 +165,7 @@ export async function startSkydiveDaemon({
           frontmostApp: req.frontmostApp ?? null,
           screenImage: req.screenImage ?? null,
           axSummary: typeof req.axSummary === "string" ? req.axSummary : "",
+          braveTabs: Array.isArray(req.braveTabs) ? req.braveTabs : null,
         });
         return;
       }
