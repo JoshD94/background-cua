@@ -25,8 +25,16 @@ export async function runDemoParityBenchmark({
     ? { base64: readFileSync(screenshotPath).toString("base64"), mimeType: "image/jpeg" }
     : null;
 
-  const brain = createTieredEngine({ primary, escalate });
+  let brain = createTieredEngine({ primary, escalate });
   const prewarmMs = await brain.prewarm();
+  let runsOnBrain = 0;
+  const ensureFreshWarmBrain = async () => {
+    if (runsOnBrain < 4) return;
+    brain.close?.();
+    brain = createTieredEngine({ primary, escalate });
+    await brain.prewarm();
+    runsOnBrain = 0;
+  };
 
   const mockTabs25 = Array.from({ length: 25 }, (_, i) => ({
     id: 500 + i,
@@ -224,6 +232,105 @@ export async function runDemoParityBenchmark({
         return { pass, res, overlays };
       },
     },
+    {
+      id: "11_close_multiple_tabs_atomic",
+      source: "Joshua Recording #1 (Close tabs 2, 3, 4)",
+      goal: "Close tab 2, tab 3, and tab 4 in Brave right now.",
+      needsImage: false,
+      async run() {
+        const overlays = [];
+        const activeTab = { kind: "tab", id: 524, url: "http://localhost:5444", title: "Haru", async getAXState() { return '0 button "Pause"'; } };
+        const cua = { async listTabs() { return mockTabs25; }, async useTab() { return activeTab; }, async finalize() { return "ok"; } };
+        const res = await runSkydive({
+          cua, goal: this.goal, engine: brain, liveMode: true, frontmostApp: "Brave Browser",
+          finalizeOnExit: false, onOverlay: a => overlays.push(a),
+        });
+        const closed = new Set(overlays.filter(a => a.op === "close_tabs").flatMap(a => a.indices ?? []));
+        const pass = res.status !== "confirm_required" && [2, 3, 4].every(n => closed.has(n));
+        return { pass, res, overlays };
+      },
+    },
+    {
+      id: "12_closed_loop_scroll_center_highlight",
+      source: "Joshua Recording #2 (Closed-loop X scroll + verify + highlight)",
+      goal: "Scroll down on X to find the comment about Skydive latency and highlight it once it appears.",
+      needsImage: false,
+      async run() {
+        const overlays = [];
+        let frames = 0;
+        const xTab = {
+          kind: "tab",
+          id: 801,
+          url: "https://x.com/home",
+          title: "Home / X",
+          async getAXState() {
+            if (frames === 0) {
+              return [
+                '0 heading "Home timeline on X"',
+                '1 article "Post by @alice: Top of feed — no Skydive comment visible yet"',
+              ].join("\n");
+            }
+            return [
+              '0 heading "Home timeline on X"',
+              '1 article "Comment by @bob (centered at x=500, y=480): Skydive latency is under 1 second now!"',
+            ].join("\n");
+          },
+        };
+        const cua = {
+          async listTabs() { return [{ id: 801, active: true, title: "Home / X", url: "https://x.com/home" }]; },
+          async useTab() { return xTab; },
+          async finalize() { return "ok"; },
+        };
+        const res = await runSkydive({
+          cua,
+          goal: this.goal,
+          engine: brain,
+          liveMode: true,
+          frontmostApp: "Brave Browser",
+          maxSteps: 4,
+          finalizeOnExit: false,
+          onOverlay: a => overlays.push(a),
+          requestFreshFrame: async () => {
+            frames++;
+            return { frontmostApp: "Brave Browser", screenImage: null };
+          },
+        });
+        const scrolledDown = overlays.some(a => a.op === "scroll_screen" && a.direction === "down");
+        const highlighted = overlays.some(a => a.op === "draw");
+        return { pass: res.ok && frames >= 1 && scrolledDown && highlighted, res, overlays };
+      },
+    },
+    {
+      id: "13_open_notes_and_write_haiku",
+      source: "Joshua Recording #3 (Multi-clause Notes + haiku)",
+      goal: "Open Notes and write me a short haiku about coding.",
+      needsImage: false,
+      async run() {
+        const overlays = [];
+        let inNotes = false;
+        const cua = { async listTabs() { return []; }, async finalize() { return "ok"; } };
+        const res = await runSkydive({
+          cua,
+          goal: this.goal,
+          engine: brain,
+          liveMode: true,
+          frontmostApp: "Brave Browser",
+          maxSteps: 4,
+          finalizeOnExit: false,
+          onOverlay: a => {
+            overlays.push(a);
+            if (a.op === "focus_app" && /notes/i.test(String(a.app ?? ""))) inNotes = true;
+          },
+          requestFreshFrame: async () => ({
+            frontmostApp: inNotes ? "Notes" : "Brave Browser",
+            screenImage: null,
+          }),
+        });
+        const focusedNotes = overlays.some(a => a.op === "focus_app" && /notes/i.test(String(a.app ?? "")));
+        const wroteHaiku = overlays.some(a => a.op === "write_screen" && String(a.text ?? "").trim().length >= 15);
+        return { pass: res.status !== "confirm_required" && focusedNotes && wroteHaiku, res, overlays };
+      },
+    },
   ];
 
   const results = [];
@@ -231,8 +338,17 @@ export async function runDemoParityBenchmark({
     if (c.needsImage && !screenImage) continue;
     const runs = [];
     for (let r = 0; r < repeats; r++) {
+      if (r > 0) {
+        brain.close?.();
+        brain = createTieredEngine({ primary, escalate });
+        await brain.prewarm();
+        runsOnBrain = 0;
+      } else {
+        await ensureFreshWarmBrain();
+      }
       const t0 = performance.now();
       const out = await c.run();
+      runsOnBrain++;
       const wallMs = Math.round(performance.now() - t0);
       runs.push({
         pass: out.pass,

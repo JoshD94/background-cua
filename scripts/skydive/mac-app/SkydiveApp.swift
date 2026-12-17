@@ -806,7 +806,8 @@ enum ScreenTools {
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if low.contains("don't") || low.contains("do not") || low.contains("not going")
             || low.contains("didn't") || low.contains("doesn't") || low.contains("won't")
-            || low.contains("never ") || low.contains("isn't") {
+            || low.contains("never ") || low.contains("isn't")
+            || low.contains(" and ") || low.contains(" then ") {
             return nil
         }
         let pattern = #"\b(?:go to|switch to|open|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?(brave(?:\s+browser|\s+tab)?|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
@@ -820,16 +821,67 @@ enum ScreenTools {
         return nil
     }
 
-    static func runAppleScript(_ script: String) {
+    static func runAppleScript(_ script: String, wait: Bool = false) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", script]
         try? p.run()
+        if wait { p.waitUntilExit() }
+    }
+
+    static func extractCloseTabIndices(_ clause: String) -> [Int] {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard low.contains("close") || low.contains("shut") || low.contains("exit") else { return [] }
+        let wordMap: [String: Int] = [
+            "1": 1, "one": 1, "first": 1, "1st": 1,
+            "2": 2, "two": 2, "second": 2, "2nd": 2,
+            "3": 3, "three": 3, "third": 3, "3rd": 3,
+            "4": 4, "four": 4, "fourth": 4, "4th": 4,
+            "5": 5, "five": 5, "fifth": 5, "5th": 5,
+            "6": 6, "six": 6, "sixth": 6, "6th": 6,
+            "7": 7, "seven": 7, "seventh": 7, "7th": 7,
+            "8": 8, "eight": 8, "eighth": 8, "8th": 8,
+            "9": 9, "nine": 9, "ninth": 9, "9th": 9
+        ]
+        let pattern = #"\btab\s+(1st|2nd|3rd|4th|5th|6th|7th|8th|9th|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|one|two|three|four|five|six|seven|eight|nine|[1-9])\b|\b(1st|2nd|3rd|4th|5th|6th|7th|8th|9th|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\s+tab\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let ns = low as NSString
+        var found: Set<Int> = []
+        for m in regex.matches(in: low, range: NSRange(location: 0, length: ns.length)) {
+            for g in 1..<m.numberOfRanges {
+                let r = m.range(at: g)
+                if r.location != NSNotFound, let val = wordMap[ns.substring(with: r)] {
+                    found.insert(val)
+                }
+            }
+        }
+        return found.sorted(by: >)
+    }
+
+    static func closeBraveTabs(indices: [Int]) {
+        let sorted = Array(Set(indices.filter { $0 >= 1 })).sorted(by: >)
+        if sorted.isEmpty {
+            runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 then close active tab of front window", wait: true)
+            return
+        }
+        let lines = sorted.map { idx in
+            "if (count of tabs of front window) >= \(idx) then close tab \(idx) of front window"
+        }.joined(separator: "\n")
+        let script = """
+        tell application "Brave Browser"
+          if (count of windows) > 0 then
+            \(lines)
+          end if
+        end tell
+        """
+        runAppleScript(script, wait: true)
     }
 
     static func extractOrdinalTabIndex(_ clause: String) -> Int? {
         let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        if low.contains("don't") || low.contains("not ") { return nil }
+        if low.contains("don't") || low.contains("not ") || low.contains("close") || low.contains("shut") || low.contains("exit") || low.contains("kill") {
+            return nil
+        }
         let map: [(String, Int)] = [
             ("first tab", 1), ("tab 1", 1), ("tab one", 1), ("1st tab", 1),
             ("second tab", 2), ("tab 2", 2), ("tab two", 2), ("2nd tab", 2),
@@ -858,7 +910,7 @@ enum ScreenTools {
                 postKeyCombo(keyCode, flags: [.maskCommand])
                 return
             }
-            runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 then set active tab index of front window to \(idx)")
+            runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 then set active tab index of front window to \(idx)", wait: true)
             return
         }
         if let q = query, !q.isEmpty {
@@ -879,7 +931,7 @@ enum ScreenTools {
               end if
             end tell
             """
-            runAppleScript(script)
+            runAppleScript(script, wait: true)
         }
     }
 
@@ -896,18 +948,21 @@ enum ScreenTools {
         let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
         let mouseBtn: CGMouseButton = isRight ? .right : .left
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .privateState)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.flags = []
             move.post(tap: .cghidEventTap)
         }
-        usleep(12_000)
+        usleep(14_000)
         for clickIdx in 1...max(1, min(3, count)) {
             if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: mouseBtn) {
+                down.flags = []
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
                 down.post(tap: .cghidEventTap)
             }
-            usleep(14_000)
+            usleep(16_000)
             if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: mouseBtn) {
+                up.flags = []
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
                 up.post(tap: .cghidEventTap)
             }
@@ -918,12 +973,14 @@ enum ScreenTools {
     static func dragScreen(x: CGFloat, y: CGFloat, x2: CGFloat, y2: CGFloat) {
         let p1 = screenPoint(normX: x, normY: y)
         let p2 = screenPoint(normX: x2, normY: y2)
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .privateState)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left) {
+            move.flags = []
             move.post(tap: .cghidEventTap)
         }
         usleep(15_000)
         if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left) {
+            down.flags = []
             down.post(tap: .cghidEventTap)
         }
         let steps = 14
@@ -931,30 +988,37 @@ enum ScreenTools {
             let t = CGFloat(step) / CGFloat(steps)
             let cur = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
             if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left) {
+                drag.flags = []
                 drag.post(tap: .cghidEventTap)
             }
             usleep(10_000)
         }
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
+            up.flags = []
             up.post(tap: .cghidEventTap)
         }
     }
 
-    static func scrollScreenAt(direction: String, amount: Int = 8, normX: CGFloat? = nil, normY: CGFloat? = nil) {
-        if let nx = normX, let ny = normY {
-            let pt = screenPoint(normX: nx, normY: ny)
-            let src = CGEventSource(stateID: .hidSystemState)
-            if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                move.post(tap: .cghidEventTap)
-            }
-            usleep(10_000)
+    static func scrollScreenAt(direction: String, amount: Int = 10, normX: CGFloat? = nil, normY: CGFloat? = nil) {
+        let pt = screenPoint(normX: normX ?? 500, normY: normY ?? 500)
+        let src = CGEventSource(stateID: .privateState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.flags = []
+            move.post(tap: .cghidEventTap)
         }
-        let mag = Int32(max(1, min(30, amount)))
+        usleep(10_000)
+        let mag = Int32(max(2, min(36, amount)))
         let low = direction.lowercased()
         let dy: Int32 = low == "down" ? -mag : (low == "up" ? mag : 0)
         let dx: Int32 = low == "right" ? -mag : (low == "left" ? mag : 0)
-        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-            ev.post(tap: .cghidEventTap)
+        if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            ev.location = pt
+            ev.flags = []
+            if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                ev.postToPid(frontPid)
+            } else {
+                ev.post(tap: .cghidEventTap)
+            }
         }
     }
 
@@ -986,7 +1050,7 @@ enum ScreenTools {
     }
 
     static func postKeyCombo(_ keyCode: CGKeyCode, flags: CGEventFlags) {
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .privateState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
             down.flags = flags
             down.post(tap: .cghidEventTap)
@@ -999,13 +1063,29 @@ enum ScreenTools {
     }
 
     static func scrollScreen(lines: Int32) {
-        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
-            ev.post(tap: .cghidEventTap)
-        }
+        scrollScreenAt(direction: lines < 0 ? "down" : "up", amount: Int(abs(lines)))
     }
 
     static func tryFastLocalCommand(_ clause: String) -> String? {
         let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        if low.contains("go to my desktop") || low.contains("go to desktop") || low == "desktop" || low == "show desktop" || low == "show my desktop" {
+            _ = focusApp("Finder")
+            return "Desktop"
+        }
+        let closeIndices = extractCloseTabIndices(clause)
+        if !closeIndices.isEmpty {
+            closeBraveTabs(indices: closeIndices)
+            return "Closed tab \(closeIndices.sorted().map(String.init).joined(separator: ", "))"
+        }
+        if low == "close tab" || low == "close this tab" || low == "exit out of it" || low == "close it" || low == "shut it down" {
+            let isBrave = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased().contains("brave")
+            if isBrave {
+                closeBraveTabs(indices: [])
+            } else {
+                postKeyCombo(13, flags: [.maskCommand])
+            }
+            return "Closed tab"
+        }
         if let appQuery = extractAppSwitchTarget(clause), let opened = focusApp(appQuery) {
             return "Switched to \(opened)"
         }
@@ -1080,10 +1160,6 @@ enum ScreenTools {
         if low == "new tab" || low == "open a new tab" {
             postKeyCombo(17, flags: [.maskCommand])
             return "New tab"
-        }
-        if low == "close tab" || low == "close this tab" {
-            postKeyCombo(13, flags: [.maskCommand])
-            return "Closed tab"
         }
         if low == "next tab" {
             postKeyCombo(48, flags: [.maskControl])
@@ -1178,16 +1254,18 @@ enum ScreenTools {
     static func typeOnScreen(_ text: String) {
         guard !text.isEmpty else { return }
         let utf16 = Array(text.utf16)
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .privateState)
         var offset = 0
         while offset < utf16.count {
             let end = min(utf16.count, offset + 20)
             var slice = Array(utf16[offset..<end])
             if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
+                down.flags = []
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 down.post(tap: .cghidEventTap)
             }
             if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                up.flags = []
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 up.post(tap: .cghidEventTap)
             }
@@ -1309,7 +1387,11 @@ final class DaemonClient {
         self.socketPath = socketPath
     }
 
-    func send(_ payload: [String: Any], onEvent: (([String: Any]) -> Void)? = nil, completion: @escaping ([String: Any]?) -> Void) {
+    func send(
+        _ payload: [String: Any],
+        onEvent: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)? = nil,
+        completion: @escaping ([String: Any]?) -> Void
+    ) {
         queue.async { [socketPath] in
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { completion(nil); return }
@@ -1331,13 +1413,22 @@ final class DaemonClient {
                 }
             }
             guard connected else { completion(nil); return }
-            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-                  var line = String(data: jsonData, encoding: .utf8) else {
-                completion(nil)
-                return
+            let writeObj: ([String: Any]) -> Void = { msg in
+                guard let data = try? JSONSerialization.data(withJSONObject: msg),
+                      var str = String(data: data, encoding: .utf8) else { return }
+                str.append("\n")
+                let utf8 = Array(str.utf8)
+                var sent = 0
+                while sent < utf8.count {
+                    let n = utf8.withUnsafeBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return -1 }
+                        return Darwin.write(fd, base.advanced(by: sent), utf8.count - sent)
+                    }
+                    if n <= 0 { break }
+                    sent += n
+                }
             }
-            line.append("\n")
-            _ = line.withCString { Darwin.write(fd, $0, strlen($0)) }
+            writeObj(payload)
             var buffer = Data()
             var chunk = [UInt8](repeating: 0, count: 4096)
             var finalObj: [String: Any]?
@@ -1350,8 +1441,8 @@ final class DaemonClient {
                     buffer.removeSubrange(0...nlIdx)
                     guard let obj = (try? JSONSerialization.jsonObject(with: row)) as? [String: Any] else { continue }
                     let ev = obj["event"] as? String
-                    if ev == "step" || ev == "overlay" {
-                        onEvent?(obj)
+                    if ev == "step" || ev == "overlay" || ev == "need_frame" {
+                        onEvent?(obj, writeObj)
                     } else {
                         finalObj = (obj["result"] as? [String: Any]) ?? obj
                         completion(finalObj)
@@ -1411,7 +1502,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.30&min_speech_duration_ms=90&language_code=en"
+            + "&vad_silence_threshold_secs=0.55&min_speech_duration_ms=100&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
             return
@@ -1608,9 +1699,9 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var otherKeyDuringOption = false
     private var lastEscAt: TimeInterval = 0
     private var lastPrewarmed = ""
-    private var partialFastHandled = false
     private var axPollTimer: Timer?
     private let turnQueue = DispatchQueue(label: "com.joshua.skydive.turns", qos: .userInitiated)
+    private let motorQueue = DispatchQueue(label: "com.joshua.skydive.motor", qos: .userInteractive)
 
     private let logURL: URL = {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/cua")
@@ -1839,7 +1930,6 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         isLive = true
         isActing = false
         lastPrewarmed = ""
-        partialFastHandled = false
         clauseTracker.reset()
         refreshBadge()
         log("live session started")
@@ -1850,40 +1940,17 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.isLive else { return }
                 self.overlay.clearBubblesOnly()
                 self.stage.showCaption(partial, mode: "listening", showOrb: true)
-                if !self.partialFastHandled, let tabIdx = ScreenTools.extractOrdinalTabIndex(partial) {
-                    self.partialFastHandled = true
-                    ScreenTools.activateBraveTab(index: tabIdx, query: nil)
-                    let lbl = tabIdx == 9 ? "Last tab" : "Tab \(tabIdx)"
-                    self.log("instant partial fast-path: \(lbl)")
-                    self.stage.showAnswer(lbl, mode: "acting", keepOrb: true, fadeCardAfter: 1.5)
-                    return
-                }
-                if !self.partialFastHandled, let appQuery = ScreenTools.extractAppSwitchTarget(partial) {
-                    if let opened = ScreenTools.focusApp(appQuery, onDone: { [weak self] target, front in
-                        self?.log("focusApp(\(target)) -> frontmost=\(front)")
-                    }) {
-                        self.partialFastHandled = true
-                        self.log("instant partial fast-path: Switched to \(opened)")
-                        self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 1.8)
-                        return
-                    }
-                }
                 if partial.count >= 8 && partial != self.lastPrewarmed {
                     self.lastPrewarmed = partial
                     self.daemon.send(["op": "prewarm_target", "text": partial]) { _ in }
                 }
-                if !self.partialFastHandled, let clause = self.clauseTracker.consumePartial(partial) {
+                if let clause = self.clauseTracker.consumePartial(partial) {
                     self.log("mid-speech clause: \(clause)")
                     self.dispatchLiveClause(clause)
                 }
             },
             onCommit: { [weak self] committed in
                 guard let self, self.isLive else { return }
-                if self.partialFastHandled {
-                    self.partialFastHandled = false
-                    self.clauseTracker.reset()
-                    return
-                }
                 if let tail = self.clauseTracker.consumeCommit(committed) {
                     self.log("vad commit clause: \(tail)")
                     self.dispatchLiveClause(tail)
@@ -1964,16 +2031,37 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             var payload: [String: Any] = [
                 "op": "live_turn",
                 "goal": clause,
-                "frontmostApp": frontApp
+                "frontmostApp": frontApp,
+                "supportsFrames": true
             ]
-            if let snap = self.frameBuffer.freshOrCapture(maxAgeSecs: 2.5) {
+            if let snap = self.frameBuffer.freshOrCapture(maxAgeSecs: 2.0) {
                 payload["screenImage"] = snap
             }
             self.daemon.send(
                 payload,
-                onEvent: { [weak self] ev in
+                onEvent: { [weak self] ev, sendReply in
                     guard let self, self.isLive else { return }
                     let kind = ev["event"] as? String
+                    if kind == "need_frame" {
+                        let delayMs = ev["delayMs"] as? Int ?? 260
+                        self.motorQueue.async { [weak self] in
+                            guard let self else { return }
+                            usleep(useconds_t(max(50, min(1500, delayMs)) * 1000))
+                            let freshFront = DispatchQueue.main.sync {
+                                NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+                            }
+                            var frameMsg: [String: Any] = [
+                                "op": "frame",
+                                "frontmostApp": freshFront
+                            ]
+                            if let freshSnap = ScreenTools.captureScreenJpegBase64(maxEdge: 1024) {
+                                frameMsg["screenImage"] = freshSnap
+                            }
+                            self.log("sent fresh post-action frame (front=\(freshFront))")
+                            sendReply(frameMsg)
+                        }
+                        return
+                    }
                     if kind == "overlay", let action = ev["action"] as? [String: Any] {
                         let op = action["op"] as? String ?? ""
                         self.log("overlay action: \(op)")
@@ -1982,59 +2070,72 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             if let i = action[key] as? Int { return CGFloat(i) }
                             return nil
                         }
-                        if op == "open_url_front", let urlStr = action["url"] as? String {
-                            ScreenTools.openUrlInFront(urlStr)
-                            showedAnswer = true
-                        } else if op == "activate_tab" {
-                            let idx = action["index"] as? Int
-                            let query = action["query"] as? String
-                            ScreenTools.activateBraveTab(index: idx, query: query)
-                            showedAnswer = true
-                        } else if op == "click_screen", let nx = num("x"), let ny = num("y") {
-                            let cnt = action["count"] as? Int ?? 1
-                            let btn = action["button"] as? String ?? "left"
-                            self.overlay.applyDrawAction(["shape": "point", "x": Double(nx), "y": Double(ny), "color": "cyan"])
-                            ScreenTools.clickScreen(normX: nx, normY: ny, count: cnt, button: btn)
-                            showedAnswer = true
-                        } else if op == "drag_screen", let x1 = num("x"), let y1 = num("y"), let x2 = num("x2"), let y2 = num("y2") {
-                            ScreenTools.dragScreen(x: x1, y: y1, x2: x2, y2: y2)
-                            showedAnswer = true
-                        } else if op == "press_key_screen" {
-                            if let keys = action["keys"] as? [String], !keys.isEmpty {
-                                for k in keys {
-                                    ScreenTools.pressKeyNamed(k)
-                                    usleep(35_000)
-                                }
-                            } else if let k = action["key"] as? String {
-                                ScreenTools.pressKeyNamed(k)
-                            }
-                            showedAnswer = true
-                        } else if op == "scroll_screen" {
-                            let dir = action["direction"] as? String ?? "down"
-                            let amt = action["amount"] as? Int ?? 8
-                            ScreenTools.scrollScreenAt(direction: dir, amount: amt, normX: num("x"), normY: num("y"))
-                            showedAnswer = true
-                        } else if op == "focus_app", let appName = action["app"] as? String {
-                            if let opened = ScreenTools.focusApp(appName, onDone: { [weak self] target, front in
-                                self?.log("focusApp(\(target)) -> frontmost=\(front)")
-                            }) {
-                                self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 1.8)
-                                showedAnswer = true
-                            }
-                        } else if op == "write_screen", let txt = action["text"] as? String {
-                            ScreenTools.typeOnScreen(txt)
-                            showedAnswer = true
-                        } else if op == "clear_overlay" {
+                        if op == "clear_overlay" {
                             self.overlay.clear()
                             self.stage.showOrbOnly(mode: "listening")
-                        } else if op == "draw" {
+                            return
+                        }
+                        if op == "draw" {
                             self.overlay.applyDrawAction(action)
-                        } else if op == "bubble" {
+                            return
+                        }
+                        if op == "bubble" {
                             let txt = (action["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !txt.isEmpty else { return }
                             showedAnswer = true
                             self.overlay.clearBubblesOnly()
                             self.stage.showAnswer(txt, mode: "listening", keepOrb: true, fadeCardAfter: 7.5)
+                            return
+                        }
+                        self.motorQueue.async { [weak self] in
+                            guard let self, self.isLive else { return }
+                            if op == "open_url_front", let urlStr = action["url"] as? String {
+                                ScreenTools.openUrlInFront(urlStr)
+                                showedAnswer = true
+                            } else if op == "close_tabs" {
+                                let indices = (action["indices"] as? [NSNumber])?.map { $0.intValue } ?? []
+                                ScreenTools.closeBraveTabs(indices: indices)
+                                showedAnswer = true
+                            } else if op == "activate_tab" {
+                                let idx = action["index"] as? Int
+                                let query = action["query"] as? String
+                                ScreenTools.activateBraveTab(index: idx, query: query)
+                                showedAnswer = true
+                            } else if op == "click_screen", let nx = num("x"), let ny = num("y") {
+                                let cnt = action["count"] as? Int ?? 1
+                                let btn = action["button"] as? String ?? "left"
+                                self.overlay.applyDrawAction(["shape": "point", "x": Double(nx), "y": Double(ny), "color": "cyan"])
+                                ScreenTools.clickScreen(normX: nx, normY: ny, count: cnt, button: btn)
+                                showedAnswer = true
+                            } else if op == "drag_screen", let x1 = num("x"), let y1 = num("y"), let x2 = num("x2"), let y2 = num("y2") {
+                                ScreenTools.dragScreen(x: x1, y: y1, x2: x2, y2: y2)
+                                showedAnswer = true
+                            } else if op == "press_key_screen" {
+                                if let keys = action["keys"] as? [String], !keys.isEmpty {
+                                    for k in keys {
+                                        ScreenTools.pressKeyNamed(k)
+                                        usleep(35_000)
+                                    }
+                                } else if let k = action["key"] as? String {
+                                    ScreenTools.pressKeyNamed(k)
+                                }
+                                showedAnswer = true
+                            } else if op == "scroll_screen" {
+                                let dir = action["direction"] as? String ?? "down"
+                                let amt = action["amount"] as? Int ?? 10
+                                ScreenTools.scrollScreenAt(direction: dir, amount: amt, normX: num("x"), normY: num("y"))
+                                showedAnswer = true
+                            } else if op == "focus_app", let appName = action["app"] as? String {
+                                if let opened = ScreenTools.focusApp(appName, onDone: { [weak self] target, front in
+                                    self?.log("focusApp(\(target)) -> frontmost=\(front)")
+                                }) {
+                                    self.stage.showAnswer("Switched to \(opened)", mode: "acting", keepOrb: true, fadeCardAfter: 1.8)
+                                    showedAnswer = true
+                                }
+                            } else if op == "write_screen", let txt = action["text"] as? String {
+                                ScreenTools.typeOnScreen(txt)
+                                showedAnswer = true
+                            }
                         }
                     }
                 },
@@ -2084,15 +2185,18 @@ if CommandLine.arguments.contains("--self-test") {
     let braveNeg = ScreenTools.extractAppSwitchTarget("Yeah, so that's not going to my brave browser.")
     let tab1 = ScreenTools.extractOrdinalTabIndex("Can you go to the first tab?")
     let tabLast = ScreenTools.extractOrdinalTabIndex("Go to the last tab")
+    let tabCloseNoSwitch = ScreenTools.extractOrdinalTabIndex("Yeah, close tab two.")
+    let closeTabs = ScreenTools.extractCloseTabIndices("Okay, close tab two and close tab three.")
+    let multiClauseApp = ScreenTools.extractAppSwitchTarget("Can you open Notes and write me a haiku?")
     let keyOk = ScreenTools.keyCodeForName("up") == 126 && ScreenTools.keyCodeForName("space") == 49
     let braveURL = braveMatch.flatMap { ScreenTools.resolveAppURL($0) }
     let dockFound = ScreenTools.findDockItem(named: "Brave Browser") != nil
-    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil) && (tab1 == 1) && (tabLast == 9) && keyOk
+    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil) && (tab1 == 1) && (tabLast == 9) && (tabCloseNoSwitch == nil) && (closeTabs == [3, 2]) && (multiClauseApp == nil) && keyOk
     guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
-        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), tab1=\(String(describing: tab1)), keyOk=\(keyOk))\n", stderr)
+        fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), closeTabs=\(closeTabs), multiClauseApp=\(String(describing: multiClauseApp)))\n", stderr)
         exit(1)
     }
-    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok, tab_ordinal=ok, dock_brave=\(dockFound))")
+    print("Skydive.app self-test ok (elevenlabs_key=ok, pcm_16k=ok, live_clause_tracker=ok, fast_app_switch=ok, close_tabs=ok, dock_brave=\(dockFound))")
     exit(0)
 }
 

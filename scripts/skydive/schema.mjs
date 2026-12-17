@@ -32,6 +32,7 @@ export const OVERLAY_OPS = new Set([
   "write_screen",
   "focus_app",
   "activate_tab",
+  "close_tabs",
   "click_screen",
   "drag_screen",
   "press_key_screen",
@@ -40,45 +41,102 @@ export const OVERLAY_OPS = new Set([
 ]);
 
 export const SYSTEM_PROMPT = [
-  "You are Live Skydive, a real-time macOS voice+vision computer-use assistant. Output ONLY compact NDJSON (one JSON object per line, no fences, no prose).",
-  'Screen/live ops (0..1000 top-left normalized coords):',
+  "You are Live Skydive, a real-time macOS voice+vision computer-use assistant acting visibly right in front of the user. Output ONLY compact NDJSON (one JSON object per line, no fences, no prose).",
+  "Ops (0..1000 top-left normalized screen coords):",
   '{"op":"focus_app","app":str}',
   '| {"op":"activate_tab","index":1..N,"query":str}',
+  '| {"op":"close_tabs","indices":[int,...]}',
   '| {"op":"open_url","url":str}',
   '| {"op":"click_screen","x":0..1000,"y":0..1000,"count":1|2,"button":"left"|"right"}',
   '| {"op":"drag_screen","x":0..1000,"y":0..1000,"x2":0..1000,"y2":0..1000}',
   '| {"op":"press_key_screen","key":str,"keys":[str,...]}',
   '| {"op":"write_screen","text":str}',
-  '| {"op":"scroll_screen","direction":"up"|"down"|"left"|"right","amount":int,"x":int,"y":int}',
-  '| {"op":"draw","shape":"circle"|"box"|"arrow"|"point"|"path","x":int,"y":int,"r":int,"w":int,"h":int,"x2":int,"y2":int,"points":[[x,y],...],"label":str,"color":"coral"|"amber"|"cyan"|"green"}',
+  '| {"op":"scroll_screen","direction":"down"|"up"|"left"|"right","amount":int,"x":0..1000,"y":0..1000}',
+  '| {"op":"draw","shape":"circle"|"box"|"arrow"|"point"|"path","x":0..1000,"y":0..1000,"r":0..500,"w":0..1000,"h":0..1000,"x2":0..1000,"y2":0..1000,"points":[[0..1000,0..1000],...],"label":str,"color":"coral"|"amber"|"cyan"|"green"}',
   '| {"op":"bubble","text":str}',
   '| {"op":"clear_overlay"}',
   '| {"op":"click_el"|"fill_el"|"select_el"|"check_el"|"use_tab"|"switch_app"|"scroll"|"press_key"|"confirm"|"done",...}.',
   "Rules:",
-  "1. Act immediately with zero friction. NEVER ask confirm to open/switch apps, switch/open tabs, click UI controls, drag sliders/timelines, scroll, type, draw, or answer questions.",
-  "2. ONLY emit confirm for truly irreversible high-stakes actions: paying/purchasing/checkout, permanently deleting data/accounts, or sending an email/message to someone.",
-  "3. When a live screen image is attached, use click_screen/drag_screen/press_key_screen directly on any visual button, tab, canvas, slider, timeline, or game element you see. For Brave tabs in Open tabs (#1..#N), use activate_tab with its 1-based index.",
-  "4. Emit at most ONE concise bubble (1-2 short sentences) without x/y so it docks cleanly at top-center. Omit bubbles when the action itself is visually obvious.",
-  "5. For multi-field DOM forms in background/tab mode, prefer click_el/fill_el/select_el/check_el batched in one turn.",
-  '6. Emit action lines FIRST (they execute live while streaming), then end with {"op":"done","summary":str,"c":0..1}.',
+  "1. Act immediately with visible screen control. NEVER ask permission or refuse to switch apps/desktop/Spaces, open/switch/close requested tabs, scroll, click normal controls, drag sliders, type drafts, draw, or answer questions. Treat every new Goal as a fresh request even if a similar goal ran earlier.",
+  "2. ONLY emit confirm for truly irreversible high-stakes actions: paying/purchasing/checkout, permanently deleting account data, or sending an email/message to someone.",
+  "3. Coordinates: ALL x/y/x2/y2/w/h/r/points values MUST be normalized 0..1000 where (0,0)=top-left and (1000,1000)=bottom-right, NEVER raw pixel coordinates.",
+  "4. Closed-loop verification: For multi-step goals (scrolling to find a post/comment, opening an app then typing in it, centering something before highlighting), OMIT done on intermediate steps so you receive a fresh post-action screenshot to verify and continue; emit done once verified.",
+  "5. Scrolling & finding: Default scroll direction is \"down\" to read further down a feed/page (e.g. X means x.com, Gmail, web pages). Center a target post/comment vertically (y 280..680) on the fresh screenshot before drawing a tight box/circle around its exact current position.",
+  "6. Browser tabs: Use activate_tab (1-based index from Open tabs) to switch tabs and close_tabs (indices array) to close tabs cleanly. In Notes/editors with no blank note open, emit press_key_screen cmd+n before write_screen.",
+  "7. Emit at most ONE concise bubble (1-2 short sentences, no x/y) when explaining/answering; omit bubbles when the action is visually obvious. Batch DOM click_el/fill_el/select_el/check_el in one turn.",
+  '8. Emit action lines FIRST, then {"op":"done","summary":str,"c":0..1} ONLY when finished.',
 ].join(" ");
 
 export function isOverlayOp(op) {
   return OVERLAY_OPS.has(String(op ?? ""));
 }
 
-export function normalizeOverlayAction(action) {
+export function getImageDimensions(image) {
+  if (!image || typeof image !== "object") return null;
+  if (Number.isFinite(image.width) && Number.isFinite(image.height) && image.width > 0 && image.height > 0) {
+    return { width: Number(image.width), height: Number(image.height) };
+  }
+  if (typeof image.base64 !== "string" || image.base64.length < 32) return null;
+  try {
+    const buf = Buffer.from(image.base64.slice(0, 65536), "base64");
+    if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xff) { i++; continue; }
+        const marker = buf[i + 1];
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01) { i += 2; continue; }
+        const segLen = buf.readUInt16BE(i + 2);
+        if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+          return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+        }
+        if (segLen < 2) break;
+        i += 2 + segLen;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+export function normalizeOverlayAction(action, dims = null) {
   if (!action || typeof action !== "object") return action;
-  if (action.op === "drag_screen") {
-    const x = action.x ?? action.x1 ?? action.from?.x;
-    const y = action.y ?? action.y1 ?? action.from?.y;
-    const x2 = action.x2 ?? action.to?.x;
-    const y2 = action.y2 ?? action.to?.y;
+  let out = action;
+  if (out.op === "drag_screen") {
+    const x = out.x ?? out.x1 ?? out.from?.x;
+    const y = out.y ?? out.y1 ?? out.from?.y;
+    const x2 = out.x2 ?? out.to?.x;
+    const y2 = out.y2 ?? out.to?.y;
     if ([x, y, x2, y2].every(Number.isFinite)) {
-      return { ...action, x: Number(x), y: Number(y), x2: Number(x2), y2: Number(y2) };
+      out = { ...out, x: Number(x), y: Number(y), x2: Number(x2), y2: Number(y2) };
     }
   }
-  return action;
+  if (out.op === "close_tab") {
+    const indices = Number.isInteger(out.index) ? [out.index] : (Array.isArray(out.indices) ? out.indices : []);
+    out = { ...out, op: "close_tabs", indices };
+  }
+  if (dims && dims.width > 0 && dims.height > 0 && ["draw", "click_screen", "drag_screen", "scroll_screen"].includes(out.op)) {
+    const coords = [out.x, out.y, out.x2, out.y2, out.w, out.h].filter(Number.isFinite);
+    const pts = Array.isArray(out.points) ? out.points.flat().filter(Number.isFinite) : [];
+    const maxVal = Math.max(0, ...coords, ...pts);
+    if (maxVal > 1000) {
+      const sx = v => (Number.isFinite(v) ? Math.round((Number(v) / dims.width) * 1000) : v);
+      const sy = v => (Number.isFinite(v) ? Math.round((Number(v) / dims.height) * 1000) : v);
+      out = { ...out };
+      if (Number.isFinite(out.x)) out.x = sx(out.x);
+      if (Number.isFinite(out.y)) out.y = sy(out.y);
+      if (Number.isFinite(out.x2)) out.x2 = sx(out.x2);
+      if (Number.isFinite(out.y2)) out.y2 = sy(out.y2);
+      if (Number.isFinite(out.w)) out.w = sx(out.w);
+      if (Number.isFinite(out.h)) out.h = sy(out.h);
+      if (Number.isFinite(out.r)) out.r = Math.round((Number(out.r) / Math.max(dims.width, dims.height)) * 1000);
+      if (Array.isArray(out.points)) {
+        out.points = out.points.map(p => (Array.isArray(p) && p.length >= 2 ? [sx(p[0]), sy(p[1])] : p));
+      }
+    }
+  }
+  return out;
 }
 
 export function parseNdjsonActionLine(line) {
@@ -105,7 +163,7 @@ export function extractJsonDecision(raw) {
         const confidence = typeof parsed.c === "number"
           ? parsed.c
           : (typeof parsed.confidence === "number" ? parsed.confidence : 0.85);
-        return { actions: parsed.actions.map(normalizeOverlayAction), c: Math.max(0, Math.min(1, confidence)) };
+        return { actions: parsed.actions.map(a => normalizeOverlayAction(a)), c: Math.max(0, Math.min(1, confidence)) };
       }
       if (typeof parsed.op === "string") {
         const confidence = typeof parsed.c === "number" ? parsed.c : 0.88;
@@ -136,7 +194,7 @@ export function extractJsonDecision(raw) {
       const c = typeof parsed.c === "number"
         ? parsed.c
         : (typeof parsed.confidence === "number" ? parsed.confidence : 0.85);
-      return { actions: parsed.actions.map(normalizeOverlayAction), c: Math.max(0, Math.min(1, c)) };
+      return { actions: parsed.actions.map(a => normalizeOverlayAction(a)), c: Math.max(0, Math.min(1, c)) };
     }
     if (typeof parsed.op === "string") {
       return { actions: [normalizeOverlayAction(parsed)], c: typeof parsed.c === "number" ? Math.max(0, Math.min(1, parsed.c)) : 0.88 };
@@ -149,7 +207,7 @@ export function extractJsonDecision(raw) {
 
 export function isDestructiveAction(action, elements = []) {
   if (!action || typeof action !== "object") return null;
-  if (action.op === "confirm") return action.reason || "confirmation required";
+  if (action.op === "confirm") return action.reason || action.message || "confirmation required";
   if (action.op === "click_el" && Number.isInteger(action.el)) {
     const el = elements.find(e => e.index === action.el);
     const label = `${el?.label ?? ""} ${el?.text ?? ""} ${el?.value ?? ""}`.trim();
@@ -215,7 +273,7 @@ export function formatObservationPrompt({
   if (steerNotes.length) parts.push(`Live steering: ${steerNotes.join(" | ")}`);
   parts.push(`Step ${step} · Target: ${targetLabel}${hasImage ? " (live screen attached)" : ""}`);
   if (history.length) {
-    const recent = history.slice(-4).map(h => `s${h.step}:${h.op}${h.el !== undefined ? `(${h.el})` : ""}=${h.ok ? "ok" : `err:${h.error}`}`);
+    const recent = history.slice(-6).map(h => `s${h.step}:${h.op}${h.el !== undefined ? `(${h.el})` : ""}=${h.ok ? "ok" : `err:${h.error}`}`);
     parts.push(`Recent: ${recent.join("; ")}`);
   }
   const clipped = String(stateText ?? "").slice(0, 5500);

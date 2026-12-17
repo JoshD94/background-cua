@@ -3,9 +3,11 @@ import { createTieredEngine } from "./engines.mjs";
 import {
   extractEarlyTarget,
   formatObservationPrompt,
+  getImageDimensions,
   goalNeedsVision,
   isDestructiveAction,
   isOverlayOp,
+  normalizeOverlayAction,
   parseElementsFromState,
 } from "./schema.mjs";
 import { createSteerController, speakStatus, transcribeAudio } from "./voice.mjs";
@@ -87,6 +89,7 @@ export async function runSkydive({
   screenImage = null,
   liveContext = [],
   liveMode = false,
+  requestFreshFrame = null,
   steerController = createSteerController(),
   onStep = () => {},
   onOverlay = () => {},
@@ -104,6 +107,8 @@ export async function runSkydive({
   let actionsExecuted = 0;
   let firstActionMs = null;
   let knownTabs = [];
+  let currentFrontmostApp = frontmostApp;
+  let currentScreenImage = screenImage;
   const trace = [];
   const history = [];
   const allSteerNotes = [];
@@ -176,6 +181,12 @@ export async function runSkydive({
 
       const pStart = performance.now();
       let stateText = "";
+      if (step > 1 && liveMode && typeof requestFreshFrame === "function") {
+        const fresh = await requestFreshFrame(260).catch(() => null);
+        if (fresh?.screenImage?.base64) currentScreenImage = fresh.screenImage;
+        if (fresh?.frontmostApp) currentFrontmostApp = fresh.frontmostApp;
+        binding = null;
+      }
       if (step === 1 && preloadedState && binding) {
         stateText = preloadedState;
         targetLabel = binding.kind === "tab"
@@ -186,9 +197,9 @@ export async function runSkydive({
         targetLabel = binding.kind === "tab"
           ? `tab ${binding.id} "${binding.title ?? ""}" ${binding.url ?? ""}`
           : `app "${binding.name}"`;
-      } else if (liveMode && (frontmostApp || screenImage)) {
-        targetLabel = frontmostApp ? `Active screen (${frontmostApp})` : "Active macOS screen";
-        const isBraveFront = /\bbrave\b/i.test(String(frontmostApp ?? ""));
+      } else if (liveMode && (currentFrontmostApp || currentScreenImage)) {
+        targetLabel = currentFrontmostApp ? `Active screen (${currentFrontmostApp})` : "Active macOS screen";
+        const isBraveFront = /\bbrave\b/i.test(String(currentFrontmostApp ?? ""));
         if (isBraveFront && typeof cua.listTabs === "function") {
           const tabs = await cua.listTabs({ emit: false }).catch(() => []);
           knownTabs = tabs;
@@ -209,13 +220,13 @@ export async function runSkydive({
           } else {
             stateText = `Open tabs (${tabs.length} total):\n${tabSummary}`;
           }
-        } else if (frontmostApp && !screenImage) {
+        } else if (currentFrontmostApp && !currentScreenImage) {
           const wantsInteract = /\b(click|press|tap|type|fill|select|check|scroll|open|close|search|button|field|input|menu)\b/i.test(resolvedGoal);
           if (wantsInteract && typeof cua.getApp === "function") {
-            const appBinding = await cua.getApp(frontmostApp, { initialState: false }).catch(() => null);
+            const appBinding = await cua.getApp(currentFrontmostApp, { initialState: false }).catch(() => null);
             if (appBinding) {
               binding = appBinding;
-              targetLabel = `Active app "${frontmostApp}"`;
+              targetLabel = `Active app "${currentFrontmostApp}"`;
               stateText = await binding.getAXState({ full: true, emit: false }).catch(() => "");
             }
           } else if (typeof cua.listTabs === "function") {
@@ -241,8 +252,8 @@ export async function runSkydive({
         || (vision !== "never" && binding && (elements.length < 4 || stalledCount >= 1 || goalNeedsVision(resolvedGoal)));
 
       let image = null;
-      if (step === 1 && screenImage?.base64) {
-        image = screenImage;
+      if (currentScreenImage?.base64) {
+        image = currentScreenImage;
         visionFrames++;
       } else if (wantVision && binding?.screenshot) {
         const shot = await binding.screenshot({ maxEdge: 768, quality: 65, emit: false }).catch(() => null);
@@ -264,7 +275,9 @@ export async function runSkydive({
         hasImage: Boolean(image),
       });
 
-      const enrichOverlayAction = act => {
+      const imageDims = getImageDimensions(image);
+      const enrichOverlayAction = rawAct => {
+        const act = normalizeOverlayAction(rawAct, imageDims);
         if (act?.op === "activate_tab") {
           let idx = Number.isInteger(act.index) ? act.index : null;
           if (!idx && Number.isInteger(act.tabId) && knownTabs.length) {
@@ -421,7 +434,7 @@ export async function runSkydive({
       if (dryRun) {
         return finish("dry_run", `planned ${plannedActions.length} action(s) without executing`);
       }
-      if (liveMode && stepActions.length > 0 && stepActions.every(a => isOverlayOp(a.op) && a.ok !== false)) {
+      if (liveMode && !requestFreshFrame && stepActions.length > 0 && stepActions.every(a => isOverlayOp(a.op) && a.ok !== false)) {
         const lastBubble = [...stepActions].reverse().find(a => a.op === "bubble")?.text;
         const summary = lastBubble || stepActions.map(a => a.op).join(", ");
         return finish("done", summary);
