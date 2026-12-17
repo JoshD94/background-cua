@@ -701,7 +701,9 @@ struct LiveClauseTracker {
     }
 
     static func isCancelClause(_ clause: String) -> Bool {
-        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let low = clause.lowercased()
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let cancels = [
             "forget that", "okay forget that", "ok forget that", "never mind", "nevermind",
             "scratch that", "cancel", "cancel that", "abort", "wait", "hold on", "no stop"
@@ -710,7 +712,9 @@ struct LiveClauseTracker {
     }
 
     static func isFillerClause(_ clause: String) -> Bool {
-        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let low = clause.lowercased()
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let exact: Set<String> = [
             "okay", "ok", "all right", "alright", "yeah", "yes", "nice", "cool", "great",
             "there it is", "here it is", "um", "uh", "hmm", "so", "well", "right",
@@ -1029,7 +1033,8 @@ final class LocalSpeechStreamer {
                 if !txt.isEmpty && txt != self.lastText {
                     self.lastText = txt
                     self.onPartial?(txt)
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
                         self.silenceTimer?.invalidate()
                         self.silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: false) { [weak self] _ in
                             guard let self, self.active else { return }
@@ -1041,7 +1046,8 @@ final class LocalSpeechStreamer {
                     }
                 }
                 if res.isFinal {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
                         self.silenceTimer?.invalidate()
                         let commit = self.lastText
                         self.lastText = ""
