@@ -551,12 +551,13 @@ final class SkydiveStageHud {
         var cardH: CGFloat = 0
 
         if hasCard {
-            let maxW: CGFloat = isAnswer ? 440 : 520
+            let maxW: CGFloat = isAnswer ? 480 : 580
             let padX: CGFloat = isAnswer ? 18 : 16
             let padY: CGFloat = isAnswer ? 13 : 9
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = isAnswer ? .left : .center
             paragraph.lineSpacing = isAnswer ? 3.0 : 1.5
+            paragraph.lineBreakMode = .byWordWrapping
             let font = isAnswer
                 ? NSFont.systemFont(ofSize: 14, weight: .regular)
                 : NSFont.systemFont(ofSize: 13.5, weight: .medium)
@@ -566,15 +567,13 @@ final class SkydiveStageHud {
                 .paragraphStyle: paragraph
             ]
             label.attributedStringValue = NSAttributedString(string: clean, attributes: attrs)
-            label.maximumNumberOfLines = isAnswer ? 6 : 2
-            let measured = (clean as NSString).boundingRect(
-                with: NSSize(width: maxW - padX * 2, height: 180),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attrs
-            )
-            cardW = max(isAnswer ? 160 : 96, min(maxW, ceil(measured.width) + padX * 2 + 4))
-            cardH = max(32, ceil(measured.height) + padY * 2 + 2)
-            card.layer?.cornerRadius = isAnswer ? 16 : min(17, cardH / 2)
+            label.maximumNumberOfLines = isAnswer ? 8 : 4
+            label.preferredMaxLayoutWidth = maxW - padX * 2
+            label.cell?.truncatesLastVisibleLine = false
+            let fitted = label.sizeThatFits(NSSize(width: maxW - padX * 2, height: 260))
+            cardW = max(isAnswer ? 160 : 112, min(maxW, ceil(fitted.width) + padX * 2 + 14))
+            cardH = max(34, ceil(fitted.height) + padY * 2 + 6)
+            card.layer?.cornerRadius = isAnswer ? 16 : min(18, cardH / 2)
             label.frame = NSRect(x: padX, y: padY, width: cardW - padX * 2, height: cardH - padY * 2)
         }
 
@@ -692,21 +691,33 @@ struct LiveClauseTracker {
     mutating func consumeCommit(_ committed: String) -> String? {
         let tail = stripDispatchedPrefix(from: committed)
         dispatchedWords.removeAll()
-        let merged: String
+        let mergedRaw: String
         if !pendingFragment.isEmpty {
             let cleanPrev = pendingFragment.trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
-            merged = tail.isEmpty ? cleanPrev : "\(cleanPrev) \(tail)"
+            mergedRaw = tail.isEmpty ? cleanPrev : "\(cleanPrev) \(tail)"
         } else {
-            merged = tail
+            mergedRaw = tail
         }
-        let words = merged.split(whereSeparator: { $0.isWhitespace })
-        guard words.count >= 1 && merged.count >= 3 else { return nil }
-        if LiveClauseTracker.isIncompleteFragment(merged) {
-            pendingFragment = merged
+        let cleaned = LiveClauseTracker.stripTrailingEllipsis(mergedRaw)
+        let words = cleaned.split(whereSeparator: { $0.isWhitespace })
+        guard words.count >= 1 && cleaned.count >= 3 else { return nil }
+        if LiveClauseTracker.isIncompleteFragment(cleaned) {
+            pendingFragment = cleaned
             return nil
         }
         pendingFragment = ""
-        return merged
+        return cleaned
+    }
+
+    var hasPendingFragment: Bool {
+        !pendingFragment.isEmpty
+    }
+
+    mutating func flushPendingFragment() -> String? {
+        guard !pendingFragment.isEmpty else { return nil }
+        let out = pendingFragment
+        pendingFragment = ""
+        return out
     }
 
     mutating func reset() {
@@ -714,13 +725,19 @@ struct LiveClauseTracker {
         pendingFragment = ""
     }
 
-    static func isIncompleteFragment(_ clause: String) -> Bool {
-        let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
-            let words = trimmed.split(whereSeparator: { $0.isWhitespace })
-            if words.count <= 4 { return true }
+    static func stripTrailingEllipsis(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("...") {
+            s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let low = trimmed.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        while s.hasSuffix("…") {
+            s = String(s.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+
+    static func isIncompleteFragment(_ clause: String) -> Bool {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let tokens = low.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard !tokens.isEmpty, tokens.count <= 4, let last = tokens.last else { return false }
         let dangling: Set<String> = [
@@ -2428,7 +2445,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.58&min_speech_duration_ms=100&language_code=en"
+            + "&vad_silence_threshold_secs=0.85&vad_threshold=0.25&min_speech_duration_ms=100&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
             return
@@ -2647,6 +2664,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var otherKeyDuringOption = false
     private var lastEscAt: TimeInterval = 0
     private var lastPrewarmed = ""
+    private var pendingFragmentWork: DispatchWorkItem?
     private var axPollTimer: Timer?
     private let turnQueue = DispatchQueue(label: "com.joshua.skydive.turns", qos: .userInitiated)
     private let motorQueue = DispatchQueue(label: "com.joshua.skydive.motor", qos: .userInteractive)
@@ -3005,6 +3023,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         stage.showOrbOnly(mode: "listening")
         let handlePartial: (String) -> Void = { [weak self] partial in
             guard let self, self.isLive else { return }
+            self.pendingFragmentWork?.cancel()
+            self.pendingFragmentWork = nil
             self.overlay.clearBubblesOnly()
             self.stage.showCaption(partial, mode: "listening", showOrb: true)
             if partial.count >= 8 && partial != self.lastPrewarmed {
@@ -3018,9 +3038,19 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         let handleCommit: (String) -> Void = { [weak self] committed in
             guard let self, self.isLive else { return }
+            self.pendingFragmentWork?.cancel()
+            self.pendingFragmentWork = nil
             if let tail = self.clauseTracker.consumeCommit(committed) {
                 self.log("vad commit clause: \(tail)")
                 self.dispatchLiveClause(tail)
+            } else if self.clauseTracker.hasPendingFragment {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.isLive, let flushed = self.clauseTracker.flushPendingFragment() else { return }
+                    self.log("flushed pending fragment: \(flushed)")
+                    self.dispatchLiveClause(flushed)
+                }
+                self.pendingFragmentWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
             }
         }
         let handleError: (String) -> Void = { [weak self] msg in
@@ -3038,6 +3068,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         guard isLive || isActing else { return }
         isLive = false
         isActing = false
+        pendingFragmentWork?.cancel()
+        pendingFragmentWork = nil
         streamer?.stop()
         localStreamer.stop()
         numberedTargets.removeAll()
@@ -3400,7 +3432,8 @@ if CommandLine.arguments.contains("--self-test") {
     var fragTracker = LiveClauseTracker()
     let fragHeld = fragTracker.consumeCommit("Find the...") == nil
     let fragMerged = fragTracker.consumeCommit("first post about Anthropic.") == "Find the first post about Anthropic."
-    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias && pullUpBrowser && fragHeld && fragMerged
+    let ellipsisComplete = fragTracker.consumeCommit("Scroll down...") == "Scroll down"
+    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias && pullUpBrowser && fragHeld && fragMerged && ellipsisComplete
     let v7Ok = (ocrClick?.verb == "click" && ocrClick?.label == "Settings")
         && (ocrCircle?.verb == "circle" && ocrCircle?.label == "New mix")
         && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk && v8Ok
