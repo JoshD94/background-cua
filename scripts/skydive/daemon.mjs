@@ -62,7 +62,7 @@ export async function startSkydiveDaemon({
     }
   }
 
-  async function handleRun(req, writeLine, { liveMode = false } = {}) {
+  async function handleRun(req, writeLine, { liveMode = false, requestFreshFrame = null } = {}) {
     lastUsedAt = Date.now();
     runs++;
     runsOnCurrentBrain++;
@@ -98,8 +98,9 @@ export async function startSkydiveDaemon({
         screenImage,
         liveContext: liveMode ? liveContext : [],
         liveMode,
-        maxSteps: req.maxSteps ?? (liveMode ? 4 : 10),
-        maxMs: req.maxMs ?? (liveMode ? 20_000 : 35_000),
+        requestFreshFrame: liveMode ? requestFreshFrame : null,
+        maxSteps: req.maxSteps ?? (liveMode ? 6 : 10),
+        maxMs: req.maxMs ?? (liveMode ? 28_000 : 35_000),
         finalizeOnExit: liveMode ? Boolean(req.url || req.app || preTarget) : true,
         steerController: steer,
         onStep: step => writeLine({ event: "step", step }),
@@ -113,7 +114,7 @@ export async function startSkydiveDaemon({
     } finally {
       activeSteer = null;
       lastUsedAt = Date.now();
-      if (runsOnCurrentBrain >= (liveMode ? 8 : 4)) {
+      if (runsOnCurrentBrain >= 4) {
         setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
       }
     }
@@ -125,11 +126,23 @@ export async function startSkydiveDaemon({
 
   const server = net.createServer(conn => {
     const writeLine = obj => { try { conn.write(`${JSON.stringify(obj)}\n`); } catch {} };
+    let pendingFrame = null;
+    const requestFreshFrame = (delayMs = 260) => new Promise(resolve => {
+      const timer = setTimeout(() => {
+        if (pendingFrame) { pendingFrame = null; resolve(null); }
+      }, 4500);
+      pendingFrame = data => { clearTimeout(timer); pendingFrame = null; resolve(data); };
+      writeLine({ event: "need_frame", delayMs });
+    });
     const rl = readline.createInterface({ input: conn });
     rl.on("line", async line => {
       if (!line.trim()) return;
       let req;
       try { req = JSON.parse(line); } catch { return writeLine({ ok: false, error: "invalid JSON" }); }
+      if (req.op === "frame") {
+        pendingFrame?.({ frontmostApp: req.frontmostApp ?? null, screenImage: req.screenImage ?? null });
+        return;
+      }
       if (req.op === "status") {
         return writeLine({ ok: true, engine: brain.name, prewarmMs, runs, busy: Boolean(activeSteer), hasSpeculative: Boolean(speculative) });
       }
@@ -150,10 +163,11 @@ export async function startSkydiveDaemon({
         speculative = null;
         if (activeSteer) activeSteer.abort("live session ended");
         await cua.finalize().catch(() => {});
+        if (runsOnCurrentBrain > 0) setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
         return writeLine({ ok: true, ended: true });
       }
       if (req.op === "live_turn") {
-        try { writeLine(await handleRun(req, writeLine, { liveMode: true })); }
+        try { writeLine(await handleRun(req, writeLine, { liveMode: true, requestFreshFrame: req.supportsFrames ? requestFreshFrame : null })); }
         catch (error) { writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } }); }
         return;
       }

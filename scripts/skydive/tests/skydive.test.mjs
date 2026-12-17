@@ -7,6 +7,7 @@ import {
   extractJsonDecision,
   goalNeedsVision,
   isDestructiveAction,
+  normalizeOverlayAction,
   parseElementsFromState,
 } from "../schema.mjs";
 import { createSteerController } from "../voice.mjs";
@@ -378,4 +379,63 @@ test("liveMode exposes >12 Brave tabs with 1-based indices and enriches activate
   assert.equal(overlays[1].op, "drag_screen");
   assert.equal(overlays[1].x, 679);
   assert.equal(overlays[1].x2, 712);
+});
+
+test("liveMode closed-loop requests fresh post-action screenshots until done", async () => {
+  const overlays = [];
+  let framesRequested = 0;
+  let calls = 0;
+  const cua = { async listTabs() { return []; }, async finalize() { return "ok"; } };
+  const engine = {
+    name: "mock-closed-loop",
+    async decide(_prompt, { image, onAction }) {
+      calls++;
+      if (calls === 1) {
+        assert.equal(image.base64, "FRAME1");
+        const act = { op: "scroll_screen", direction: "down", amount: 10 };
+        onAction?.(act, 100);
+        return { engine: "mock-closed-loop", ms: 120, firstActionMs: 100, escalated: false, decision: { actions: [act], c: 0.9 } };
+      }
+      assert.equal(image.base64, "FRAME2");
+      const draw = { op: "draw", shape: "box", x: 500, y: 450, w: 300, h: 120, label: "Comment" };
+      onAction?.(draw, 110);
+      return { engine: "mock-closed-loop", ms: 130, firstActionMs: 110, escalated: false, decision: { actions: [draw, { op: "done", summary: "Found and centered comment" }], c: 0.95 } };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    goal: "Scroll down on X and highlight the comment in the center",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    screenImage: { base64: "FRAME1", mimeType: "image/jpeg" },
+    requestFreshFrame: async () => {
+      framesRequested++;
+      return { frontmostApp: "Brave Browser", screenImage: { base64: "FRAME2", mimeType: "image/jpeg" } };
+    },
+    finalizeOnExit: false,
+    onOverlay: act => overlays.push(act),
+  });
+  assert.equal(res.status, "done");
+  assert.equal(framesRequested, 1);
+  assert.equal(calls, 2);
+  assert.equal(overlays.length, 2);
+  assert.equal(overlays[0].op, "scroll_screen");
+  assert.equal(overlays[1].op, "draw");
+});
+
+test("normalizeOverlayAction auto-rescales raw pixel coordinates into 0..1000 normalized space", () => {
+  const scaled = normalizeOverlayAction(
+    { op: "draw", shape: "circle", x: 1868, y: 228, r: 95 },
+    { width: 2000, height: 1295 }
+  );
+  assert.equal(scaled.x, 934);
+  assert.equal(scaled.y, 176);
+  assert.equal(scaled.r, 48);
+  const unchanged = normalizeOverlayAction(
+    { op: "draw", shape: "circle", x: 934, y: 176, r: 48 },
+    { width: 2000, height: 1295 }
+  );
+  assert.equal(unchanged.x, 934);
+  assert.equal(unchanged.y, 176);
 });
