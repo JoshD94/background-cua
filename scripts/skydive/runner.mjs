@@ -110,6 +110,8 @@ export async function runSkydive({
   let knownTabs = [];
   let currentFrontmostApp = frontmostApp;
   let currentScreenImage = screenImage;
+  let prevFrameHash = screenImage?.frameHash ?? null;
+  let screenUnchanged = false;
   const trace = [];
   const history = [];
   const allSteerNotes = [];
@@ -182,9 +184,17 @@ export async function runSkydive({
 
       const pStart = performance.now();
       let stateText = "";
+      screenUnchanged = false;
       if (step > 1 && liveMode && typeof requestFreshFrame === "function") {
         const fresh = await requestFreshFrame(180).catch(() => null);
-        if (fresh?.screenImage?.base64) currentScreenImage = fresh.screenImage;
+        if (fresh?.screenImage?.base64) {
+          const nextHash = fresh.screenImage.frameHash ?? null;
+          if (prevFrameHash && nextHash && prevFrameHash === nextHash) {
+            screenUnchanged = true;
+          }
+          prevFrameHash = nextHash;
+          currentScreenImage = fresh.screenImage;
+        }
         if (fresh?.frontmostApp) currentFrontmostApp = fresh.frontmostApp;
         binding = null;
       }
@@ -283,6 +293,7 @@ export async function runSkydive({
         liveContext,
         step,
         hasImage: Boolean(image),
+        screenUnchanged,
       });
 
       const imageDims = getImageDimensions(image);
