@@ -1499,7 +1499,7 @@ enum ScreenTools {
             || low.contains(" and ") || low.contains(" then ") {
             return nil
         }
-        let pattern = #"\b(?:go to|switch to|open|pull up|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?((?:brave|wave)(?:\s+browser|\s+tab)?|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
+        let pattern = #"\b(?:go to|switch to|open|pull up|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?((?:brave|wave)(?:\s+browser|\s+tab)?|browser|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
         if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
             let ns = low as NSString
             let matches = regex.matches(in: low, range: NSRange(location: 0, length: ns.length))
