@@ -1001,9 +1001,10 @@ final class LocalSpeechStreamer {
         recognizer = rec
         active = true
         let input = engine.inputNode
-        let fmt = input.outputFormat(forBus: 0)
+        if engine.isRunning { engine.stop() }
+        engine.reset()
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in
             self?.request?.append(buf)
         }
         do {
@@ -1296,6 +1297,7 @@ enum ScreenTools {
     static let appAliases: [String: String] = [
         "brave": "Brave Browser",
         "brave browser": "Brave Browser",
+        "wave browser": "Brave Browser",
         "browser": "Brave Browser",
         "safari": "Safari",
         "chrome": "Google Chrome",
@@ -1467,7 +1469,7 @@ enum ScreenTools {
             || low.contains(" and ") || low.contains(" then ") {
             return nil
         }
-        let pattern = #"\b(?:go to|switch to|open|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?(brave(?:\s+browser|\s+tab)?|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
+        let pattern = #"\b(?:go to|switch to|open|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?((?:brave|wave)(?:\s+browser|\s+tab)?|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
         if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
             let ns = low as NSString
             let matches = regex.matches(in: low, range: NSRange(location: 0, length: ns.length))
@@ -1556,39 +1558,135 @@ enum ScreenTools {
         return nil
     }
 
+    static func runAppleScriptOutput(_ script: String) -> String? {
+        let p = Process()
+        let pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {
+            return nil
+        }
+        guard p.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8)
+    }
+
+    struct BraveTabInfo {
+        let index: Int
+        let active: Bool
+        let title: String
+        let url: String
+    }
+
+    static func readBraveFrontTabs() -> [BraveTabInfo] {
+        let script = """
+        tell application "Brave Browser"
+          if (count of windows) is 0 then return ""
+          set activeIdx to active tab index of front window
+          set outLines to {}
+          set i to 1
+          repeat with t in tabs of front window
+            set flag to "0"
+            if i is activeIdx then set flag to "1"
+            set end of outLines to (i as text) & "\t" & flag & "\t" & (title of t as text) & "\t" & (URL of t as text)
+            set i to i + 1
+          end repeat
+          set AppleScript's text item delimiters to linefeed
+          return outLines as text
+        end tell
+        """
+        guard let raw = runAppleScriptOutput(script), !raw.isEmpty else { return [] }
+        var tabs: [BraveTabInfo] = []
+        for line in raw.split(separator: "\n") {
+            let parts = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false)
+            guard parts.count >= 4, let idx = Int(parts[0]) else { continue }
+            tabs.append(BraveTabInfo(
+                index: idx,
+                active: parts[1] == "1",
+                title: String(parts[2]),
+                url: String(parts[3])
+            ))
+        }
+        return tabs
+    }
+
+    static func braveTabsPayload(_ tabs: [BraveTabInfo]) -> [[String: Any]] {
+        tabs.prefix(40).map { t in
+            ["id": t.index, "index": t.index, "active": t.active, "title": t.title, "url": t.url]
+        }
+    }
+
+    static func matchBraveTab(query: String, in tabs: [BraveTabInfo]) -> BraveTabInfo? {
+        let q = query.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !q.isEmpty else { return nil }
+        let hostAliases: [String: [String]] = [
+            "x": ["x.com", "twitter.com"],
+            "twitter": ["x.com", "twitter.com"],
+            "gmail": ["mail.google.com"],
+            "outlook": ["outlook.cloud.microsoft", "outlook.live.com", "outlook.office.com"],
+            "calendar": ["calendar.google.com"],
+            "youtube": ["youtube.com"],
+            "github": ["github.com"],
+            "claude": ["claude.ai"],
+            "chatgpt": ["chatgpt.com"],
+            "haru": ["5444"]
+        ]
+        if let hosts = hostAliases[q] {
+            if let hit = tabs.first(where: { t in hosts.contains(where: { t.url.lowercased().contains($0) }) }) {
+                return hit
+            }
+        }
+        if let hostHit = tabs.first(where: { $0.url.lowercased().contains(q) && q.count >= 3 }) {
+            return hostHit
+        }
+        let escaped = NSRegularExpression.escapedPattern(for: q)
+        if let rx = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: [.caseInsensitive]) {
+            if let wordHit = tabs.first(where: { t in
+                let ns = t.title as NSString
+                return rx.firstMatch(in: t.title, range: NSRange(location: 0, length: ns.length)) != nil
+            }) {
+                return wordHit
+            }
+        }
+        if q.count >= 3 {
+            return tabs.first(where: { $0.title.lowercased().contains(q) })
+        }
+        return nil
+    }
+
+    static func extractSiteTabQuery(_ clause: String) -> String? {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        if low.contains(" and ") || low.contains(" then ") || low.contains("don't") || low.contains("not ") {
+            return nil
+        }
+        let pat = #"\b(?:open|go to|switch to|show|bring up)\s+(?:my\s+|the\s+)?(x|twitter|gmail|outlook|calendar|youtube|github|claude|chatgpt|haru)\b"#
+        if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: low, range: NSRange(location: 0, length: (low as NSString).length)),
+           m.numberOfRanges >= 2 {
+            return (low as NSString).substring(with: m.range(at: 1))
+        }
+        return nil
+    }
+
     static func activateBraveTab(index: Int?, query: String?) {
         let isBraveFront = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased().contains("brave")
         if !isBraveFront {
             _ = focusApp("Brave Browser")
         }
         if let idx = index, idx >= 1 {
-            let cmdKeyMap: [Int: CGKeyCode] = [1: 18, 2: 19, 3: 20, 4: 21, 5: 23, 6: 22, 7: 26, 8: 28, 9: 25]
-            if idx <= 9, let keyCode = cmdKeyMap[idx], isBraveFront {
-                postKeyCombo(keyCode, flags: [.maskCommand])
-                return
-            }
-            runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 then set active tab index of front window to \(idx)", wait: true)
+            runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 and (count of tabs of front window) >= \(idx) then set active tab index of front window to \(idx)", wait: true)
             return
         }
         if let q = query, !q.isEmpty {
-            let escaped = q.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            let script = """
-            tell application "Brave Browser"
-              if (count of windows) > 0 then
-                set i to 1
-                repeat with t in tabs of front window
-                  set ttl to (title of t as text)
-                  set u to (URL of t as text)
-                  if (ttl contains "\(escaped)") or (u contains "\(escaped)") then
-                    set active tab index of front window to i
-                    exit repeat
-                  end if
-                  set i to i + 1
-                end repeat
-              end if
-            end tell
-            """
-            runAppleScript(script, wait: true)
+            let tabs = readBraveFrontTabs()
+            if let hit = matchBraveTab(query: q, in: tabs) {
+                runAppleScript("tell application \"Brave Browser\" to if (count of windows) > 0 then set active tab index of front window to \(hit.index)", wait: true)
+            }
         }
     }
 
@@ -1671,24 +1769,36 @@ enum ScreenTools {
             move.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             move.post(tap: .cghidEventTap)
         }
-        usleep(10_000)
-        let total = max(4, min(48, amount))
-        let half = Int32(max(2, total / 2))
+        usleep(12_000)
+        let totalPx = Int32(max(180, min(1400, amount * 30)))
         let low = direction.lowercased()
-        let dy: Int32 = low == "down" ? -half : (low == "up" ? half : 0)
-        let dx: Int32 = low == "right" ? -half : (low == "left" ? half : 0)
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        for burst in 0..<2 {
-            if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+        let targetY: Int32 = low == "down" ? -totalPx : (low == "up" ? totalPx : 0)
+        let targetX: Int32 = low == "right" ? -totalPx : (low == "left" ? totalPx : 0)
+        let steps = 6
+        let denom = Double(steps * (steps + 1)) / 2.0
+        var remY = targetY
+        var remX = targetX
+        for idx in 0..<steps {
+            let dy: Int32
+            let dx: Int32
+            if idx == steps - 1 {
+                dy = remY
+                dx = remX
+            } else {
+                let w = Double(steps - idx) / denom
+                dy = Int32((Double(targetY) * w).rounded())
+                dx = Int32((Double(targetX) * w).rounded())
+                remY -= dy
+                remX -= dx
+            }
+            if dy != 0 || dx != 0,
+               let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
                 ev.location = pt
                 ev.flags = []
-                if let pid = frontPid {
-                    ev.postToPid(pid)
-                } else {
-                    ev.post(tap: .cghidEventTap)
-                }
+                ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+                ev.post(tap: .cghidEventTap)
             }
-            if burst == 0 { usleep(24_000) }
+            if idx < steps - 1 { usleep(11_000) }
         }
     }
 
@@ -1755,6 +1865,13 @@ enum ScreenTools {
                 postKeyCombo(13, flags: [.maskCommand])
             }
             return "Closed tab"
+        }
+        if let siteQuery = extractSiteTabQuery(clause) {
+            let tabs = readBraveFrontTabs()
+            if let hit = matchBraveTab(query: siteQuery, in: tabs) {
+                activateBraveTab(index: hit.index, query: nil)
+                return "Tab \(hit.index): \(hit.title.prefix(32))"
+            }
         }
         if let appQuery = extractAppSwitchTarget(clause), let opened = focusApp(appQuery) {
             return "Switched to \(opened)"
@@ -2299,23 +2416,34 @@ final class ContinuousElevenLabsStreamer {
     }
 
     private func startMic() {
+        if engine.isRunning { engine.stop() }
+        engine.reset()
         let input = engine.inputNode
-        let inputFmt = input.outputFormat(forBus: 0)
-        guard inputFmt.sampleRate > 0, inputFmt.channelCount > 0,
-              let targetFmt = AVAudioFormat(
-                commonFormat: .pcmFormatInt16,
-                sampleRate: 16000,
-                channels: 1,
-                interleaved: true
-              ), let converter = AVAudioConverter(from: inputFmt, to: targetFmt) else {
-            onError?("Failed to configure 16kHz mic input")
+        guard let targetFmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: true
+        ) else {
+            onError?("Failed to configure 16kHz mic format")
             stop()
             return
         }
+        var cachedConverter: AVAudioConverter?
+        var cachedRate: Double = 0
+        var cachedChannels: AVAudioChannelCount = 0
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1600, format: inputFmt) { [weak self] buffer, _ in
-            guard let self, self.active else { return }
-            let ratio = targetFmt.sampleRate / inputFmt.sampleRate
+        input.installTap(onBus: 0, bufferSize: 1600, format: nil) { [weak self] buffer, _ in
+            guard let self, self.active, buffer.frameLength > 0 else { return }
+            let srcFmt = buffer.format
+            guard srcFmt.sampleRate > 0, srcFmt.channelCount > 0 else { return }
+            if cachedConverter == nil || cachedRate != srcFmt.sampleRate || cachedChannels != srcFmt.channelCount {
+                cachedConverter = AVAudioConverter(from: srcFmt, to: targetFmt)
+                cachedRate = srcFmt.sampleRate
+                cachedChannels = srcFmt.channelCount
+            }
+            guard let converter = cachedConverter else { return }
+            let ratio = targetFmt.sampleRate / srcFmt.sampleRate
             let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCapacity) else { return }
             var provided = false
@@ -3033,6 +3161,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 "supportsFrames": true
             ]
             if !initialAx.isEmpty { payload["axSummary"] = initialAx }
+            if frontApp.lowercased().contains("brave") {
+                let bTabs = ScreenTools.readBraveFrontTabs()
+                if !bTabs.isEmpty { payload["braveTabs"] = ScreenTools.braveTabsPayload(bTabs) }
+            }
             if let snap = ScreenTools.captureScreenJpegBase64(maxEdge: 768, diffGate: turnDiffGate) ?? self.frameBuffer.freshOrCapture(maxAgeSecs: 2.0) {
                 payload["screenImage"] = snap
             }
@@ -3055,6 +3187,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                                 "frontmostApp": freshFront
                             ]
                             if !freshAx.isEmpty { frameMsg["axSummary"] = freshAx }
+                            if freshFront.lowercased().contains("brave") {
+                                let bTabs = ScreenTools.readBraveFrontTabs()
+                                if !bTabs.isEmpty { frameMsg["braveTabs"] = ScreenTools.braveTabsPayload(bTabs) }
+                            }
                             if let freshSnap = ScreenTools.captureScreenJpegBase64(maxEdge: 768, diffGate: turnDiffGate) {
                                 frameMsg["screenImage"] = freshSnap
                             }
@@ -3223,7 +3359,14 @@ if CommandLine.arguments.contains("--self-test") {
     let dChanged = diffGate.feed(g2)
     let diffOk = d1.changed && !dSame.changed && dChanged.changed && dChanged.rect != nil
     let chatterOk = LiveClauseTracker.isFillerClause("let's see") && LiveClauseTracker.isFillerClause("thanks")
-    let v8Ok = axHit && numPick && diffOk && chatterOk
+    let sampleTabs = [
+        ScreenTools.BraveTabInfo(index: 1, active: true, title: "Inbox - Gmail", url: "https://mail.google.com/mail/u/0/#inbox"),
+        ScreenTools.BraveTabInfo(index: 4, active: false, title: "(1) Home / X", url: "https://x.com/home")
+    ]
+    let xTabHit = ScreenTools.matchBraveTab(query: "X", in: sampleTabs)?.index == 4
+    let siteQueryX = ScreenTools.extractSiteTabQuery("And can you open X?") == "x"
+    let waveAlias = ScreenTools.extractAppSwitchTarget("Go to my Wave browser, please.") == "wave browser"
+    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias
     let v7Ok = (ocrClick?.verb == "click" && ocrClick?.label == "Settings")
         && (ocrCircle?.verb == "circle" && ocrCircle?.label == "New mix")
         && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk && v8Ok

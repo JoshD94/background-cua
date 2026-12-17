@@ -619,3 +619,49 @@ test("local memory saves, redacts secrets, parses voice commands, and injects in
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("liveMode braveTabs prefers direct front-window tabs and matches X to x.com instead of Inbox", async () => {
+  let listCalls = 0;
+  let seenPrompt = "";
+  const overlays = [];
+  const cua = {
+    async listTabs() {
+      listCalls++;
+      return [];
+    },
+    async finalize() { return "ok"; },
+  };
+  const engine = {
+    name: "mock-brave-tabs",
+    async decide(prompt) {
+      seenPrompt = prompt;
+      return {
+        engine: "mock-brave-tabs",
+        ms: 10,
+        firstActionMs: 10,
+        escalated: false,
+        decision: { actions: [{ op: "activate_tab", query: "X" }, { op: "done", summary: "Switched to X" }], c: 0.96 },
+      };
+    },
+  };
+  await runSkydive({
+    cua,
+    goal: "Open X",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    screenImage: { base64: "AAAA", mimeType: "image/jpeg", width: 768, height: 500 },
+    braveTabs: [
+      { id: 1, index: 1, active: true, title: "Inbox - Gmail", url: "https://mail.google.com/mail/u/0/#inbox" },
+      { id: 2, index: 2, active: false, title: "Docs", url: "https://docs.google.com" },
+      { id: 3, index: 3, active: false, title: "Calendar", url: "https://calendar.google.com" },
+      { id: 4, index: 4, active: false, title: "(1) Home / X", url: "https://x.com/home" },
+    ],
+    onOverlay: act => overlays.push(act),
+    finalizeOnExit: false,
+  });
+  assert.equal(listCalls, 0);
+  assert.match(seenPrompt, /#4 id=4 "\(1\) Home \/ X" https:\/\/x\.com\/home/);
+  const tabAct = overlays.find(a => a.op === "activate_tab");
+  assert.equal(tabAct?.index, 4);
+});

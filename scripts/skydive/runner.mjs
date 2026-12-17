@@ -88,6 +88,7 @@ export async function runSkydive({
   frontmostApp = null,
   screenImage = null,
   axSummary = "",
+  braveTabs = null,
   memoryNotes = [],
   liveContext = [],
   liveMode = false,
@@ -113,6 +114,7 @@ export async function runSkydive({
   let currentFrontmostApp = frontmostApp;
   let currentScreenImage = screenImage;
   let currentAxSummary = axSummary;
+  let currentBraveTabs = Array.isArray(braveTabs) ? braveTabs : null;
   let prevFrameHash = screenImage?.frameHash ?? null;
   let screenUnchanged = false;
   let changedRect = null;
@@ -203,6 +205,7 @@ export async function runSkydive({
           currentScreenImage = fresh.screenImage;
         }
         if (typeof fresh?.axSummary === "string") currentAxSummary = fresh.axSummary;
+        if (Array.isArray(fresh?.braveTabs)) currentBraveTabs = fresh.braveTabs;
         if (fresh?.frontmostApp) currentFrontmostApp = fresh.frontmostApp;
         binding = null;
       }
@@ -219,8 +222,10 @@ export async function runSkydive({
       } else if (liveMode && (currentFrontmostApp || currentScreenImage)) {
         targetLabel = currentFrontmostApp ? `Active screen (${currentFrontmostApp})` : "Active macOS screen";
         const isBraveFront = /\bbrave\b/i.test(String(currentFrontmostApp ?? ""));
-        if (isBraveFront && typeof cua.listTabs === "function") {
-          const tabs = await cua.listTabs({ emit: false }).catch(() => []);
+        if (isBraveFront && (currentBraveTabs?.length || typeof cua.listTabs === "function")) {
+          const tabs = currentBraveTabs?.length
+            ? currentBraveTabs
+            : await cua.listTabs({ emit: false }).catch(() => []);
           knownTabs = tabs;
           const activeTab = tabs.find(t => t.active) ?? tabs[0];
           const tabSummary = tabs.slice(0, 40)
@@ -317,8 +322,34 @@ export async function runSkydive({
             if (found >= 0) idx = found + 1;
           }
           if (!idx && act.query && knownTabs.length) {
-            const q = String(act.query).toLowerCase();
-            const found = knownTabs.findIndex(t => `${t.title ?? ""} ${t.url ?? ""}`.toLowerCase().includes(q));
+            const q = String(act.query).trim().toLowerCase();
+            const hostAliases = {
+              x: ["x.com", "twitter.com"],
+              twitter: ["x.com", "twitter.com"],
+              gmail: ["mail.google.com"],
+              outlook: ["outlook.cloud.microsoft", "outlook.live.com", "outlook.office.com"],
+              calendar: ["calendar.google.com"],
+              youtube: ["youtube.com"],
+              github: ["github.com"],
+              claude: ["claude.ai"],
+              chatgpt: ["chatgpt.com"],
+              haru: ["5444"],
+            };
+            const hosts = hostAliases[q];
+            let found = hosts
+              ? knownTabs.findIndex(t => hosts.some(h => String(t.url ?? "").toLowerCase().includes(h)))
+              : -1;
+            if (found < 0 && q.length >= 3) {
+              found = knownTabs.findIndex(t => String(t.url ?? "").toLowerCase().includes(q));
+            }
+            if (found < 0 && q) {
+              const esc = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const wordRe = new RegExp(`\\b${esc}\\b`, "i");
+              found = knownTabs.findIndex(t => wordRe.test(String(t.title ?? "")));
+            }
+            if (found < 0 && q.length >= 3) {
+              found = knownTabs.findIndex(t => `${t.title ?? ""} ${t.url ?? ""}`.toLowerCase().includes(q));
+            }
             if (found >= 0) idx = found + 1;
           }
           return idx ? { ...act, index: idx } : act;
