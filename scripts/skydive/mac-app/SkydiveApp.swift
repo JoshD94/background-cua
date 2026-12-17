@@ -2412,59 +2412,6 @@ final class DaemonClient {
     }
 }
 
-struct NearFieldNoiseGate {
-    private var noiseFloor: Double = 0.005
-    private var gateOpenUntil: TimeInterval = 0
-    private var preRoll = Data()
-    private var wasOpen = false
-
-    mutating func reset() {
-        noiseFloor = 0.005
-        gateOpenUntil = 0
-        preRoll.removeAll(keepingCapacity: false)
-        wasOpen = false
-    }
-
-    mutating func process(pcm16 data: Data, now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> Data {
-        let sampleCount = data.count / 2
-        guard sampleCount > 0 else { return data }
-        var sumSq: Double = 0
-        data.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: Int16.self)
-            for idx in 0..<sampleCount {
-                let s = Double(ptr[idx]) / 32768.0
-                sumSq += s * s
-            }
-        }
-        let rms = sqrt(sumSq / Double(sampleCount))
-        let openThresh = max(noiseFloor * 2.4, 0.018)
-        let holdThresh = max(noiseFloor * 1.4, 0.010)
-
-        if rms >= openThresh {
-            gateOpenUntil = now + 0.45
-        } else if now < gateOpenUntil && rms >= holdThresh {
-            gateOpenUntil = now + 0.45
-        } else if now >= gateOpenUntil {
-            noiseFloor = min(0.025, max(0.003, noiseFloor * 0.96 + rms * 0.04))
-        }
-
-        if now < gateOpenUntil {
-            var out = Data()
-            if !wasOpen && !preRoll.isEmpty {
-                out.append(preRoll)
-                preRoll.removeAll(keepingCapacity: true)
-            }
-            out.append(data)
-            wasOpen = true
-            return out
-        }
-
-        wasOpen = false
-        preRoll = data
-        return Data(count: data.count)
-    }
-}
-
 final class ContinuousElevenLabsStreamer {
     private let apiKey: String
     private let engine = AVAudioEngine()
@@ -2512,7 +2459,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.75&vad_threshold=0.55&min_speech_duration_ms=160"
+            + "&vad_silence_threshold_secs=0.72&vad_threshold=0.52&min_speech_duration_ms=140"
             + "&filter_background_audio=true&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
@@ -2534,10 +2481,6 @@ final class ContinuousElevenLabsStreamer {
         if engine.isRunning { engine.stop() }
         engine.reset()
         let input = engine.inputNode
-        do {
-            try input.setVoiceProcessingEnabled(true)
-            input.isVoiceProcessingAGCEnabled = false
-        } catch {}
         guard let targetFmt = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 16000,
@@ -2551,7 +2494,6 @@ final class ContinuousElevenLabsStreamer {
         var cachedConverter: AVAudioConverter?
         var cachedRate: Double = 0
         var cachedChannels: AVAudioChannelCount = 0
-        var noiseGate = NearFieldNoiseGate()
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1600, format: nil) { [weak self] buffer, _ in
             guard let self, self.active, buffer.frameLength > 0 else { return }
@@ -2578,8 +2520,7 @@ final class ContinuousElevenLabsStreamer {
                 return buffer
             }
             guard status != .error, outBuf.frameLength > 0, let int16Ptr = outBuf.int16ChannelData else { return }
-            let rawData = Data(bytes: int16Ptr[0], count: Int(outBuf.frameLength) * 2)
-            let data = noiseGate.process(pcm16: rawData)
+            let data = Data(bytes: int16Ptr[0], count: Int(outBuf.frameLength) * 2)
             self.sendQueue.async { [weak self] in
                 guard let self, self.active else { return }
                 self.pcmBuffer.append(data)
@@ -3507,21 +3448,10 @@ if CommandLine.arguments.contains("--self-test") {
     let fragHeld = fragTracker.consumeCommit("Find the...") == nil
     let fragMerged = fragTracker.consumeCommit("first post about Anthropic.") == "Find the first post about Anthropic."
     let ellipsisComplete = fragTracker.consumeCommit("Scroll down...") == "Scroll down"
-    var testGate = NearFieldNoiseGate()
-    let quietSamples = [Int16](repeating: 260, count: 320)
-    let loudSamples = [Int16](repeating: 2800, count: 320)
-    let quietData = quietSamples.withUnsafeBytes { Data($0) }
-    let loudData = loudSamples.withUnsafeBytes { Data($0) }
-    let gatedOut = testGate.process(pcm16: quietData, now: 10.0)
-    let passedLoud = testGate.process(pcm16: loudData, now: 10.1)
-    let passedTail = testGate.process(pcm16: quietData, now: 10.3)
-    let gateOk = gatedOut.allSatisfy({ $0 == 0 })
-        && passedLoud.count == quietData.count + loudData.count
-        && !passedTail.allSatisfy({ $0 == 0 })
     let scrollSignOk = ScreenTools.scrollAxisSign(naturalScroll: true) == 1
         && ScreenTools.scrollAxisSign(naturalScroll: false) == -1
         && LiveClauseTracker.isFillerClause("Oh.")
-    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias && pullUpBrowser && fragHeld && fragMerged && ellipsisComplete && gateOk && scrollSignOk
+    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias && pullUpBrowser && fragHeld && fragMerged && ellipsisComplete && scrollSignOk
     let v7Ok = (ocrClick?.verb == "click" && ocrClick?.label == "Settings")
         && (ocrCircle?.verb == "circle" && ocrCircle?.label == "New mix")
         && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk && v8Ok
