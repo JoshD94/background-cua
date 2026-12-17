@@ -193,7 +193,23 @@ export async function runSkydive({
       screenUnchanged = false;
       changedRect = null;
       if (step > 1 && liveMode && typeof requestFreshFrame === "function") {
-        const fresh = await requestFreshFrame(180).catch(() => null);
+        const fresh = await new Promise(resolve => {
+          if (steerController.aborted) return resolve(null);
+          const onAbort = () => resolve(null);
+          steerController.signal?.addEventListener("abort", onAbort, { once: true });
+          Promise.resolve(requestFreshFrame(180))
+            .then(val => {
+              steerController.signal?.removeEventListener("abort", onAbort);
+              resolve(val);
+            })
+            .catch(() => {
+              steerController.signal?.removeEventListener("abort", onAbort);
+              resolve(null);
+            });
+        });
+        if (steerController.aborted) {
+          return finish("aborted", steerController.abortReason || "aborted");
+        }
         if (fresh?.screenImage?.base64) {
           const nextHash = fresh.screenImage.frameHash ?? null;
           if (fresh.screenImage.changed === false || (prevFrameHash && nextHash && prevFrameHash === nextHash)) {
@@ -358,19 +374,32 @@ export async function runSkydive({
       };
 
       const streamedCounts = new Map();
-      const decisionRes = await brain.decide(prompt, {
-        image,
-        forceEscalate: stalledCount >= 2,
-        onAction(rawAct, ms) {
-          if (firstActionMs === null && ms) firstActionMs = ms;
-          if (!dryRun && isOverlayOp(rawAct.op)) {
-            const act = enrichOverlayAction(rawAct);
-            const key = JSON.stringify(act);
-            streamedCounts.set(key, (streamedCounts.get(key) ?? 0) + 1);
-            try { onOverlay(act); } catch {}
-          }
-        },
-      });
+      let decisionRes;
+      try {
+        decisionRes = await brain.decide(prompt, {
+          image,
+          forceEscalate: stalledCount >= 2,
+          signal: steerController.signal,
+          onAction(rawAct, ms) {
+            if (steerController.aborted) return;
+            if (firstActionMs === null && ms) firstActionMs = ms;
+            if (!dryRun && isOverlayOp(rawAct.op)) {
+              const act = enrichOverlayAction(rawAct);
+              const key = JSON.stringify(act);
+              streamedCounts.set(key, (streamedCounts.get(key) ?? 0) + 1);
+              try { onOverlay(act); } catch {}
+            }
+          },
+        });
+      } catch (err) {
+        if (err?.name === "AbortError" || steerController.aborted) {
+          return finish("aborted", steerController.abortReason || "aborted");
+        }
+        throw err;
+      }
+      if (steerController.aborted) {
+        return finish("aborted", steerController.abortReason || "aborted");
+      }
       if (firstActionMs === null && decisionRes.firstActionMs) firstActionMs = decisionRes.firstActionMs;
       if (decisionRes.escalated) escalatedCount++;
       const parsed = decisionRes.decision;

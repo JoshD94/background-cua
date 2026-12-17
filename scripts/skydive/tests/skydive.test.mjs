@@ -665,3 +665,52 @@ test("liveMode braveTabs prefers direct front-window tabs and matches X to x.com
   const tabAct = overlays.find(a => a.op === "activate_tab");
   assert.equal(tabAct?.index, 4);
 });
+
+test("createTieredEngine aborts in-flight GeminiLiveEngine immediately on barge-in without escalating", async () => {
+  let escalateCalls = 0;
+  let closedSockets = 0;
+  class HangingWs {
+    constructor() {
+      this.closed = false;
+      setTimeout(() => {
+        this.onopen?.();
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }), 2);
+      }, 2);
+    }
+    send() {}
+    close() {
+      if (!this.closed) { this.closed = true; closedSockets++; }
+      this.onclose?.({ code: 1000 });
+    }
+  }
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-key";
+  try {
+    const fast = new GeminiLiveEngine({ timeoutMs: 8000, WebSocketImpl: HangingWs });
+    const strong = {
+      name: "mock-strong",
+      async decide() { escalateCalls++; return { engine: "mock-strong", ms: 5, decision: { actions: [{ op: "done", summary: "x" }], c: 1 } }; },
+    };
+    const tiered = createTieredEngine({ primary: fast, escalate: strong });
+    await tiered.prewarm();
+    const steer = createSteerController();
+    const p = runSkydive({
+      cua: { async listTabs() { return []; }, async finalize() { return "ok"; } },
+      goal: "Find Anthropic post",
+      engine: tiered,
+      liveMode: true,
+      frontmostApp: "Brave Browser",
+      steerController: steer,
+      finalizeOnExit: false,
+    });
+    setTimeout(() => steer.abort("barge-in supersede"), 30);
+    const res = await p;
+    assert.equal(res.status, "aborted");
+    assert.equal(escalateCalls, 0);
+    assert.ok(closedSockets >= 1);
+    tiered.close();
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});

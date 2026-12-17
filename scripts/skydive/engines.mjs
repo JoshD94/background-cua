@@ -344,39 +344,72 @@ export class GeminiLiveEngine {
     void this.#ensureStandby().catch(() => {});
   }
 
-  async decide(prompt, { image = null, onAction = null } = {}) {
+  async decide(prompt, { image = null, onAction = null, signal = null } = {}) {
+    if (signal?.aborted) {
+      const err = new Error(String(signal.reason || "aborted"));
+      err.name = "AbortError";
+      throw err;
+    }
     const t0 = performance.now();
+    if (this.active?.listener) this.endTurn();
     const session = await this.#acquireSession();
+    if (signal?.aborted) {
+      this.endTurn();
+      const err = new Error(String(signal.reason || "aborted"));
+      err.name = "AbortError";
+      throw err;
+    }
     this.calls++;
     const imgPart = image?.base64
       ? { inlineData: { mimeType: image.mimeType || "image/jpeg", data: image.base64 } }
       : null;
 
     const rawCalls = await new Promise((resolve, reject) => {
+      let finished = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (session.listener === onMsg) session.listener = null;
+      };
+      const onAbort = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        this.endTurn();
+        const err = new Error(String(signal?.reason || "aborted"));
+        err.name = "AbortError";
+        reject(err);
+      };
       const timer = setTimeout(() => {
-        session.listener = null;
+        if (finished) return;
+        finished = true;
+        cleanup();
+        this.endTurn();
         reject(new Error(`${this.name} timed out after ${this.timeoutMs} ms`));
       }, this.timeoutMs);
 
-      session.listener = msg => {
+      const onMsg = msg => {
+        if (finished) return;
         if (msg.__error) {
-          clearTimeout(timer);
-          session.listener = null;
+          finished = true;
+          cleanup();
           reject(msg.__error);
           return;
         }
         if (msg.toolCall?.functionCalls?.length) {
-          clearTimeout(timer);
-          session.listener = null;
+          finished = true;
+          cleanup();
           resolve(msg.toolCall.functionCalls);
           return;
         }
         if (msg.serverContent?.turnComplete) {
-          clearTimeout(timer);
-          session.listener = null;
+          finished = true;
+          cleanup();
           resolve([]);
         }
       };
+      session.listener = onMsg;
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
       if (session.pendingCalls?.length) {
         const responses = session.pendingCalls.map((c, idx) => {
@@ -591,7 +624,13 @@ export class ClaudeStreamEngine {
     return Math.round(performance.now() - t0);
   }
 
-  async decide(prompt, { image = null, onAction = null } = {}) {
+  async decide(prompt, { image = null, onAction = null, signal = null } = {}) {
+    if (signal?.aborted) {
+      const err = new Error(String(signal.reason || "aborted"));
+      err.name = "AbortError";
+      throw err;
+    }
+    if (this.pending) this.close();
     this.#ensureStarted();
     this.calls++;
     const t0 = performance.now();
@@ -602,11 +641,36 @@ export class ClaudeStreamEngine {
         ]
       : prompt;
     const { msg, firstActionMs } = await new Promise((resolve, reject) => {
+      let finished = false;
+      const onAbort = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        this.pending = null;
+        this.close();
+        const err = new Error(String(signal?.reason || "aborted"));
+        err.name = "AbortError";
+        reject(err);
+      };
+      const doneResolve = val => {
+        if (finished) return;
+        finished = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      };
+      const doneReject = err => {
+        if (finished) return;
+        finished = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(err);
+      };
       const timer = setTimeout(() => {
         this.pending = null;
-        reject(new Error(`${this.name} timed out after ${this.timeoutMs} ms`));
+        this.close();
+        doneReject(new Error(`${this.name} timed out after ${this.timeoutMs} ms`));
       }, this.timeoutMs);
-      this.pending = { resolve, reject, timer, lineBuf: "", onAction, startedAt: t0, firstActionMs: null };
+      this.pending = { resolve: doneResolve, reject: doneReject, timer, lineBuf: "", onAction, startedAt: t0, firstActionMs: null };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
       this.proc.stdin.write(`${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`);
     });
     const ms = Math.round(performance.now() - t0);
@@ -758,22 +822,33 @@ export function createTieredEngine({
       fast.endTurn?.();
       strong?.endTurn?.();
     },
-    async decide(prompt, { image = null, forceEscalate = false, onAction = null } = {}) {
+    async decide(prompt, { image = null, forceEscalate = false, onAction = null, signal = null } = {}) {
+      if (signal?.aborted) {
+        const err = new Error(String(signal.reason || "aborted"));
+        err.name = "AbortError";
+        throw err;
+      }
       if (forceEscalate && getStrong()) {
-        const res = await getStrong().decide(prompt, { image, onAction });
+        const res = await getStrong().decide(prompt, { image, onAction, signal });
         return { ...res, escalated: true };
       }
       let first = null;
       try {
-        first = await fast.decide(prompt, { image, onAction });
+        first = await fast.decide(prompt, { image, onAction, signal });
       } catch (err) {
+        if (err?.name === "AbortError" || signal?.aborted) throw err;
         if (!getStrong()) throw err;
-        const fallback = await getStrong().decide(prompt, { image, onAction });
+        const fallback = await getStrong().decide(prompt, { image, onAction, signal });
         return { ...fallback, escalated: true, fallbackError: String(err?.message ?? err) };
+      }
+      if (signal?.aborted) {
+        const err = new Error(String(signal.reason || "aborted"));
+        err.name = "AbortError";
+        throw err;
       }
       const lowConf = !first.decision || first.decision.c < confidenceFloor;
       if (lowConf && getStrong()) {
-        const second = await getStrong().decide(prompt, { image, onAction });
+        const second = await getStrong().decide(prompt, { image, onAction, signal });
         return {
           ...second,
           ms: first.ms + second.ms,
