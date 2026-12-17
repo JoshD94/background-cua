@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createTieredEngine } from "../engines.mjs";
+import { GeminiLiveEngine, createTieredEngine } from "../engines.mjs";
 import { runSkydive } from "../runner.mjs";
 import {
   extractEarlyTarget,
@@ -438,4 +438,93 @@ test("normalizeOverlayAction auto-rescales raw pixel coordinates into 0..1000 no
   );
   assert.equal(unchanged.x, 934);
   assert.equal(unchanged.y, 176);
+});
+
+test("GeminiLiveEngine prewarms standby socket, chains toolResponse steps, and resets on endTurn", async () => {
+  const sent = [];
+  class FakeWS {
+    constructor() {
+      this.closed = false;
+      queueMicrotask(() => { this.onopen?.(); });
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      if (msg.setup) {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }));
+      } else if (msg.clientContent) {
+        queueMicrotask(() => this.onmessage?.({
+          data: JSON.stringify({
+            toolCall: { functionCalls: [{ id: "c1", name: "scroll_screen", args: { direction: "down", amount: 16 } }] },
+          }),
+        }));
+      } else if (msg.toolResponse) {
+        queueMicrotask(() => this.onmessage?.({
+          data: JSON.stringify({
+            toolCall: {
+              functionCalls: [
+                { id: "c2", name: "draw", args: { shape: "circle", x: 500, y: 480, r: 40 } },
+                { id: "c3", name: "done", args: { summary: "Highlighted" } },
+              ],
+            },
+          }),
+        }));
+      }
+    }
+    close() { this.closed = true; }
+  }
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-key";
+  try {
+    const eng = new GeminiLiveEngine({ WebSocketImpl: FakeWS });
+    await eng.prewarm();
+    const r1 = await eng.decide("Step 1", { image: { base64: "IMG1", mimeType: "image/jpeg" } });
+    assert.equal(r1.decision.actions[0].op, "scroll_screen");
+    const r2 = await eng.decide("Step 2", { image: { base64: "IMG2", mimeType: "image/jpeg" } });
+    assert.deepEqual(r2.decision.actions.map(a => a.op), ["draw", "done"]);
+    assert.ok(sent.some(m => m.toolResponse?.functionResponses?.[0]?.parts?.[0]?.inlineData?.data === "IMG2"));
+    eng.endTurn();
+    eng.close();
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});
+
+test("liveMode with screenImage skips slow useTab DOM attach and reports newly opened session tabs", async () => {
+  let useTabCalled = false;
+  let seenPrompt = "";
+  const cua = {
+    async listTabs() {
+      return [
+        { id: 10, active: true, title: "Gmail", url: "https://mail.google.com" },
+        { id: 11, active: false, title: "Popout", url: "https://mail.google.com/?view=btop" },
+      ];
+    },
+    async useTab() { useTabCalled = true; return null; },
+    async finalize() { return "ok"; },
+  };
+  const engine = {
+    name: "mock-live",
+    async decide(prompt) {
+      seenPrompt = prompt;
+      return { engine: "mock-live", ms: 20, firstActionMs: 20, escalated: false, decision: { actions: [{ op: "close_tabs", indices: [2] }, { op: "done", summary: "Closed" }], c: 0.99 } };
+    },
+  };
+  const overlays = [];
+  const res = await runSkydive({
+    cua,
+    goal: "Close all the tabs you just recently opened.",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    screenImage: { base64: "IMG", mimeType: "image/jpeg" },
+    sessionInitialTabIds: new Set([10]),
+    finalizeOnExit: false,
+    onOverlay: a => overlays.push(a),
+  });
+  assert.equal(res.status, "done");
+  assert.equal(useTabCalled, false);
+  assert.match(seenPrompt, /Newly opened tabs this session: \[#2\]/);
+  assert.deepEqual(overlays[0], { op: "close_tabs", indices: [2] });
 });

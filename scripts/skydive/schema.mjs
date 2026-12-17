@@ -112,6 +112,9 @@ export function normalizeOverlayAction(action, dims = null) {
       out = { ...out, x: Number(x), y: Number(y), x2: Number(x2), y2: Number(y2) };
     }
   }
+  if (["click_el", "fill_el", "select_el", "check_el"].includes(out.op) && !Number.isInteger(out.el) && Number.isInteger(out.index)) {
+    out = { ...out, el: out.index };
+  }
   if (out.op === "close_tab") {
     const indices = Number.isInteger(out.index) ? [out.index] : (Array.isArray(out.indices) ? out.indices : []);
     out = { ...out, op: "close_tabs", indices };

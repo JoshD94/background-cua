@@ -609,7 +609,8 @@ struct LiveClauseTracker {
         var splitIdx: Int?
         for idx in 0..<(scalars.count - 2) {
             let ch = scalars[idx]
-            if (ch == "." || ch == "?" || ch == "!") && scalars[idx + 1] == " " {
+            let isEllipsis = ch == "." && ((idx > 0 && scalars[idx - 1] == ".") || scalars[idx + 1] == ".")
+            if !isEllipsis && (ch == "." || ch == "?" || ch == "!") && scalars[idx + 1] == " " {
                 splitIdx = idx
                 break
             }
@@ -632,6 +633,29 @@ struct LiveClauseTracker {
 
     mutating func reset() {
         dispatchedWords.removeAll()
+    }
+
+    static func isCancelClause(_ clause: String) -> Bool {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let cancels = [
+            "forget that", "okay forget that", "ok forget that", "never mind", "nevermind",
+            "scratch that", "cancel", "cancel that", "abort", "wait", "hold on", "no stop"
+        ]
+        return cancels.contains(low) || low.hasSuffix("forget that") || low.hasSuffix("never mind")
+    }
+
+    static func isFillerClause(_ clause: String) -> Bool {
+        let low = clause.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let exact: Set<String> = [
+            "okay", "ok", "all right", "alright", "yeah", "yes", "nice", "cool", "great",
+            "there it is", "here it is", "um", "uh", "hmm", "so", "well", "right",
+            "okay here's my desktop", "ok here's my desktop", "here's my desktop"
+        ]
+        if exact.contains(low) { return true }
+        if low.hasPrefix("okay here we are") || low.hasPrefix("ok here we are") || low.hasPrefix("here we are on") {
+            return true
+        }
+        return false
     }
 }
 
@@ -999,7 +1023,7 @@ enum ScreenTools {
         }
     }
 
-    static func scrollScreenAt(direction: String, amount: Int = 10, normX: CGFloat? = nil, normY: CGFloat? = nil) {
+    static func scrollScreenAt(direction: String, amount: Int = 16, normX: CGFloat? = nil, normY: CGFloat? = nil) {
         let pt = screenPoint(normX: normX ?? 500, normY: normY ?? 500)
         let src = CGEventSource(stateID: .privateState)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
@@ -1007,18 +1031,23 @@ enum ScreenTools {
             move.post(tap: .cghidEventTap)
         }
         usleep(10_000)
-        let mag = Int32(max(2, min(36, amount)))
+        let total = max(4, min(48, amount))
+        let half = Int32(max(2, total / 2))
         let low = direction.lowercased()
-        let dy: Int32 = low == "down" ? -mag : (low == "up" ? mag : 0)
-        let dx: Int32 = low == "right" ? -mag : (low == "left" ? mag : 0)
-        if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-            ev.location = pt
-            ev.flags = []
-            if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-                ev.postToPid(frontPid)
-            } else {
-                ev.post(tap: .cghidEventTap)
+        let dy: Int32 = low == "down" ? -half : (low == "up" ? half : 0)
+        let dx: Int32 = low == "right" ? -half : (low == "left" ? half : 0)
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        for burst in 0..<2 {
+            if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                ev.location = pt
+                ev.flags = []
+                if let pid = frontPid {
+                    ev.postToPid(pid)
+                } else {
+                    ev.post(tap: .cghidEventTap)
+                }
             }
+            if burst == 0 { usleep(24_000) }
         }
     }
 
@@ -1198,23 +1227,41 @@ enum ScreenTools {
         return nil
     }
 
-    static func captureScreenJpegBase64(maxEdge: CGFloat = 768) -> [String: Any]? {
-        guard CGPreflightScreenCaptureAccess() else { return nil }
-        let tmpPath = "/tmp/skydive-live-\(UUID().uuidString).jpg"
-        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        proc.arguments = ["-x", "-C", "-t", "jpg", tmpPath]
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-        } catch {
+    private static func captureMainDisplayImage() -> CGImage? {
+        typealias Fn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGDisplayCreateImage") else {
             return nil
         }
-        guard proc.terminationStatus == 0,
-              let image = NSImage(contentsOfFile: tmpPath),
-              let cgImg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return nil
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        return fn(CGMainDisplayID())?.takeRetainedValue()
+    }
+
+    static func captureScreenJpegBase64(maxEdge: CGFloat = 1024) -> [String: Any]? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        let cgImg: CGImage
+        let image: NSImage
+        if let fastImg = captureMainDisplayImage() {
+            cgImg = fastImg
+            image = NSImage(cgImage: fastImg, size: NSSize(width: fastImg.width, height: fastImg.height))
+        } else {
+            let tmpPath = "/tmp/skydive-live-\(UUID().uuidString).jpg"
+            defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-x", "-C", "-t", "jpg", tmpPath]
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                return nil
+            }
+            guard proc.terminationStatus == 0,
+                  let loaded = NSImage(contentsOfFile: tmpPath),
+                  let loadedCg = loaded.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                return nil
+            }
+            image = loaded
+            cgImg = loadedCg
         }
         let srcW = CGFloat(cgImg.width)
         let srcH = CGFloat(cgImg.height)
@@ -1502,7 +1549,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.55&min_speech_duration_ms=100&language_code=en"
+            + "&vad_silence_threshold_secs=0.42&min_speech_duration_ms=100&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
             return
@@ -1695,6 +1742,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var clauseTracker = LiveClauseTracker()
     private var isLive = false
     private var isActing = false
+    private var activeTurnId = 0
     private var rightOptionDownAt: TimeInterval = 0
     private var otherKeyDuringOption = false
     private var lastEscAt: TimeInterval = 0
@@ -2000,6 +2048,19 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             ScreenTools.postKeyCombo(12, flags: [.maskControl, .maskCommand])
             return
         }
+        if LiveClauseTracker.isCancelClause(clause) {
+            activeTurnId += 1
+            isActing = false
+            refreshBadge()
+            daemon.send(["op": "abort", "reason": "user cancelled"]) { _ in }
+            stage.showOrbOnly(mode: "listening")
+            log("cancelled in-flight turn: \(clause)")
+            return
+        }
+        if LiveClauseTracker.isFillerClause(clause) {
+            log("ignored filler clause: \(clause)")
+            return
+        }
         if let appQuery = ScreenTools.extractAppSwitchTarget(clause),
            let opened = ScreenTools.focusApp(appQuery, onDone: { [weak self] target, front in
                self?.log("focusApp(\(target)) -> frontmost=\(front)")
@@ -2014,11 +2075,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if isActing {
-            stage.showCaption(clause, mode: "acting", showOrb: true)
-            daemon.send(["op": "steer", "text": clause]) { _ in }
-            return
+            activeTurnId += 1
+            daemon.send(["op": "abort", "reason": "superseded by new command"]) { _ in }
+            log("barge-in supersede: \(clause)")
         }
 
+        activeTurnId += 1
+        let turnId = activeTurnId
         isActing = true
         refreshBadge()
         stage.showCaption(clause, mode: "acting", showOrb: true)
@@ -2027,7 +2090,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         var showedAnswer = false
 
         turnQueue.async { [weak self] in
-            guard let self, self.isLive else { return }
+            guard let self, self.isLive, self.activeTurnId == turnId else { return }
             var payload: [String: Any] = [
                 "op": "live_turn",
                 "goal": clause,
@@ -2040,13 +2103,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             self.daemon.send(
                 payload,
                 onEvent: { [weak self] ev, sendReply in
-                    guard let self, self.isLive else { return }
+                    guard let self, self.isLive, self.activeTurnId == turnId else { return }
                     let kind = ev["event"] as? String
                     if kind == "need_frame" {
-                        let delayMs = ev["delayMs"] as? Int ?? 260
+                        let delayMs = ev["delayMs"] as? Int ?? 180
                         self.motorQueue.async { [weak self] in
-                            guard let self else { return }
-                            usleep(useconds_t(max(50, min(1500, delayMs)) * 1000))
+                            guard let self, self.activeTurnId == turnId else { return }
+                            usleep(useconds_t(max(40, min(1500, delayMs)) * 1000))
                             let freshFront = DispatchQueue.main.sync {
                                 NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
                             }
@@ -2088,7 +2151,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             return
                         }
                         self.motorQueue.async { [weak self] in
-                            guard let self, self.isLive else { return }
+                            guard let self, self.isLive, self.activeTurnId == turnId else { return }
                             if op == "open_url_front", let urlStr = action["url"] as? String {
                                 ScreenTools.openUrlInFront(urlStr)
                                 showedAnswer = true
@@ -2122,7 +2185,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                                 showedAnswer = true
                             } else if op == "scroll_screen" {
                                 let dir = action["direction"] as? String ?? "down"
-                                let amt = action["amount"] as? Int ?? 10
+                                let amt = action["amount"] as? Int ?? 16
                                 ScreenTools.scrollScreenAt(direction: dir, amount: amt, normX: num("x"), normY: num("y"))
                                 showedAnswer = true
                             } else if op == "focus_app", let appName = action["app"] as? String {
@@ -2140,7 +2203,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     }
                 },
                 completion: { [weak self] res in
-                    guard let self else { return }
+                    guard let self, self.activeTurnId == turnId else { return }
                     self.isActing = false
                     self.refreshBadge()
                     guard self.isLive else { return }
@@ -2178,7 +2241,13 @@ if CommandLine.arguments.contains("--self-test") {
     var tracker = LiveClauseTracker()
     let c1 = tracker.consumePartial("Circle the submit button. Now open")
     let c2 = tracker.consumeCommit("Circle the submit button. Now open Calculator.")
-    let trackerOk = (c1 == "Circle the submit button.") && (c2 == "Now open Calculator.")
+    let ellipsisNoSplit = tracker.consumePartial("That is the wrong... highlight") == nil
+    let fillerOk = LiveClauseTracker.isFillerClause("Okay, here we are on X.")
+        && LiveClauseTracker.isFillerClause("Okay, here's my desktop.")
+        && !LiveClauseTracker.isFillerClause("Go to my desktop.")
+    let cancelOk = LiveClauseTracker.isCancelClause("Okay, forget that.")
+        && !LiveClauseTracker.isCancelClause("Open Notes.")
+    let trackerOk = (c1 == "Circle the submit button.") && (c2 == "Now open Calculator.") && ellipsisNoSplit && fillerOk && cancelOk
     let braveMatch = ScreenTools.extractAppSwitchTarget("All right. Can you go to my Brave tab, please?")
     let braveHi = ScreenTools.extractAppSwitchTarget("Hi. Can you go to my Brave browser, please?")
     let braveMove = ScreenTools.extractAppSwitchTarget("Just move the screen to Brave.")

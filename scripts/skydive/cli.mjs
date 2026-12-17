@@ -41,7 +41,7 @@ async function cmdRun(pos, flags) {
   const goal = pos.join(" ").trim();
   const audioPath = typeof flags.audio === "string" ? flags.audio : null;
   if (!goal && !audioPath) {
-    process.stderr.write("usage: skydive run [goal] [--audio file.pcm|file.mp3] [--engine claude-haiku|claude-sonnet|agy-hydrogen|agy-neon] [--escalate claude-sonnet|none] [--url URL] [--app APP] [--dry-run] [--vision auto|always|never] [--allow-destructive] [--speak] [--no-daemon] [--json]\n");
+    process.stderr.write("usage: skydive run [goal] [--audio file.pcm|file.mp3] [--engine gemini-live|claude-haiku|claude-sonnet|agy-hydrogen|agy-neon] [--escalate claude-haiku|claude-sonnet|none] [--url URL] [--app APP] [--dry-run] [--vision auto|always|never] [--allow-destructive] [--speak] [--no-daemon] [--json]\n");
     process.exit(2);
   }
   const useDaemon = !flags["no-daemon"] && !flags.engine && !flags.escalate && existsSync(DEFAULT_SOCKET_PATH);

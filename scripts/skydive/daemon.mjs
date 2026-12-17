@@ -3,7 +3,7 @@ import { chmodSync, existsSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import readline from "node:readline";
 import { createCuaClient } from "./cua-client.mjs";
-import { createTieredEngine } from "./engines.mjs";
+import { createTieredEngine, defaultPrimaryEngine } from "./engines.mjs";
 import { runSkydive } from "./runner.mjs";
 import { extractEarlyTarget } from "./schema.mjs";
 import { createSteerController } from "./voice.mjs";
@@ -12,8 +12,8 @@ export const DEFAULT_SOCKET_PATH = process.env.SKYDIVE_DAEMON_SOCKET || "/tmp/sk
 
 export async function startSkydiveDaemon({
   socketPath = DEFAULT_SOCKET_PATH,
-  primary = "claude-haiku",
-  escalate = "claude-sonnet",
+  primary = defaultPrimaryEngine(),
+  escalate = primary === "gemini-live" ? "claude-haiku" : "claude-sonnet",
   idleResetMs = 20 * 60_000,
 } = {}) {
   const { cua, close: closeCua } = createCuaClient();
@@ -25,6 +25,7 @@ export async function startSkydiveDaemon({
   let activeSteer = null;
   let speculative = null;
   let liveContext = [];
+  let sessionInitialTabIds = null;
 
   function rotateBrainInBackground() {
     const old = brain;
@@ -79,6 +80,10 @@ export async function startSkydiveDaemon({
       speculative = null;
     }
     const screenImage = req.screenImage?.base64 ? req.screenImage : null;
+    if (liveMode && !sessionInitialTabIds && typeof cua.listTabs === "function") {
+      const initTabs = await cua.listTabs({ emit: false }).catch(() => []);
+      if (initTabs.length) sessionInitialTabIds = new Set(initTabs.map(t => t.id));
+    }
     try {
       const result = await runSkydive({
         cua,
@@ -99,6 +104,7 @@ export async function startSkydiveDaemon({
         liveContext: liveMode ? liveContext : [],
         liveMode,
         requestFreshFrame: liveMode ? requestFreshFrame : null,
+        sessionInitialTabIds: liveMode ? sessionInitialTabIds : null,
         maxSteps: req.maxSteps ?? (liveMode ? 6 : 10),
         maxMs: req.maxMs ?? (liveMode ? 28_000 : 35_000),
         finalizeOnExit: liveMode ? Boolean(req.url || req.app || preTarget) : true,
@@ -114,7 +120,7 @@ export async function startSkydiveDaemon({
     } finally {
       activeSteer = null;
       lastUsedAt = Date.now();
-      if (runsOnCurrentBrain >= 4) {
+      if (primary !== "gemini-live" && runsOnCurrentBrain >= 4) {
         setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
       }
     }
@@ -161,9 +167,10 @@ export async function startSkydiveDaemon({
       if (req.op === "live_end") {
         liveContext = [];
         speculative = null;
+        sessionInitialTabIds = null;
         if (activeSteer) activeSteer.abort("live session ended");
         await cua.finalize().catch(() => {});
-        if (runsOnCurrentBrain > 0) setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
+        if (primary !== "gemini-live" && runsOnCurrentBrain > 0) setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
         return writeLine({ ok: true, ended: true });
       }
       if (req.op === "live_turn") {
