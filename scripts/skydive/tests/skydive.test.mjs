@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GeminiLiveEngine, createTieredEngine } from "../engines.mjs";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { GeminiLiveEngine, createTieredEngine, defaultPrimaryEngine } from "../engines.mjs";
+import { addMemory, clearMemory, loadMemory, parseMemoryCommand } from "../memory.mjs";
 import { runSkydive } from "../runner.mjs";
 import {
   extractEarlyTarget,
@@ -571,4 +575,47 @@ test("liveMode reports unchanged screen pixels when post-action frameHash matche
   assert.equal(res.status, "done");
   assert.doesNotMatch(seenPrompts[0], /Screen pixels did NOT change/);
   assert.match(seenPrompts[1], /Screen pixels did NOT change/);
+});
+
+test("defaultPrimaryEngine prefers $0 Claude Haiku subscription by default", () => {
+  assert.equal(defaultPrimaryEngine(), "claude-haiku");
+});
+
+test("local memory saves, redacts secrets, parses voice commands, and injects into prompts", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "skydive-mem-"));
+  const file = path.join(dir, "memory.json");
+  try {
+    assert.deepEqual(parseMemoryCommand("Remember that I open Gmail in the same tab."), { op: "add", note: "I open Gmail in the same tab" });
+    assert.deepEqual(parseMemoryCommand("Clear my memory"), { op: "clear" });
+    assert.equal(parseMemoryCommand("Open Brave browser"), null);
+    addMemory("Open Gmail in same tab key=sk-ant-api03-abcdefghijklmnopqrstuv", file);
+    const items = loadMemory(file);
+    assert.equal(items.length, 1);
+    assert.match(items[0], /\[REDACTED\]/);
+    let seen = "";
+    const cua = { async listTabs() { return []; }, async finalize() { return "ok"; } };
+    const engine = {
+      name: "mock-mem",
+      async decide(prompt) {
+        seen = prompt;
+        return { engine: "mock-mem", ms: 10, firstActionMs: 10, escalated: false, decision: { actions: [{ op: "done", summary: "ok" }], c: 0.95 } };
+      },
+    };
+    await runSkydive({
+      cua,
+      goal: "Open second email",
+      engine,
+      liveMode: true,
+      frontmostApp: "Brave Browser",
+      memoryNotes: items,
+      axSummary: 'button "Compose" @(42,140)',
+      finalizeOnExit: false,
+    });
+    assert.match(seen, /User preferences:/);
+    assert.match(seen, /Visible UI controls/);
+    clearMemory(file);
+    assert.deepEqual(loadMemory(file), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

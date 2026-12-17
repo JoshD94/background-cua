@@ -37,7 +37,7 @@ export function hasGeminiApiKey() {
 }
 
 export function defaultPrimaryEngine() {
-  return hasGeminiApiKey() ? "gemini-live" : "claude-haiku";
+  return "claude-haiku";
 }
 
 function skydiveLiveTools() {

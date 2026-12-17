@@ -287,11 +287,17 @@ export function formatObservationPrompt({
   history = [],
   steerNotes = [],
   liveContext = [],
+  memoryNotes = [],
+  axSummary = "",
   step = 1,
   hasImage = false,
   screenUnchanged = false,
+  changedRect = null,
 }) {
   const parts = [`Goal: ${redactSecrets(goal)}`];
+  if (memoryNotes.length) {
+    parts.push(`User preferences: ${memoryNotes.slice(-6).map(m => redactSecrets(m)).join(" ; ")}`);
+  }
   if (liveContext.length) {
     const recentTurns = liveContext.slice(-4).map(t => `U:${redactSecrets(t.user)} -> ${redactSecrets(t.summary)}`).join(" | ");
     parts.push(`Session: ${recentTurns}`);
@@ -300,11 +306,15 @@ export function formatObservationPrompt({
   parts.push(`Step ${step} · Target: ${redactSecrets(targetLabel)}${hasImage ? " (live screen attached)" : ""}`);
   if (screenUnchanged) {
     parts.push("NOTE: Screen pixels did NOT change after the previous action — try a different target, larger scroll, or alternative approach.");
+  } else if (Array.isArray(changedRect) && changedRect.length === 4) {
+    parts.push(`Changed region after last action (0..1000): [x=${changedRect[0]}, y=${changedRect[1]}, w=${changedRect[2]}, h=${changedRect[3]}]`);
   }
   if (history.length) {
     const recent = history.slice(-6).map(h => `s${h.step}:${h.op}${h.el !== undefined ? `(${h.el})` : ""}=${h.ok ? "ok" : `err:${h.error}`}`);
     parts.push(`Recent: ${recent.join("; ")}`);
   }
+  const axClean = redactSecrets(String(axSummary ?? "")).slice(0, 1800).trim();
+  if (axClean) parts.push(`Visible UI controls (0..1000 centers):\n${axClean}`);
   const clipped = redactSecrets(String(stateText ?? "")).slice(0, 5500);
   if (clipped) parts.push(`State:\n${clipped}`);
   return parts.join("\n");

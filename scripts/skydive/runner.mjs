@@ -87,6 +87,8 @@ export async function runSkydive({
   sttProvider = "elevenlabs",
   frontmostApp = null,
   screenImage = null,
+  axSummary = "",
+  memoryNotes = [],
   liveContext = [],
   liveMode = false,
   requestFreshFrame = null,
@@ -110,8 +112,10 @@ export async function runSkydive({
   let knownTabs = [];
   let currentFrontmostApp = frontmostApp;
   let currentScreenImage = screenImage;
+  let currentAxSummary = axSummary;
   let prevFrameHash = screenImage?.frameHash ?? null;
   let screenUnchanged = false;
+  let changedRect = null;
   const trace = [];
   const history = [];
   const allSteerNotes = [];
@@ -185,16 +189,20 @@ export async function runSkydive({
       const pStart = performance.now();
       let stateText = "";
       screenUnchanged = false;
+      changedRect = null;
       if (step > 1 && liveMode && typeof requestFreshFrame === "function") {
         const fresh = await requestFreshFrame(180).catch(() => null);
         if (fresh?.screenImage?.base64) {
           const nextHash = fresh.screenImage.frameHash ?? null;
-          if (prevFrameHash && nextHash && prevFrameHash === nextHash) {
+          if (fresh.screenImage.changed === false || (prevFrameHash && nextHash && prevFrameHash === nextHash)) {
             screenUnchanged = true;
+          } else if (Array.isArray(fresh.screenImage.changedRect) && fresh.screenImage.changedRect.length === 4) {
+            changedRect = fresh.screenImage.changedRect;
           }
           prevFrameHash = nextHash;
           currentScreenImage = fresh.screenImage;
         }
+        if (typeof fresh?.axSummary === "string") currentAxSummary = fresh.axSummary;
         if (fresh?.frontmostApp) currentFrontmostApp = fresh.frontmostApp;
         binding = null;
       }
@@ -291,9 +299,12 @@ export async function runSkydive({
         history,
         steerNotes: allSteerNotes,
         liveContext,
+        memoryNotes,
+        axSummary: currentAxSummary,
         step,
         hasImage: Boolean(image),
         screenUnchanged,
+        changedRect,
       });
 
       const imageDims = getImageDimensions(image);

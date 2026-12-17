@@ -4,6 +4,7 @@ import net from "node:net";
 import readline from "node:readline";
 import { createCuaClient } from "./cua-client.mjs";
 import { createTieredEngine, defaultPrimaryEngine } from "./engines.mjs";
+import { addMemory, clearMemory, loadMemory, parseMemoryCommand } from "./memory.mjs";
 import { runSkydive } from "./runner.mjs";
 import { extractEarlyTarget } from "./schema.mjs";
 import { createSteerController } from "./voice.mjs";
@@ -81,6 +82,15 @@ export async function startSkydiveDaemon({
       }
       speculative = null;
     }
+    const memCmd = parseMemoryCommand(req.goal);
+    if (memCmd) {
+      if (memCmd.op === "clear") {
+        clearMemory();
+        return { event: "result", result: { ok: true, status: "done", summary: "Cleared saved preferences", steps: 0, actionsExecuted: 0, totalMs: 1, firstActionMs: 1, costUsd: 0 } };
+      }
+      addMemory(memCmd.note);
+      return { event: "result", result: { ok: true, status: "done", summary: `Remembered: ${memCmd.note}`, steps: 0, actionsExecuted: 0, totalMs: 1, firstActionMs: 1, costUsd: 0 } };
+    }
     const screenImage = req.screenImage?.base64 ? req.screenImage : null;
     if (liveMode && !sessionInitialTabIds && typeof cua.listTabs === "function") {
       const initTabs = await cua.listTabs({ emit: false }).catch(() => []);
@@ -103,6 +113,8 @@ export async function startSkydiveDaemon({
         sttProvider: req.sttProvider ?? "elevenlabs",
         frontmostApp: req.frontmostApp ?? null,
         screenImage,
+        axSummary: typeof req.axSummary === "string" ? req.axSummary : "",
+        memoryNotes: loadMemory(),
         liveContext: liveMode ? liveContext : [],
         liveMode,
         requestFreshFrame: liveMode ? requestFreshFrame : null,
@@ -148,7 +160,11 @@ export async function startSkydiveDaemon({
       let req;
       try { req = JSON.parse(line); } catch { return writeLine({ ok: false, error: "invalid JSON" }); }
       if (req.op === "frame") {
-        pendingFrame?.({ frontmostApp: req.frontmostApp ?? null, screenImage: req.screenImage ?? null });
+        pendingFrame?.({
+          frontmostApp: req.frontmostApp ?? null,
+          screenImage: req.screenImage ?? null,
+          axSummary: typeof req.axSummary === "string" ? req.axSummary : "",
+        });
         return;
       }
       if (req.op === "status") {
