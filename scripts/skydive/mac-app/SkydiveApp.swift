@@ -645,6 +645,7 @@ final class SkydiveStageHud {
 
 struct LiveClauseTracker {
     private(set) var dispatchedWords: [String] = []
+    private var pendingFragment: String = ""
 
     private func normalize(_ word: String) -> String {
         word.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
@@ -691,13 +692,42 @@ struct LiveClauseTracker {
     mutating func consumeCommit(_ committed: String) -> String? {
         let tail = stripDispatchedPrefix(from: committed)
         dispatchedWords.removeAll()
-        let words = tail.split(whereSeparator: { $0.isWhitespace })
-        guard words.count >= 1 && tail.count >= 3 else { return nil }
-        return tail
+        let merged: String
+        if !pendingFragment.isEmpty {
+            let cleanPrev = pendingFragment.trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
+            merged = tail.isEmpty ? cleanPrev : "\(cleanPrev) \(tail)"
+        } else {
+            merged = tail
+        }
+        let words = merged.split(whereSeparator: { $0.isWhitespace })
+        guard words.count >= 1 && merged.count >= 3 else { return nil }
+        if LiveClauseTracker.isIncompleteFragment(merged) {
+            pendingFragment = merged
+            return nil
+        }
+        pendingFragment = ""
+        return merged
     }
 
     mutating func reset() {
         dispatchedWords.removeAll()
+        pendingFragment = ""
+    }
+
+    static func isIncompleteFragment(_ clause: String) -> Bool {
+        let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
+            let words = trimmed.split(whereSeparator: { $0.isWhitespace })
+            if words.count <= 4 { return true }
+        }
+        let low = trimmed.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let tokens = low.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty, tokens.count <= 4, let last = tokens.last else { return false }
+        let dangling: Set<String> = [
+            "the", "a", "an", "to", "for", "of", "about", "with", "from", "on", "in", "at",
+            "and", "or", "like", "find", "um", "uh"
+        ]
+        return dangling.contains(last)
     }
 
     static func isCancelClause(_ clause: String) -> Bool {
@@ -1469,7 +1499,7 @@ enum ScreenTools {
             || low.contains(" and ") || low.contains(" then ") {
             return nil
         }
-        let pattern = #"\b(?:go to|switch to|open|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?((?:brave|wave)(?:\s+browser|\s+tab)?|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
+        let pattern = #"\b(?:go to|switch to|open|pull up|move(?: the screen| screen)? to|show|bring up|focus)\s+(?:my\s+|the\s+)?((?:brave|wave)(?:\s+browser|\s+tab)?|browser|safari|google\s+chrome|chrome|arc|slack|whatsapp|messages|imessage|mail|notes?|finder|calendar|apple\s+music|music|spotify|terminal|cursor|vs\s*code|vscode|xcode|calculator|system\s+settings|settings|zoom|figma|notion|discord|t3(?:\s+code)?|claude|chatgpt)\b"#
         if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
             let ns = low as NSString
             let matches = regex.matches(in: low, range: NSRange(location: 0, length: ns.length))
@@ -1770,7 +1800,7 @@ enum ScreenTools {
             move.post(tap: .cghidEventTap)
         }
         usleep(12_000)
-        let totalPx = Int32(max(180, min(1400, amount * 30)))
+        let totalPx = Int32(max(420, min(1900, amount * 48)))
         let low = direction.lowercased()
         let targetY: Int32 = low == "down" ? -totalPx : (low == "up" ? totalPx : 0)
         let targetX: Int32 = low == "right" ? -totalPx : (low == "left" ? totalPx : 0)
@@ -2398,7 +2428,7 @@ final class ContinuousElevenLabsStreamer {
         sessionReady = false
         let urlStr = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
             + "?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
-            + "&vad_silence_threshold_secs=0.42&min_speech_duration_ms=100&language_code=en"
+            + "&vad_silence_threshold_secs=0.58&min_speech_duration_ms=100&language_code=en"
         guard let url = URL(string: urlStr) else {
             onError?("Invalid ElevenLabs URL")
             return
@@ -3366,7 +3396,11 @@ if CommandLine.arguments.contains("--self-test") {
     let xTabHit = ScreenTools.matchBraveTab(query: "X", in: sampleTabs)?.index == 4
     let siteQueryX = ScreenTools.extractSiteTabQuery("And can you open X?") == "x"
     let waveAlias = ScreenTools.extractAppSwitchTarget("Go to my Wave browser, please.") == "wave browser"
-    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias
+    let pullUpBrowser = ScreenTools.extractAppSwitchTarget("Pull up my browser.") == "browser"
+    var fragTracker = LiveClauseTracker()
+    let fragHeld = fragTracker.consumeCommit("Find the...") == nil
+    let fragMerged = fragTracker.consumeCommit("first post about Anthropic.") == "Find the first post about Anthropic."
+    let v8Ok = axHit && numPick && diffOk && chatterOk && xTabHit && siteQueryX && waveAlias && pullUpBrowser && fragHeld && fragMerged
     let v7Ok = (ocrClick?.verb == "click" && ocrClick?.label == "Settings")
         && (ocrCircle?.verb == "circle" && ocrCircle?.label == "New mix")
         && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk && v8Ok

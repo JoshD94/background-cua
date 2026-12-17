@@ -26,6 +26,7 @@ export async function startSkydiveDaemon({
   let runs = 0;
   let runsOnCurrentBrain = 0;
   let activeSteer = null;
+  let activeRunDone = null;
   let speculative = null;
   let liveContext = [];
   let sessionInitialTabIds = null;
@@ -66,12 +67,22 @@ export async function startSkydiveDaemon({
     }
   }
 
-  async function handleRun(req, writeLine, { liveMode = false, requestFreshFrame = null } = {}) {
+  async function handleRun(req, writeLine, { liveMode = false, requestFreshFrame = null, onSteer = null } = {}) {
     lastUsedAt = Date.now();
+    if (activeSteer) {
+      activeSteer.abort("superseded by new turn");
+      if (activeRunDone) {
+        await Promise.race([activeRunDone, new Promise(r => setTimeout(r, 250))]);
+      }
+    }
     runs++;
     runsOnCurrentBrain++;
     const steer = createSteerController();
+    let releaseDone = null;
+    const myDone = new Promise(r => { releaseDone = r; });
     activeSteer = steer;
+    activeRunDone = myDone;
+    onSteer?.(steer);
     let preTarget = null;
     let preState = null;
     if (speculative && Date.now() - speculative.at < 25_000) {
@@ -84,6 +95,8 @@ export async function startSkydiveDaemon({
     }
     const memCmd = parseMemoryCommand(req.goal);
     if (memCmd) {
+      if (activeSteer === steer) { activeSteer = null; activeRunDone = null; }
+      releaseDone?.();
       if (memCmd.op === "clear") {
         clearMemory();
         return { event: "result", result: { ok: true, status: "done", summary: "Cleared saved preferences", steps: 0, actionsExecuted: 0, totalMs: 1, firstActionMs: 1, costUsd: 0 } };
@@ -92,9 +105,13 @@ export async function startSkydiveDaemon({
       return { event: "result", result: { ok: true, status: "done", summary: `Remembered: ${memCmd.note}`, steps: 0, actionsExecuted: 0, totalMs: 1, firstActionMs: 1, costUsd: 0 } };
     }
     const screenImage = req.screenImage?.base64 ? req.screenImage : null;
-    if (liveMode && !sessionInitialTabIds && typeof cua.listTabs === "function") {
-      const initTabs = await cua.listTabs({ emit: false }).catch(() => []);
-      if (initTabs.length) sessionInitialTabIds = new Set(initTabs.map(t => t.id));
+    if (liveMode && !sessionInitialTabIds) {
+      if (Array.isArray(req.braveTabs) && req.braveTabs.length) {
+        sessionInitialTabIds = new Set(req.braveTabs.map(t => t.id));
+      } else if (typeof cua.listTabs === "function") {
+        const initTabs = await cua.listTabs({ emit: false }).catch(() => []);
+        if (initTabs.length) sessionInitialTabIds = new Set(initTabs.map(t => t.id));
+      }
     }
     try {
       const result = await runSkydive({
@@ -120,20 +137,24 @@ export async function startSkydiveDaemon({
         liveMode,
         requestFreshFrame: liveMode ? requestFreshFrame : null,
         sessionInitialTabIds: liveMode ? sessionInitialTabIds : null,
-        maxSteps: req.maxSteps ?? (liveMode ? 6 : 10),
-        maxMs: req.maxMs ?? (liveMode ? 28_000 : 35_000),
+        maxSteps: req.maxSteps ?? (liveMode ? 12 : 10),
+        maxMs: req.maxMs ?? (liveMode ? 35_000 : 35_000),
         finalizeOnExit: liveMode ? Boolean(req.url || req.app || preTarget) : true,
         steerController: steer,
         onStep: step => writeLine({ event: "step", step }),
         onOverlay: action => writeLine({ event: "overlay", action }),
       });
-      if (liveMode && req.goal) {
+      if (liveMode && req.goal && result.status !== "aborted") {
         liveContext.push({ user: String(req.goal).slice(0, 120), summary: String(result.summary || result.status).slice(0, 120) });
         if (liveContext.length > 6) liveContext = liveContext.slice(-6);
       }
       return { event: "result", result };
     } finally {
-      activeSteer = null;
+      if (activeSteer === steer) {
+        activeSteer = null;
+        activeRunDone = null;
+      }
+      releaseDone?.();
       lastUsedAt = Date.now();
       if (currentPrimary !== "gemini-live" && runsOnCurrentBrain >= 4) {
         setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
@@ -148,6 +169,11 @@ export async function startSkydiveDaemon({
   const server = net.createServer(conn => {
     const writeLine = obj => { try { conn.write(`${JSON.stringify(obj)}\n`); } catch {} };
     let pendingFrame = null;
+    let connSteer = null;
+    conn.on("close", () => {
+      if (pendingFrame) { const fn = pendingFrame; pendingFrame = null; fn(null); }
+      if (connSteer && !connSteer.aborted) connSteer.abort("client disconnected");
+    });
     const requestFreshFrame = (delayMs = 260) => new Promise(resolve => {
       const timer = setTimeout(() => {
         if (pendingFrame) { pendingFrame = null; resolve(null); }
@@ -212,13 +238,29 @@ export async function startSkydiveDaemon({
         return writeLine({ ok: true, ended: true });
       }
       if (req.op === "live_turn") {
-        try { writeLine(await handleRun(req, writeLine, { liveMode: true, requestFreshFrame: req.supportsFrames ? requestFreshFrame : null })); }
-        catch (error) { writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } }); }
+        try {
+          writeLine(await handleRun(req, writeLine, {
+            liveMode: true,
+            requestFreshFrame: req.supportsFrames ? requestFreshFrame : null,
+            onSteer: s => { connSteer = s; },
+          }));
+        } catch (error) {
+          process.stderr.write(`skydive live_turn error: ${String(error?.message ?? error)}\n`);
+          writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } });
+        } finally {
+          connSteer = null;
+        }
         return;
       }
       if (req.op === "run") {
-        try { writeLine(await handleRun(req, writeLine, { liveMode: false })); }
-        catch (error) { writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } }); }
+        try {
+          writeLine(await handleRun(req, writeLine, { liveMode: false, onSteer: s => { connSteer = s; } }));
+        } catch (error) {
+          process.stderr.write(`skydive run error: ${String(error?.message ?? error)}\n`);
+          writeLine({ event: "result", result: { ok: false, status: "error", summary: String(error?.message ?? error) } });
+        } finally {
+          connSteer = null;
+        }
         return;
       }
       writeLine({ ok: false, error: `unknown op ${req.op}` });

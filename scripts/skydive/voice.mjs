@@ -207,6 +207,7 @@ export function speakStatus(text) {
 }
 
 export function createSteerController({ doubleEscWindowMs = 450, now = Date.now } = {}) {
+  const ac = new AbortController();
   let aborted = false;
   let abortReason = null;
   let lastEscAt = 0;
@@ -217,6 +218,7 @@ export function createSteerController({ doubleEscWindowMs = 450, now = Date.now 
     if (aborted) return;
     aborted = true;
     abortReason = reason;
+    try { ac.abort(reason); } catch {}
     for (const fn of listeners) { try { fn({ type: "abort", reason }); } catch {} }
   }
 
@@ -252,6 +254,7 @@ export function createSteerController({ doubleEscWindowMs = 450, now = Date.now 
   return {
     get aborted() { return aborted; },
     get abortReason() { return abortReason; },
+    get signal() { return ac.signal; },
     abort,
     steer,
     feedKey,
