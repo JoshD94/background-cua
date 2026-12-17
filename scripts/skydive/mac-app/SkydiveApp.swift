@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import Foundation
+import Vision
 
 final class NonActivatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -246,6 +247,7 @@ final class SkydiveOverlayController {
         win.backgroundColor = .clear
         win.hasShadow = false
         win.ignoresMouseEvents = true
+        win.sharingType = .none
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let view = SkydiveCanvasView(frame: NSRect(origin: .zero, size: screenFrame.size))
         view.autoresizingMask = [.width, .height]
@@ -544,6 +546,7 @@ final class SkydiveStageHud {
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = true
         newPanel.ignoresMouseEvents = true
+        newPanel.sharingType = .none
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         newPanel.appearance = NSAppearance(named: .darkAqua)
 
@@ -659,7 +662,233 @@ struct LiveClauseTracker {
     }
 }
 
+struct LocalOcrIntent {
+    let verb: String
+    let label: String
+}
+
+enum LocalOcrMatcher {
+    private static let destructiveWords: Set<String> = [
+        "send", "pay", "purchase", "buy", "checkout", "submit", "delete", "erase", "remove", "publish", "transfer", "wire"
+    ]
+    private static let roleSuffixes: Set<String> = ["button", "tab", "link", "field", "icon", "menu", "item"]
+
+    static func parse(_ clause: String) -> LocalOcrIntent? {
+        var text = clause.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        guard text.count >= 5, text.count <= 90, !text.contains("\n") else { return nil }
+        if let prefix = text.range(of: #"(?i)^(?:please\s+|can you\s+|could you\s+|would you\s+|just\s+|now\s+)+"#, options: .regularExpression) {
+            text.removeSubrange(prefix)
+        }
+        text = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let low = text.lowercased()
+        if low.range(of: #"\b(?:and|or|then|not|never|unless|if|except|instead|but|without)\b"#, options: .regularExpression) != nil {
+            return nil
+        }
+        let patterns: [(String, String)] = [
+            (#"(?i)^double[- ]?click(?:\s+on)?\s+(?:the\s+)?(.+)$"#, "double_click"),
+            (#"(?i)^right[- ]?click(?:\s+on)?\s+(?:the\s+)?(.+)$"#, "right_click"),
+            (#"(?i)^click(?:\s+on)?\s+(?:the\s+)?(.+)$"#, "click"),
+            (#"(?i)^(?:circle|highlight|box|point to|where is|show me)\s+(?:the\s+)?(.+)$"#, "circle")
+        ]
+        for (pat, verb) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
+               m.numberOfRanges >= 2 {
+                var target = (text as NSString).substring(with: m.range(at: 1))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                var parts = target.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if parts.count >= 2, let last = parts.last, roleSuffixes.contains(last.lowercased()) {
+                    parts.removeLast()
+                    target = parts.joined(separator: " ")
+                }
+                guard !target.isEmpty, parts.count <= 5 else { return nil }
+                if verb != "circle" {
+                    let tWords = Set(target.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+                    if !tWords.isDisjoint(with: destructiveWords) { return nil }
+                }
+                return LocalOcrIntent(verb: verb, label: target)
+            }
+        }
+        return nil
+    }
+
+    static func findOnScreen(label: String, in cgImg: CGImage) -> CGRect? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let obs = request.results, !obs.isEmpty else { return nil }
+        let needle = label.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        var exactMatches: [CGRect] = []
+        var containsMatches: [CGRect] = []
+        for item in obs {
+            guard let cand = item.topCandidates(1).first else { continue }
+            let text = cand.string.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            if text == needle {
+                exactMatches.append(item.boundingBox)
+            } else if text.contains(needle) && needle.count >= 3 {
+                containsMatches.append(item.boundingBox)
+            }
+        }
+        let chosen: CGRect
+        if exactMatches.count == 1 {
+            chosen = exactMatches[0]
+        } else if exactMatches.isEmpty && containsMatches.count == 1 {
+            chosen = containsMatches[0]
+        } else {
+            return nil
+        }
+        let nx = chosen.origin.x * 1000.0
+        let ny = (1.0 - chosen.origin.y - chosen.size.height) * 1000.0
+        let nw = chosen.size.width * 1000.0
+        let nh = chosen.size.height * 1000.0
+        return CGRect(x: nx, y: ny, width: nw, height: nh)
+    }
+}
+
+final class CommandBarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class CommandBarController: NSObject, NSTextFieldDelegate {
+    private var panel: CommandBarPanel?
+    private var field: NSTextField?
+    private var onSubmit: ((String) -> Void)?
+
+    func toggle(onSubmit: @escaping (String) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onSubmit = onSubmit
+            if let existing = self.panel, existing.isVisible {
+                self.dismiss()
+                return
+            }
+            self.ensurePanel()
+            self.field?.stringValue = ""
+            if let screen = NSScreen.main ?? NSScreen.screens.first, let panel = self.panel {
+                let f = screen.visibleFrame
+                let w: CGFloat = 460
+                let h: CGFloat = 44
+                panel.setFrame(NSRect(x: round(f.midX - w / 2), y: round(f.maxY - 122), width: w, height: h), display: true)
+            }
+            self.panel?.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            if let field = self.field {
+                self.panel?.makeFirstResponder(field)
+            }
+        }
+    }
+
+    func dismiss() {
+        DispatchQueue.main.async { [weak self] in
+            self?.panel?.orderOut(nil)
+        }
+    }
+
+    private func ensurePanel() {
+        if panel != nil { return }
+        let win = CommandBarPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 44),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.level = .floating
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = true
+        win.sharingType = .none
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 460, height: 44))
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.appearance = NSAppearance(named: .darkAqua)
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 14
+        bg.layer?.masksToBounds = true
+        bg.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.13, alpha: 0.86).cgColor
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        bg.layer?.borderWidth = 1.0
+        let input = NSTextField(frame: NSRect(x: 16, y: 10, width: 428, height: 24))
+        input.isBordered = false
+        input.drawsBackground = false
+        input.focusRingType = .none
+        input.font = NSFont.systemFont(ofSize: 14, weight: .regular)
+        input.textColor = .white
+        input.placeholderString = "Tell Skydive what to do… (Enter to run, Esc to close)"
+        input.delegate = self
+        bg.addSubview(input)
+        win.contentView = bg
+        self.panel = win
+        self.field = input
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            let text = (field?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            dismiss()
+            if !text.isEmpty { onSubmit?(text) }
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            dismiss()
+            return true
+        }
+        return false
+    }
+}
+
+struct MouseTakeoverTracker {
+    private var lastPoint: CGPoint?
+    private var accumDistance: CGFloat = 0
+    private var lastAt: TimeInterval = 0
+    private var ignoreUntil: TimeInterval = 0
+
+    mutating func noteSyntheticInput(now: TimeInterval) {
+        ignoreUntil = max(ignoreUntil, now + 0.25)
+        accumDistance = 0
+        lastPoint = nil
+    }
+
+    mutating func reset() {
+        lastPoint = nil
+        accumDistance = 0
+    }
+
+    mutating func recordMouseMove(at point: CGPoint, now: TimeInterval) -> Bool {
+        if now < ignoreUntil {
+            lastPoint = point
+            accumDistance = 0
+            return false
+        }
+        if now - lastAt > 0.35 {
+            accumDistance = 0
+        }
+        lastAt = now
+        if let prev = lastPoint {
+            let dx = point.x - prev.x
+            let dy = point.y - prev.y
+            accumDistance += hypot(dx, dy)
+        }
+        lastPoint = point
+        return accumDistance >= 48.0
+    }
+}
+
 enum ScreenTools {
+    static let syntheticEventTag: Int64 = 0x534B5944
+    static var onSyntheticInput: (() -> Void)?
+    static let privacyBlockedApps: Set<String> = [
+        "1password", "bitwarden", "keychain access", "passwords", "keepassxc"
+    ]
+
+    static func isPrivacyBlockedApp(_ appName: String?) -> Bool {
+        let low = (appName ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return privacyBlockedApps.contains(where: { low.contains($0) })
+    }
     static let appAliases: [String: String] = [
         "brave": "Brave Browser",
         "brave browser": "Brave Browser",
@@ -972,21 +1201,25 @@ enum ScreenTools {
         let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
         let mouseBtn: CGMouseButton = isRight ? .right : .left
+        onSyntheticInput?()
         let src = CGEventSource(stateID: .privateState)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.flags = []
+            move.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             move.post(tap: .cghidEventTap)
         }
         usleep(14_000)
         for clickIdx in 1...max(1, min(3, count)) {
             if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: mouseBtn) {
                 down.flags = []
+                down.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
                 down.post(tap: .cghidEventTap)
             }
             usleep(16_000)
             if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: mouseBtn) {
                 up.flags = []
+                up.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
                 up.post(tap: .cghidEventTap)
             }
@@ -997,9 +1230,11 @@ enum ScreenTools {
     static func dragScreen(x: CGFloat, y: CGFloat, x2: CGFloat, y2: CGFloat) {
         let p1 = screenPoint(normX: x, normY: y)
         let p2 = screenPoint(normX: x2, normY: y2)
+        onSyntheticInput?()
         let src = CGEventSource(stateID: .privateState)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left) {
             move.flags = []
+            move.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             move.post(tap: .cghidEventTap)
         }
         usleep(15_000)
@@ -1025,9 +1260,11 @@ enum ScreenTools {
 
     static func scrollScreenAt(direction: String, amount: Int = 16, normX: CGFloat? = nil, normY: CGFloat? = nil) {
         let pt = screenPoint(normX: normX ?? 500, normY: normY ?? 500)
+        onSyntheticInput?()
         let src = CGEventSource(stateID: .privateState)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.flags = []
+            move.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             move.post(tap: .cghidEventTap)
         }
         usleep(10_000)
@@ -1210,6 +1447,42 @@ enum ScreenTools {
             postKeyCombo(15, flags: [.maskCommand])
             return "Refreshed"
         }
+        if low == "undo" || low == "undo that" {
+            postKeyCombo(6, flags: [.maskCommand])
+            return "Undid last action"
+        }
+        if low == "redo" || low == "redo that" {
+            postKeyCombo(6, flags: [.maskCommand, .maskShift])
+            return "Redid action"
+        }
+        if low == "copy" || low == "copy that" {
+            postKeyCombo(8, flags: [.maskCommand])
+            return "Copied"
+        }
+        if low == "paste" || low == "paste it" || low == "paste that" {
+            postKeyCombo(9, flags: [.maskCommand])
+            return "Pasted"
+        }
+        if low == "select all" {
+            postKeyCombo(0, flags: [.maskCommand])
+            return "Selected all"
+        }
+        if low == "save" || low == "save this" || low == "save file" {
+            postKeyCombo(1, flags: [.maskCommand])
+            return "Saved"
+        }
+        if low == "tile left" || low == "snap left" || low == "move window left" {
+            tileFrontWindow(side: "left")
+            return "Tiled left"
+        }
+        if low == "tile right" || low == "snap right" || low == "move window right" {
+            tileFrontWindow(side: "right")
+            return "Tiled right"
+        }
+        if low == "maximize" || low == "maximize window" {
+            tileFrontWindow(side: "max")
+            return "Maximized window"
+        }
         if low == "play music" || low == "play some music" || low == "resume music" {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -1227,7 +1500,38 @@ enum ScreenTools {
         return nil
     }
 
-    private static func captureMainDisplayImage() -> CGImage? {
+    static func tileFrontWindow(side: String) {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let win = winRef, CFGetTypeID(win) == AXUIElementGetTypeID() else { return }
+        let axWin = unsafeBitCast(win, to: AXUIElement.self)
+        let vis = screen.visibleFrame
+        let full = screen.frame
+        let topY = full.height - vis.maxY
+        var targetPos: CGPoint
+        var targetSize: CGSize
+        if side == "left" {
+            targetPos = CGPoint(x: vis.minX, y: topY)
+            targetSize = CGSize(width: floor(vis.width / 2), height: vis.height)
+        } else if side == "right" {
+            targetPos = CGPoint(x: vis.minX + floor(vis.width / 2), y: topY)
+            targetSize = CGSize(width: ceil(vis.width / 2), height: vis.height)
+        } else {
+            targetPos = CGPoint(x: vis.minX, y: topY)
+            targetSize = CGSize(width: vis.width, height: vis.height)
+        }
+        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
+            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+        }
+        if let szVal = AXValueCreate(.cgSize, &targetSize) {
+            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, szVal)
+        }
+    }
+
+    static func captureMainDisplayImage() -> CGImage? {
         typealias Fn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CGImage>?
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGDisplayCreateImage") else {
             return nil
@@ -1236,8 +1540,25 @@ enum ScreenTools {
         return fn(CGMainDisplayID())?.takeRetainedValue()
     }
 
+    private static func computeFrameHash(rep: NSBitmapImageRep) -> String {
+        guard let data = rep.bitmapData else { return "" }
+        let total = rep.bytesPerRow * rep.pixelsHigh
+        guard total > 0 else { return "" }
+        let step = max(1, total / 1024)
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        var idx = 0
+        while idx < total {
+            hash ^= UInt64(data[idx] & 0xF0)
+            hash &*= 1_099_511_628_211
+            idx += step
+        }
+        return String(hash, radix: 16)
+    }
+
     static func captureScreenJpegBase64(maxEdge: CGFloat = 1024) -> [String: Any]? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
+        let frontName = NSWorkspace.shared.frontmostApplication?.localizedName
+        if isPrivacyBlockedApp(frontName) { return nil }
         let cgImg: CGImage
         let image: NSImage
         if let fastImg = captureMainDisplayImage() {
@@ -1294,7 +1615,8 @@ enum ScreenTools {
             "base64": jpeg.base64EncodedString(),
             "mimeType": "image/jpeg",
             "width": dstW,
-            "height": dstH
+            "height": dstH,
+            "frameHash": computeFrameHash(rep: rep)
         ]
     }
 
@@ -1736,10 +2058,15 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenu: NSMenu?
     private let stage = SkydiveStageHud()
     private let overlay = SkydiveOverlayController()
+    private let commandBar = CommandBarController()
     private let frameBuffer = ScreenFrameBuffer()
     private let daemon = DaemonClient()
     private var streamer: ContinuousElevenLabsStreamer?
     private var clauseTracker = LiveClauseTracker()
+    private var mouseTracker = MouseTakeoverTracker()
+    private var geminiMenuItem: NSMenuItem?
+    private var haikuMenuItem: NSMenuItem?
+    private var activeEnginePrimary = "gemini-live"
     private var isLive = false
     private var isActing = false
     private var activeTurnId = 0
@@ -1782,6 +2109,15 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             stage.showCaption("Missing ElevenLabs API key", showOrb: false, autoHideAfter: 4)
         }
         setupHotkeys()
+        ScreenTools.onSyntheticInput = { [weak self] in
+            self?.mouseTracker.noteSyntheticInput(now: ProcessInfo.processInfo.systemUptime)
+        }
+        daemon.send(["op": "status"]) { [weak self] res in
+            if let prim = res?["primary"] as? String {
+                self?.activeEnginePrimary = prim
+                self?.syncEngineMenuState()
+            }
+        }
         checkAndRequestPermissions(prompt: true)
     }
 
@@ -1843,14 +2179,28 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         menu.addItem(withTitle: "Tap Right Option (⌥) or Click SD to Toggle", action: nil, keyEquivalent: "")
-        menu.addItem(withTitle: "Double-tap Esc to Stop & Clear", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Option + Space to Type · Move Mouse or Esc×2 to Stop", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         let toggle = NSMenuItem(title: "Toggle Live Skydive", action: #selector(toggleLive), keyEquivalent: "")
         toggle.target = self
         menu.addItem(toggle)
+        let typeCmd = NSMenuItem(title: "Type Command (⌥Space)", action: #selector(openCommandBar), keyEquivalent: "")
+        typeCmd.target = self
+        menu.addItem(typeCmd)
         let clear = NSMenuItem(title: "Clear Drawings", action: #selector(clearDrawings), keyEquivalent: "")
         clear.target = self
         menu.addItem(clear)
+        menu.addItem(.separator())
+        let engGemini = NSMenuItem(title: "Engine: Gemini 4 Live (Fastest · API)", action: #selector(useGeminiLiveEngine), keyEquivalent: "")
+        engGemini.target = self
+        menu.addItem(engGemini)
+        let engHaiku = NSMenuItem(title: "Engine: Claude Haiku ($0 Sub)", action: #selector(useClaudeHaikuEngine), keyEquivalent: "")
+        engHaiku.target = self
+        menu.addItem(engHaiku)
+        self.geminiMenuItem = engGemini
+        self.haikuMenuItem = engHaiku
+        syncEngineMenuState()
+        menu.addItem(.separator())
         let perms = NSMenuItem(title: "Request Permissions", action: #selector(requestPermsMenu), keyEquivalent: "")
         perms.target = self
         menu.addItem(perms)
@@ -1880,16 +2230,32 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupHotkeys() {
-        NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+        NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown, .mouseMoved]) { [weak self] event in
             self?.handleEvent(event)
         }
-        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .mouseMoved]) { [weak self] event in
             self?.handleEvent(event)
             return event
         }
     }
 
     private func handleEvent(_ event: NSEvent) {
+        if event.type == .mouseMoved {
+            guard isActing else { return }
+            if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == ScreenTools.syntheticEventTag {
+                return
+            }
+            if mouseTracker.recordMouseMove(at: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime) {
+                activeTurnId += 1
+                isActing = false
+                mouseTracker.reset()
+                refreshBadge()
+                daemon.send(["op": "abort", "reason": "user moved mouse"]) { _ in }
+                stage.showAnswer("Paused — you took control", mode: "listening", keepOrb: isLive, fadeCardAfter: 2.0)
+                log("mouse takeover abort")
+            }
+            return
+        }
         if event.type == .flagsChanged && event.keyCode == 61 {
             let optDown = event.modifierFlags.contains(.option)
             if optDown {
@@ -1907,6 +2273,11 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             if rightOptionDownAt > 0 {
                 otherKeyDuringOption = true
             }
+            if event.keyCode == 49 && event.modifierFlags.contains(.option)
+                && !event.modifierFlags.contains(.command) && !event.modifierFlags.contains(.control) {
+                DispatchQueue.main.async { [weak self] in self?.openCommandBar() }
+                return
+            }
             if event.keyCode == 53 {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - lastEscAt <= 0.45 {
@@ -1915,6 +2286,46 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     lastEscAt = now
                 }
+            }
+        }
+    }
+
+    private func syncEngineMenuState() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.geminiMenuItem?.state = self.activeEnginePrimary == "gemini-live" ? .on : .off
+            self.haikuMenuItem?.state = self.activeEnginePrimary == "claude-haiku" ? .on : .off
+        }
+    }
+
+    @objc private func openCommandBar() {
+        commandBar.toggle { [weak self] text in
+            guard let self else { return }
+            self.log("typed command: \(text)")
+            self.dispatchLiveClause(text)
+        }
+    }
+
+    @objc private func useGeminiLiveEngine() {
+        switchEngine("gemini-live", label: "Gemini 4 Live (Fast · API)")
+    }
+
+    @objc private func useClaudeHaikuEngine() {
+        switchEngine("claude-haiku", label: "Claude Haiku ($0 Sub)")
+    }
+
+    private func switchEngine(_ primary: String, label: String) {
+        activeEnginePrimary = primary
+        syncEngineMenuState()
+        stage.showCaption("Switching to \(label)…", mode: "acting", showOrb: isLive)
+        daemon.send(["op": "set_engine", "primary": primary]) { [weak self] res in
+            guard let self else { return }
+            if (res?["ok"] as? Bool) == true {
+                self.log("switched engine to \(primary)")
+                self.stage.showAnswer("Engine: \(label)", mode: "listening", keepOrb: self.isLive, fadeCardAfter: 2.5)
+            } else {
+                let err = res?["error"] as? String ?? "failed"
+                self.stage.showAnswer("Engine switch error: \(err)", mode: "confirm", keepOrb: self.isLive, fadeCardAfter: 3.5)
             }
         }
     }
@@ -2071,7 +2482,30 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         if let localSummary = ScreenTools.tryFastLocalCommand(clause) {
             log("local fast-path: \(localSummary)")
-            stage.showAnswer(localSummary, mode: "acting", keepOrb: true, fadeCardAfter: 2.0)
+            stage.showAnswer(localSummary, mode: "acting", keepOrb: isLive, fadeCardAfter: 2.0)
+            return
+        }
+        if let ocrIntent = LocalOcrMatcher.parse(clause),
+           !ScreenTools.isPrivacyBlockedApp(NSWorkspace.shared.frontmostApplication?.localizedName),
+           let cgImg = ScreenTools.captureMainDisplayImage(),
+           let box = LocalOcrMatcher.findOnScreen(label: ocrIntent.label, in: cgImg) {
+            let cx = box.midX
+            let cy = box.midY
+            log("local OCR fast-path: \(ocrIntent.verb) \"\(ocrIntent.label)\" @ (\(Int(cx)),\(Int(cy)))")
+            if ocrIntent.verb == "circle" {
+                overlay.applyDrawAction([
+                    "shape": "box", "x": Double(cx), "y": Double(cy),
+                    "w": Double(max(44, box.width + 18)), "h": Double(max(26, box.height + 12)),
+                    "label": ocrIntent.label, "color": "coral"
+                ])
+                stage.showAnswer("Highlighted \"\(ocrIntent.label)\"", mode: "listening", keepOrb: isLive, fadeCardAfter: 2.2)
+            } else {
+                overlay.applyDrawAction(["shape": "point", "x": Double(cx), "y": Double(cy), "color": "cyan"])
+                let count = ocrIntent.verb == "double_click" ? 2 : 1
+                let btn = ocrIntent.verb == "right_click" ? "right" : "left"
+                motorQueue.async { ScreenTools.clickScreen(normX: cx, normY: cy, count: count, button: btn) }
+                stage.showAnswer("Clicked \"\(ocrIntent.label)\"", mode: "acting", keepOrb: isLive, fadeCardAfter: 1.8)
+            }
             return
         }
         if isActing {
@@ -2089,8 +2523,9 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
         var showedAnswer = false
 
+        let keepOrb = isLive
         turnQueue.async { [weak self] in
-            guard let self, self.isLive, self.activeTurnId == turnId else { return }
+            guard let self, self.activeTurnId == turnId else { return }
             var payload: [String: Any] = [
                 "op": "live_turn",
                 "goal": clause,
@@ -2103,7 +2538,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             self.daemon.send(
                 payload,
                 onEvent: { [weak self] ev, sendReply in
-                    guard let self, self.isLive, self.activeTurnId == turnId else { return }
+                    guard let self, self.activeTurnId == turnId else { return }
                     let kind = ev["event"] as? String
                     if kind == "need_frame" {
                         let delayMs = ev["delayMs"] as? Int ?? 180
@@ -2151,7 +2586,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             return
                         }
                         self.motorQueue.async { [weak self] in
-                            guard let self, self.isLive, self.activeTurnId == turnId else { return }
+                            guard let self, self.activeTurnId == turnId else { return }
                             if op == "open_url_front", let urlStr = action["url"] as? String {
                                 ScreenTools.openUrlInFront(urlStr)
                                 showedAnswer = true
@@ -2206,7 +2641,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     guard let self, self.activeTurnId == turnId else { return }
                     self.isActing = false
                     self.refreshBadge()
-                    guard self.isLive else { return }
+                    guard self.isLive || !keepOrb else { return }
                     guard let res else {
                         self.stage.showAnswer("Daemon did not answer", mode: "confirm", keepOrb: true, fadeCardAfter: 3.0)
                         return
@@ -2260,7 +2695,20 @@ if CommandLine.arguments.contains("--self-test") {
     let keyOk = ScreenTools.keyCodeForName("up") == 126 && ScreenTools.keyCodeForName("space") == 49
     let braveURL = braveMatch.flatMap { ScreenTools.resolveAppURL($0) }
     let dockFound = ScreenTools.findDockItem(named: "Brave Browser") != nil
-    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil) && (tab1 == 1) && (tabLast == 9) && (tabCloseNoSwitch == nil) && (closeTabs == [3, 2]) && (multiClauseApp == nil) && keyOk
+    let ocrClick = LocalOcrMatcher.parse("Can you click the Settings button?")
+    let ocrCircle = LocalOcrMatcher.parse("Where is New mix?")
+    let ocrBlocked = LocalOcrMatcher.parse("Click Submit order")
+    let ocrMulti = LocalOcrMatcher.parse("Click Notes and write a haiku")
+    var mouseTakeover = MouseTakeoverTracker()
+    mouseTakeover.noteSyntheticInput(now: 1.0)
+    let ignoredSynthetic = !mouseTakeover.recordMouseMove(at: CGPoint(x: 100, y: 100), now: 1.1)
+    let triggeredMove = !mouseTakeover.recordMouseMove(at: CGPoint(x: 100, y: 100), now: 2.0)
+        && mouseTakeover.recordMouseMove(at: CGPoint(x: 160, y: 100), now: 2.05)
+    let privacyOk = ScreenTools.isPrivacyBlockedApp("1Password") && !ScreenTools.isPrivacyBlockedApp("Brave Browser")
+    let v7Ok = (ocrClick?.verb == "click" && ocrClick?.label == "Settings")
+        && (ocrCircle?.verb == "circle" && ocrCircle?.label == "New mix")
+        && (ocrBlocked == nil) && (ocrMulti == nil) && ignoredSynthetic && triggeredMove && privacyOk
+    let appRouteOk = (braveMatch == "brave tab") && (braveHi == "brave browser") && (braveMove == "brave") && (braveNeg == nil) && (braveURL != nil) && (tab1 == 1) && (tabLast == 9) && (tabCloseNoSwitch == nil) && (closeTabs == [3, 2]) && (multiClauseApp == nil) && keyOk && v7Ok
     guard hasKey, targetFmt != nil, trackerOk, appRouteOk else {
         fputs("self-test failed (hasKey=\(hasKey), trackerOk=\(trackerOk), appRouteOk=\(appRouteOk), closeTabs=\(closeTabs), multiClauseApp=\(String(describing: multiClauseApp)))\n", stderr)
         exit(1)

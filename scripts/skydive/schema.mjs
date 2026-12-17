@@ -258,6 +258,28 @@ export function parseElementsFromState(stateText) {
   return elements;
 }
 
+const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  /\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp|https?):\/\/[^:\s/@]+:[^@\s/]+@/gi,
+  /\bsk-(?:ant-|proj-|live-|test-|or-v1-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+  /\b(?:whsec|gh[pousr]|github_pat|glpat|hf|npm|pypi|gsk|xai)[_-][A-Za-z0-9_-]{16,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{25,}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{12,}\b/g,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9_.+/=-]{16,}\b/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+];
+
+export function redactSecrets(input) {
+  let out = String(input ?? "");
+  if (!out) return out;
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, "[REDACTED]");
+  }
+  return out;
+}
+
 export function formatObservationPrompt({
   goal,
   targetLabel,
@@ -267,19 +289,23 @@ export function formatObservationPrompt({
   liveContext = [],
   step = 1,
   hasImage = false,
+  screenUnchanged = false,
 }) {
-  const parts = [`Goal: ${goal}`];
+  const parts = [`Goal: ${redactSecrets(goal)}`];
   if (liveContext.length) {
-    const recentTurns = liveContext.slice(-4).map(t => `U:${t.user} -> ${t.summary}`).join(" | ");
+    const recentTurns = liveContext.slice(-4).map(t => `U:${redactSecrets(t.user)} -> ${redactSecrets(t.summary)}`).join(" | ");
     parts.push(`Session: ${recentTurns}`);
   }
-  if (steerNotes.length) parts.push(`Live steering: ${steerNotes.join(" | ")}`);
-  parts.push(`Step ${step} · Target: ${targetLabel}${hasImage ? " (live screen attached)" : ""}`);
+  if (steerNotes.length) parts.push(`Live steering: ${redactSecrets(steerNotes.join(" | "))}`);
+  parts.push(`Step ${step} · Target: ${redactSecrets(targetLabel)}${hasImage ? " (live screen attached)" : ""}`);
+  if (screenUnchanged) {
+    parts.push("NOTE: Screen pixels did NOT change after the previous action — try a different target, larger scroll, or alternative approach.");
+  }
   if (history.length) {
     const recent = history.slice(-6).map(h => `s${h.step}:${h.op}${h.el !== undefined ? `(${h.el})` : ""}=${h.ok ? "ok" : `err:${h.error}`}`);
     parts.push(`Recent: ${recent.join("; ")}`);
   }
-  const clipped = String(stateText ?? "").slice(0, 5500);
+  const clipped = redactSecrets(String(stateText ?? "")).slice(0, 5500);
   if (clipped) parts.push(`State:\n${clipped}`);
   return parts.join("\n");
 }

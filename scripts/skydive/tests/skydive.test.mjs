@@ -9,6 +9,7 @@ import {
   isDestructiveAction,
   normalizeOverlayAction,
   parseElementsFromState,
+  redactSecrets,
 } from "../schema.mjs";
 import { createSteerController } from "../voice.mjs";
 
@@ -527,4 +528,47 @@ test("liveMode with screenImage skips slow useTab DOM attach and reports newly o
   assert.equal(useTabCalled, false);
   assert.match(seenPrompt, /Newly opened tabs this session: \[#2\]/);
   assert.deepEqual(overlays[0], { op: "close_tabs", indices: [2] });
+});
+
+test("redactSecrets scrubs API keys, JWTs, and credentialed URLs while keeping UI text", () => {
+  const raw = 'Button "Save" key=sk-ant-api03-abcdefghijklmnopqrstuv g=AIzaSyA1234567890abcdefghijklmno url=https://user:secretpass@db.example.com/app jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890';
+  const clean = redactSecrets(raw);
+  assert.match(clean, /Button "Save"/);
+  assert.doesNotMatch(clean, /sk-ant-api03/);
+  assert.doesNotMatch(clean, /AIzaSyA/);
+  assert.doesNotMatch(clean, /secretpass/);
+  assert.doesNotMatch(clean, /eyJhbGciOiJIUzI1NiJ9/);
+});
+
+test("liveMode reports unchanged screen pixels when post-action frameHash matches previous frame", async () => {
+  const seenPrompts = [];
+  let calls = 0;
+  const cua = { async listTabs() { return []; }, async finalize() { return "ok"; } };
+  const engine = {
+    name: "mock-stale",
+    async decide(prompt) {
+      seenPrompts.push(prompt);
+      calls++;
+      if (calls === 1) {
+        return { engine: "mock-stale", ms: 20, firstActionMs: 20, escalated: false, decision: { actions: [{ op: "scroll_screen", direction: "down" }], c: 0.9 } };
+      }
+      return { engine: "mock-stale", ms: 20, firstActionMs: 20, escalated: false, decision: { actions: [{ op: "done", summary: "Retried" }], c: 0.9 } };
+    },
+  };
+  const res = await runSkydive({
+    cua,
+    goal: "Scroll down to find comment",
+    engine,
+    liveMode: true,
+    frontmostApp: "Brave Browser",
+    screenImage: { base64: "F1", mimeType: "image/jpeg", frameHash: "abc123" },
+    requestFreshFrame: async () => ({
+      frontmostApp: "Brave Browser",
+      screenImage: { base64: "F1", mimeType: "image/jpeg", frameHash: "abc123" },
+    }),
+    finalizeOnExit: false,
+  });
+  assert.equal(res.status, "done");
+  assert.doesNotMatch(seenPrompts[0], /Screen pixels did NOT change/);
+  assert.match(seenPrompts[1], /Screen pixels did NOT change/);
 });

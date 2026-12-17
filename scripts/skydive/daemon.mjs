@@ -17,7 +17,9 @@ export async function startSkydiveDaemon({
   idleResetMs = 20 * 60_000,
 } = {}) {
   const { cua, close: closeCua } = createCuaClient();
-  let brain = createTieredEngine({ primary, escalate });
+  let currentPrimary = primary;
+  let currentEscalate = escalate;
+  let brain = createTieredEngine({ primary: currentPrimary, escalate: currentEscalate });
   let prewarmMs = await brain.prewarm().catch(() => 0);
   let lastUsedAt = Date.now();
   let runs = 0;
@@ -29,7 +31,7 @@ export async function startSkydiveDaemon({
 
   function rotateBrainInBackground() {
     const old = brain;
-    const fresh = createTieredEngine({ primary, escalate });
+    const fresh = createTieredEngine({ primary: currentPrimary, escalate: currentEscalate });
     brain = fresh;
     runsOnCurrentBrain = 0;
     old.close?.();
@@ -120,7 +122,7 @@ export async function startSkydiveDaemon({
     } finally {
       activeSteer = null;
       lastUsedAt = Date.now();
-      if (primary !== "gemini-live" && runsOnCurrentBrain >= 4) {
+      if (currentPrimary !== "gemini-live" && runsOnCurrentBrain >= 4) {
         setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
       }
     }
@@ -150,7 +152,25 @@ export async function startSkydiveDaemon({
         return;
       }
       if (req.op === "status") {
-        return writeLine({ ok: true, engine: brain.name, prewarmMs, runs, busy: Boolean(activeSteer), hasSpeculative: Boolean(speculative) });
+        return writeLine({ ok: true, primary: currentPrimary, engine: brain.name, prewarmMs, runs, busy: Boolean(activeSteer), hasSpeculative: Boolean(speculative) });
+      }
+      if (req.op === "set_engine") {
+        const nextPrimary = String(req.primary ?? "").trim();
+        if (!nextPrimary) return writeLine({ ok: false, error: "missing primary engine" });
+        const nextEscalate = req.escalate ?? (nextPrimary === "gemini-live" ? "claude-haiku" : "claude-sonnet");
+        const old = brain;
+        try {
+          const fresh = createTieredEngine({ primary: nextPrimary, escalate: nextEscalate });
+          currentPrimary = nextPrimary;
+          currentEscalate = nextEscalate;
+          brain = fresh;
+          runsOnCurrentBrain = 0;
+          old.close?.();
+          prewarmMs = await fresh.prewarm().catch(() => 0);
+          return writeLine({ ok: true, primary: currentPrimary, engine: brain.name, prewarmMs });
+        } catch (error) {
+          return writeLine({ ok: false, error: String(error?.message ?? error) });
+        }
       }
       if (req.op === "abort") {
         if (activeSteer) activeSteer.abort(req.reason || "aborted by client");
@@ -170,7 +190,7 @@ export async function startSkydiveDaemon({
         sessionInitialTabIds = null;
         if (activeSteer) activeSteer.abort("live session ended");
         await cua.finalize().catch(() => {});
-        if (primary !== "gemini-live" && runsOnCurrentBrain > 0) setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
+        if (currentPrimary !== "gemini-live" && runsOnCurrentBrain > 0) setImmediate(() => { if (!activeSteer) rotateBrainInBackground(); });
         return writeLine({ ok: true, ended: true });
       }
       if (req.op === "live_turn") {

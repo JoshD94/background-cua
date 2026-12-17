@@ -53,3 +53,18 @@ Benchmarked against real actions from OpenAI's Skydive launch demos, Theo (`t3.g
 | Live `1024px` screen capture (`ScreenFrameBuffer` rolling cache) | `~350 ms` sync | **`0 ms`** post-speech | Eliminated |
 | Warm daemon engine startup (`com.joshua.skydive-daemon`) | `1,188 ms` | **`0 ms`** | Eliminated |
 | 5-action browser form execution (batched `tab.run` vs serial) | `379 ms` | **`16 ms / 21 ms`** | **23.7×** |
+
+## 4. v7 Open-Source Skydive Clone Audit & Incorporated Features
+
+Audited the top 10 open-source Skydive clones on GitHub/X (`kenveroworks/benson`, `walidboulanouar/freefall`, `saadkamal/opensky`, `lymvista/DeskDive`, `abuzar0013/spacedive`, `zicojiao/opendive`, `nafisfaysal/OpenSkydive`, `weishuyue/SkydiveKit`, `Rikinshah787/open-skydive`, `Valen-Team/open-skydive`) and integrated their strongest mechanisms:
+
+| Feature Incorporated | Inspired By | How It Works in Skydive v7 |
+|---|---|---|
+| **`$0` Local Apple Vision OCR Clicker/Circler** | `nafisfaysal/OpenSkydive` (`ExactLabel.swift`), `benson` | `"Click <label>"` / `"Circle <label>"` / `"Where is <label>?"` runs local `VNRecognizeTextRequest(.fast)` on in-RAM `CGDisplayCreateImage` (`~70 ms`, `$0`, pixel-exact; blocks destructive labels; falls back to LLM on miss). |
+| **HUD Hidden From Own Screenshots** | `kenveroworks/benson`, `lymvista/DeskDive` | Sets `panel.sharingType = .none` on both the Orb/card HUD and drawing overlay so Skydive never sees its own UI in screenshots. |
+| **Mouse-Move Instant Takeover Kill-Switch** | `abuzar0013/spacedive`, `zicojiao/opendive`, `DeskDive`, `benson` | Tags synthetic `CGEvent`s with `0x534B5944`; moving the physical mouse `>= 48 px` during execution aborts immediately and yields control. |
+| **On-Device Privacy Shield & Secret Redactor** | `kenveroworks/benson` (`PrivacyRedactor.swift`) | Blocks screenshots when `1Password`/`Bitwarden`/`Keychain Access`/`Passwords` is frontmost; `redactSecrets()` scrubs API keys, JWTs, PEM blocks, and credentialed URLs before LLM upload. |
+| **`Option + Space` Floating Command Bar** | `benson`, `spacedive`, `opendive` | Silent typed commands & mid-task steering right below the Orb without speaking. |
+| **1-Click Live Engine Switcher (`SD` Menu)** | `freefall`, `opensky`, `Rikinshah787` | Live-switches daemon between **Gemini 4 Live (Fastest · API)** and **Claude Haiku (`$0` Subscription)** via `set_engine` without restart. |
+| **Stale-Screen Perceptual Hash (`frameHash`)** | `weishuyue/SkydiveKit`, `freefall` | Computes 64-bit FNV-1a frame hash (`<0.5 ms`); notifies the planner when pixels did not change after an action so it never loops blindly. |
+| **Expanded `$0` `<15 ms` Local Fast-Path** | `benson`, `ceramic` | Added instant `undo`, `redo`, `copy`, `paste`, `select all`, `save`, and native AX window tiling (`tile left`, `tile right`, `maximize`). |
