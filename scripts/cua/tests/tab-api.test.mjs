@@ -886,3 +886,11 @@ test("cua.useTab reuses existing tabs outside ADE without opening duplicates, fa
   assert.equal(b.closedCalls.at(-1).allowUserTabs, true);
   assert.equal(b.tabs.has(700), false);
 });
+
+test("cua.tabs aliases cua.listTabs", async () => {
+  const { cua, browser: b } = harness();
+  b.tabs.set(701, { id: 701, url: "https://site.test/article", status: "complete", page: { title: "Article", text: "hi", elements: [] } });
+  const listed = await cua.tabs({ emit: false });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, 701);
+});

@@ -995,6 +995,9 @@ export function createTabs(ctx) {
       ctx.write(tabs.map(t => formatTab(t, owned)).join("\n") || "(no tabs)", "cua.state");
       return ctx.echo(tabs);
     },
+    tabs(options = {}) {
+      return this.listTabs(options);
+    },
     async finalize(options = {}) {
       const keep = (options.keep ?? []).map(entry => isObject(entry) ? { tabId: entry.tabId ?? entry.id, status: entry.status ?? "handoff" } : { tabId: entry, status: "handoff" });
       await ctx.obu("finalizeTabs", { keep });
