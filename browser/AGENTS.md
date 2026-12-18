@@ -1,7 +1,6 @@
-# background-cua-browser
+# browser (Brave extension & native host)
 
-Private fork of Open Browser Use: the Brave extension and native messaging host behind the tab half of `cua`
-(background-cua repo). Only Joshua's agents use it; no store releases, packages or upstream PRs. Keep it private.
+Fork of Open Browser Use consolidated into `background-cua/browser/`: the Brave extension and native messaging host behind the tab half of `cua`. Only Joshua's agents use it; no store releases, packages or upstream PRs.
 
 ## Layout
 
@@ -46,8 +45,7 @@ gofmt, go vet, go test, `node --check`, `bash -n`, whitespace, extension tests. 
 - `downloads.onDeterminingFilename` cancels and erases downloads started by agent tabs before Brave can show a save
   sheet on the user's window; `navigate`/`createTab` report them as `download` and cua fetches the file instead.
 - No comments in code. A rare weird decision may stay as a comment that starts with `Why:` (agent groups stay
-  collapsed; tabs are detached at turn end). `scripts/comment-check/` is a vendored copy of
-  `~/.config/agent-setup/tools/comment-check`; update it with that folder's `install` script.
+  collapsed; tabs are detached at turn end). Comment checking uses the root repo's `scripts/comment-check/`.
 - The relay never blocks on one client: each has an outbound queue and one writer. A full queue drops
   notifications; a response waits at most `responseQueueTimeout`, then that client is closed. A blocking write
   froze every agent when one client stopped reading screencast frames.

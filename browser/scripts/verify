@@ -11,7 +11,7 @@ if [ ! -f "$modules/typescript/package.json" ]; then
   [ -f "$modules/typescript/package.json" ] ||
     npm install --prefix "${modules%/node_modules}" --no-audit --no-fund --loglevel=error typescript@5.9.3
 fi
-NODE_PATH="$modules" node scripts/comment-check/check.mjs --all
+NODE_PATH="$modules" node ../scripts/comment-check/check.mjs --all
 uvx --quiet --from shellcheck-py==0.10.0.1 shellcheck -S warning scripts/verify scripts/joshd/*.sh
 unformatted="$("$(dirname "$GO")/gofmt" -l cmd internal)"
 [ -z "$unformatted" ] || { echo "gofmt: $unformatted" >&2; exit 1; }

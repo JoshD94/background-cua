@@ -31,6 +31,9 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   backs `windowPlacement: "agent_display"`.
 - `packages/agent-secrets`: the Bitwarden broker used by `login`/`fillCredential` (installed to
   `~/.local/share/agent-secrets` on the Mac).
+- `browser/`: the Brave MV3 extension (`apps/chrome-extension/`), Go native messaging host (`cmd/open-browser-use/`,
+  `internal/`), and Mac staging scripts (`scripts/joshd/stage-mac.sh`, `install-mac.sh`, `brave-agent`), consolidated
+  from the former `background-cua-browser` repo. See `browser/AGENTS.md` for details.
 - `skills/cua/SKILL.md`: copy of the agent skill; the live one is `~/.config/agent-setup/skills/cua/SKILL.md`
   (identical on Yoga and the Mac).
 - `scripts/dev/`: `build-signed.sh`, `install-local.sh`, `focus-watch.swift`, `focus-gate.sh` (regression gate).
@@ -38,8 +41,9 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
 ## Verify
 
 - `scripts/ci.sh`: `scripts/lint` (comment check, ruff, shellcheck, SwiftLint `--strict`; pinned tools, downloaded on first
-  use), `scripts/cua/lint.mjs` (syntax, unused imports, whitespace, `bash -n`), node tests, agent-secrets tests.
-  Runs anywhere with Node 22+ and Python 3; takes seconds.
+  use), `scripts/cua/lint.mjs` (syntax, unused imports, whitespace, `bash -n`), node tests (cua, skydive, browser extension),
+  Go vet/test in `browser/` (when Go is installed), and agent-secrets tests.
+  Runs anywhere with Node 22+ and Python 3; takes seconds. `browser/scripts/verify` runs the browser-only subset.
 - Swift: `scripts/dev/build-signed.sh` on the Mac through the job queue only
   (`job submit --kind script --needs mac --no-sync --cwd <mac checkout> --cmd ./scripts/dev/build-signed.sh`).
   `swift test` covers the pure-logic Kit tests.
@@ -58,7 +62,7 @@ releases, packages or upstream PRs. Keep the GitHub repo private.
   Registered with `claude mcp add -s user cua -- ~/.local/bin/cua-mcp`.
 - App: `scripts/dev/install-local.sh` replaces `/Applications/Open Computer Use.app` (backup in
   `~/Library/Caches/open-computer-use/app-backup`) and runs `doctor --json`.
-- Brave extension and native host: the `background-cua-browser` repo.
+- Brave extension and native host: `browser/scripts/joshd/stage-mac.sh` (from Yoga).
 
 ## Landmines
 
