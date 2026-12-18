@@ -110,6 +110,7 @@ class NativeTransport {
       const port = chrome.runtime.connectNative(this.hostName);
       this.port = port;
       this.reconnectAttempt = 0;
+      chrome.alarms?.clear?.(RECONNECT_ALARM_NAME)?.catch?.(() => {});
       this.setStatus({ state: "connected" });
       port.onMessage.addListener((message) => {
         this.messageCallback?.(message);
@@ -136,12 +137,23 @@ class NativeTransport {
   }
 
   setStatus(status) {
-    this.status = {
+    const prev = this.status;
+    const next = {
       hostName: this.hostName,
       lastChecked: Date.now(),
       reconnectAttempt: this.reconnectAttempt,
       ...status
     };
+    const unchanged =
+      prev &&
+      prev.state === next.state &&
+      prev.error === next.error &&
+      prev.reconnectAttempt === next.reconnectAttempt &&
+      prev.nextRetryMs === next.nextRetryMs;
+    this.status = next;
+    if (unchanged) {
+      return;
+    }
     chrome.storage.local
       .set({
         [NATIVE_HOST_STATUS_KEY]: this.status
@@ -1005,10 +1017,14 @@ class BrowserBackend {
   }
 
   async getInfo() {
-    let { extensionInstanceId } = await chrome.storage.local.get("extensionInstanceId");
+    let extensionInstanceId = this._extensionInstanceId;
     if (typeof extensionInstanceId !== "string") {
-      extensionInstanceId = crypto.randomUUID();
-      await chrome.storage.local.set({ extensionInstanceId });
+      ({ extensionInstanceId } = await chrome.storage.local.get("extensionInstanceId"));
+      if (typeof extensionInstanceId !== "string") {
+        extensionInstanceId = crypto.randomUUID();
+        await chrome.storage.local.set({ extensionInstanceId });
+      }
+      this._extensionInstanceId = extensionInstanceId;
     }
     return {
       name: "Open Browser Use Chrome",
