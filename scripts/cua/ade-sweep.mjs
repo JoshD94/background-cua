@@ -75,10 +75,26 @@ export function createThreadStatusChecker({ localDb = path.join(os.homedir(), ".
   };
 }
 
+function sanitizeUrlForLog(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return rawUrl.split("?")[0].split("#")[0];
+  }
+}
+
 function logSweep(entry, logPath) {
   try {
     mkdirSync(path.dirname(logPath), { recursive: true });
-    appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
+    const safe = {
+      ...entry,
+      closed: Array.isArray(entry?.closed)
+        ? entry.closed.map(item => (item && typeof item === "object" ? { ...item, url: sanitizeUrlForLog(item.url) } : item))
+        : entry?.closed,
+    };
+    appendFileSync(logPath, `${JSON.stringify(safe)}\n`);
   } catch {}
 }
 
