@@ -165,7 +165,9 @@ def main(argv=None):
             _out("synced")
         elif a.cmd == "maintain":
             import time
-            print(time.strftime("%Y-%m-%d %H:%M:%S"), VaultPool().maintain(), flush=True)
+            status = VaultPool().maintain()
+            if sys.stdout.isatty() or any(not part.endswith(": locked") for part in status.split("; ")):
+                print(time.strftime("%Y-%m-%d %H:%M:%S"), status, flush=True)
         elif a.cmd == "mcp":
             from . import mcp_server
             mcp_server.main()
