@@ -74,7 +74,7 @@ export function runServer() {
   const router = createRouter({ ocu, obu, host, appLocks, shield });
   const janitor = createTabJanitor({
     request: (method, params, timeoutMs) => router.request(method, params, timeoutMs),
-    busy: () => trace !== null,
+    busy: () => trace !== null || host.listTabDownloads().some(d => d.status === "armed" || d.status === "streaming"),
     onClose: tabs => log.write({ ts: new Date().toISOString(), session, client, ev: "idle_close", tabs }),
     adeRegistry,
     threadId,

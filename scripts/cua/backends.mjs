@@ -317,7 +317,10 @@ export function createRouter({ ocu, obu, host, appLocks = null, shield = createS
         return host[name](params);
       }
       if (backend !== "obu") throw new Error(`Unknown backend request ${method}`);
-      if (name === "detach") attached.delete(params.tabId);
+      if (name === "detach") {
+        attached.delete(params.tabId);
+        if (host.holdsTab?.(params)) return { kept: "download capture" };
+      }
       const result = await obu.request(name, params, timeoutMs ?? 15_000);
       if (name === "attach") attached.add(params.tabId);
       if (name === "finalizeTabs") attached.clear();

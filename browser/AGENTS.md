@@ -44,6 +44,8 @@ gofmt, go vet, go test, `node --check`, `bash -n`, whitespace, extension tests. 
   never steal focus, never close it unless the user explicitly asks via `allowUserTabs: true`).
 - `downloads.onDeterminingFilename` cancels and erases downloads started by agent tabs before Brave can show a save
   sheet on the user's window; `navigate`/`createTab` report them as `download` and cua fetches the file instead.
+  For big or login-gated files cua arms `Fetch` interception (Document responses) on the tab and streams the body with
+  `Fetch.takeResponseBodyAsStream` + `IO.read`, so the browser never starts a download and nothing changes here.
 - No comments in code. A rare weird decision may stay as a comment that starts with `Why:` (agent groups stay
   collapsed; tabs are detached at turn end). Comment checking uses the root repo's `scripts/comment-check/`.
 - The relay never blocks on one client: each has an outbound queue and one writer. A full queue drops
