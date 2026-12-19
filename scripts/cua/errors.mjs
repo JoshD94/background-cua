@@ -17,3 +17,12 @@ export function undefinedHint(error) {
   if (error?.name !== "TypeError" || !/Cannot (read|set) properties of (undefined|null)/.test(error.message) || errorMeta(error).src !== "code") return null;
   return "Hint: a value here is undefined: a binding from an earlier call that failed or timed out (create it again), or a property that does not exist.";
 }
+
+const PROPERTIES = { url: "the page URL string", title: "the page title string", id: "the tab id number", kind: "\"tab\" or \"app\"" };
+
+export function notFunctionHint(error) {
+  if (error?.name !== "TypeError") return null;
+  const m = /^\S*?\.(url|title|id|kind) is not a function/.exec(String(error.message));
+  if (!m) return null;
+  return `Hint: .${m[1]} is a property (${PROPERTIES[m[1]]}), not a method: read it without parentheses, e.g. tab.${m[1]}.`;
+}
