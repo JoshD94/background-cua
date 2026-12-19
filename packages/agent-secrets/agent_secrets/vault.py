@@ -13,7 +13,9 @@ from . import brave_store, config, store
 
 
 class VaultError(Exception):
-    pass
+    def __init__(self, message, session_error=False):
+        super().__init__(message)
+        self.session_error = session_error
 
 
 def _bw_path(cfg):
@@ -40,20 +42,28 @@ def _supports_kwarg(fn, name):
     return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in params)
 
 
-def _is_session_error(err):
-    msg = str(err).lower()
-    if "timed out" in msg or "not found" in msg:
+def _is_session_error_msg(msg):
+    lower = msg.lower()
+    if "timed out" in lower:
         return False
-    return any(tok in msg for tok in (
+    if any(tok in lower for tok in (
         "vault is locked",
-        "locked",
         "not logged in",
         "unauthenticated",
         "not authenticated",
-        "session",
         "invalid master password",
         "mac failed",
-    ))
+    )):
+        return True
+    if "not found" in lower:
+        return False
+    return any(tok in lower for tok in ("locked", "session"))
+
+
+def _is_session_error(err):
+    if getattr(err, "session_error", False):
+        return True
+    return _is_session_error_msg(str(err))
 
 
 class Vault:
@@ -121,7 +131,9 @@ class Vault:
             for s in redact:
                 if s:
                     msg = msg.replace(s, "[redacted]")
-            raise VaultError("bw %s failed: %s" % (args[0], msg[:300]))
+            sess_err = _is_session_error_msg(msg)
+            short = msg if len(msg) <= 300 else (msg[:140] + " ... " + msg[-150:])
+            raise VaultError("bw %s failed: %s" % (args[0], short), session_error=sess_err)
         return r.stdout
 
     def _read_session(self):
@@ -139,8 +151,14 @@ class Vault:
         os.replace(tmp, self.session_file)
 
     def _drop_session(self):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self.session_file)
+        for path in (self.session_file, self.session_file + ".tmp"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+
+    def _clear_cache(self):
+        self._items = None
+        self._folders = None
+        self._cache_token = None
 
     def _session_idle_expired(self, sess):
         limit = self.cfg.get("lock_after_minutes") or 0
@@ -157,17 +175,22 @@ class Vault:
     def _invalidate_stale_cache(self):
         if self._items is None and self._folders is None:
             return
-        if self._cache_token is None:
-            return
-        if self._session_cache_token() != self._cache_token:
-            self._items = None
-            self._folders = None
-            self._cache_token = None
+        if self._cache_token is None or self._session_cache_token() != self._cache_token:
+            self._clear_cache()
+
+    def _touch_last_used_locked(self):
+        sess = self._read_session()
+        now = _now()
+        if sess and sess.get("key") and (now - (sess.get("last_used") or 0)) >= 1.0:
+            sess["last_used"] = now
+            self._write_session(sess)
 
     def _tmp_prefix(self):
-        return "bw-tmp-%s-" % (self.name or "personal")
+        return "bw-tmp.%s." % (self.name or "personal")
 
-    def _cleanup_stale_tmp(self):
+    def _cleanup_stale_tmp_locked(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.session_file + ".tmp")
         prefix = self._tmp_prefix()
         try:
             stale = [
@@ -176,11 +199,8 @@ class Vault:
             ]
         except OSError:
             return
-        if not stale:
-            return
-        with self._locked():
-            for p in stale:
-                shutil.rmtree(p, ignore_errors=True)
+        for p in stale:
+            shutil.rmtree(p, ignore_errors=True)
 
     def _copy_data_file_private(self, src_data, tmp_dir):
         os.chmod(tmp_dir, 0o700)
@@ -208,7 +228,7 @@ class Vault:
             "status": st.get("status"),
             "server": st.get("serverUrl") or self.server_url or "default",
             "last_sync": st.get("lastSync"),
-            "idle_minutes": round((_now() - sess["last_used"]) / 60, 1) if sess else None,
+            "idle_minutes": round((_now() - sess["last_used"]) / 60, 1) if (sess and sess.get("last_used") is not None) else None,
             "lock_after_minutes": self.cfg["lock_after_minutes"],
             "configured": self.configured(),
             "credentials_stored": store.status(),
@@ -256,17 +276,17 @@ class Vault:
             self._sync_locked(key)
             return key
 
-    def _sync_locked(self, key):
+    def _sync_locked(self, key, touch_last_used=True):
         self._run(["sync"], env={"BW_SESSION": key}, timeout=120)
         now = _now()
-        sess = self._read_session() or {}
-        sess["last_sync"] = now
-        sess["last_used"] = now
-        self._write_session(sess)
+        sess = self._read_session()
+        if sess and sess.get("key") == key:
+            sess["last_sync"] = now
+            if touch_last_used:
+                sess["last_used"] = now
+            self._write_session(sess)
         self._last_sync_at = now
-        self._items = None
-        self._folders = None
-        self._cache_token = None
+        self._clear_cache()
 
     def sync(self):
         key = self.unlock()
@@ -292,46 +312,48 @@ class Vault:
         self.sync()
         return True
 
+    def _lock_locked(self, sess):
+        try:
+            key = sess.get("key") if sess else None
+            self._run(["lock"], env={"BW_SESSION": key} if key else None, timeout=30)
+        finally:
+            self._drop_session()
+            self._clear_cache()
+
     def lock(self):
         with self._locked():
-            sess = self._read_session()
-            try:
-                self._run(["lock"], env={"BW_SESSION": sess["key"]} if sess else None, timeout=30)
-            finally:
-                self._drop_session()
-                self._items = None
-                self._folders = None
-                self._cache_token = None
+            self._lock_locked(self._read_session())
 
     def maintain(self):
-        self._cleanup_stale_tmp()
-        sess = self._read_session()
-        if not sess:
-            return "locked"
-        idle = _now() - sess.get("last_used", 0)
-        if idle > self.cfg["lock_after_minutes"] * 60:
-            self.lock()
-            return "locked after %d idle minutes" % (idle // 60)
-        if _now() - sess.get("last_sync", 0) > self.cfg["sync_every_minutes"] * 60:
-            with self._locked():
-                sess = self._read_session()
-                if not sess or not sess.get("key"):
-                    return "locked"
-                if _now() - sess.get("last_sync", 0) <= self.cfg["sync_every_minutes"] * 60:
-                    return "unlocked, idle %d min" % ((_now() - sess.get("last_used", 0)) // 60)
-                self._sync_locked(sess["key"])
-            return "synced"
-        return "unlocked, idle %d min" % (idle // 60)
+        with self._locked():
+            self._cleanup_stale_tmp_locked()
+            sess = self._read_session()
+            if not sess or not sess.get("key"):
+                if sess is not None:
+                    self._drop_session()
+                return "locked"
+            now = _now()
+            idle = now - (sess.get("last_used") or 0)
+            if self._session_idle_expired(sess):
+                self._lock_locked(sess)
+                return "locked after %d idle minutes" % (idle // 60)
+            sync_every = self.cfg.get("sync_every_minutes") or 0
+            if sync_every > 0 and (now - (sess.get("last_sync") or 0)) > sync_every * 60:
+                self._sync_locked(sess["key"], touch_last_used=False)
+                return "synced"
+            return "unlocked, idle %d min" % (idle // 60)
 
-    def _run_with_session(self, args, timeout=120):
+    def _with_session(self, fn, on_result=None):
         with self._locked():
             sess = self._read_session()
             if sess and sess.get("key") and not self._session_idle_expired(sess):
                 try:
-                    out = self._run(args, env={"BW_SESSION": sess["key"]}, timeout=timeout)
+                    res = fn(sess["key"])
                     sess["last_used"] = _now()
                     self._write_session(sess)
-                    return out
+                    if on_result is not None:
+                        on_result(res, (sess["key"], sess.get("last_sync") or 0))
+                    return res
                 except VaultError as e:
                     if not _is_session_error(e):
                         raise
@@ -340,7 +362,14 @@ class Vault:
                 self._drop_session()
         key = self.unlock()
         with self._locked():
-            return self._run(args, env={"BW_SESSION": key}, timeout=timeout)
+            res = fn(key)
+            if on_result is not None:
+                sess = self._read_session()
+                token = (sess["key"], sess.get("last_sync") or 0) if (
+                    sess and sess.get("key") == key and not self._session_idle_expired(sess)
+                ) else None
+                on_result(res, token)
+            return res
 
     def _load_items_pair(self, key, include_folders):
         if include_folders:
@@ -374,50 +403,56 @@ class Vault:
         return raw, folders
 
     def items(self, refresh=False, include_folders=False):
-        self._invalidate_stale_cache()
-        if self._items is None or refresh or (include_folders and self._folders is None):
-            loaded = False
-            token = None
-            with self._locked():
-                sess = self._read_session()
-                if sess and sess.get("key") and not self._session_idle_expired(sess):
-                    try:
-                        raw, folders = self._load_items_pair(sess["key"], include_folders)
-                        sess["last_used"] = _now()
-                        self._write_session(sess)
-                        token = (sess["key"], sess.get("last_sync") or 0)
-                        loaded = True
-                    except VaultError as e:
-                        if not _is_session_error(e):
-                            raise
-                        self._drop_session()
-                elif sess and self._session_idle_expired(sess):
-                    self._drop_session()
-            if not loaded:
-                key = self.unlock()
-                with self._locked():
-                    raw, folders = self._load_items_pair(key, include_folders)
-                    token = self._session_cache_token()
+        with self._locked():
+            self._invalidate_stale_cache()
+            if self._items is not None and not refresh and (not include_folders or self._folders is not None):
+                self._touch_last_used_locked()
+                return self._items
+
+        def _store(pair, token):
+            raw, folders = pair
+            if token is None:
+                self._clear_cache()
+                return
             self._items = raw
             if include_folders:
                 self._folders = folders
-            elif refresh:
+            elif refresh or self._cache_token != token:
                 self._folders = None
             self._cache_token = token
-        return self._items
+
+        raw, _ = self._with_session(lambda key: self._load_items_pair(key, include_folders), on_result=_store)
+        return raw
 
     def folder_name(self, folder_id):
         if not folder_id:
             return None
-        self._invalidate_stale_cache()
-        if self._folders is None:
-            raw = json.loads(self._run_with_session(["list", "folders"], timeout=120))
-            self._folders = {f["id"]: f["name"] for f in raw}
-            self._cache_token = self._session_cache_token()
-        return self._folders.get(folder_id)
+        with self._locked():
+            self._invalidate_stale_cache()
+            if self._folders is not None:
+                self._touch_last_used_locked()
+                return self._folders.get(folder_id)
+
+        def _fetch(key):
+            raw = json.loads(self._run(["list", "folders"], env={"BW_SESSION": key}, timeout=120))
+            return {f["id"]: f["name"] for f in raw}
+
+        def _store(folders, token):
+            if token is None:
+                self._clear_cache()
+                return
+            if self._cache_token != token:
+                self._items = None
+            self._folders = folders
+            self._cache_token = token
+
+        folders = self._with_session(_fetch, on_result=_store)
+        return folders.get(folder_id)
 
     def totp_via_cli(self, item_id):
-        return self._run_with_session(["get", "totp", item_id], timeout=90).strip()
+        return self._with_session(
+            lambda key: self._run(["get", "totp", item_id], env={"BW_SESSION": key}, timeout=90)
+        ).strip()
 
     def create_login_item(self, name, username, password, uris, totp=None, notes=None):
         key = self.unlock()
@@ -430,8 +465,7 @@ class Vault:
         enc = base64.b64encode(json.dumps(item).encode()).decode()
         with self._locked():
             out = self._run(["create", "item"], env={"BW_SESSION": key}, secrets=(password, enc), stdin_data=enc)
-        self._items = None
-        self._cache_token = None
+            self._clear_cache()
         return json.loads(out)["id"]
 
     def delete_item(self, item_id, permanent=True):
@@ -439,8 +473,7 @@ class Vault:
         with self._locked():
             self._run(["delete", "item", item_id] + (["--permanent"] if permanent else []),
                       env={"BW_SESSION": key})
-        self._items = None
-        self._cache_token = None
+            self._clear_cache()
 
 
 class VaultPool:
@@ -481,20 +514,8 @@ class VaultPool:
     def _parallel(self, vaults, fn):
         if len(vaults) <= 1:
             return [fn(v) for v in vaults]
-        ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(vaults))
-        futs = [ex.submit(fn, v) for v in vaults]
-        fut_to_idx = {f: idx for idx, f in enumerate(futs)}
-        results = [None] * len(vaults)
-        failed = False
-        try:
-            for f in concurrent.futures.as_completed(futs):
-                results[fut_to_idx[f]] = f.result()
-            return results
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            ex.shutdown(wait=not failed, cancel_futures=failed)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(vaults)) as ex:
+            return list(ex.map(fn, vaults))
 
     def items(self, refresh=False, include_folders=False):
         merged = []
@@ -550,41 +571,30 @@ class VaultPool:
             parts.append("%s: %s" % (v.name or "personal", v.maintain()))
         return "; ".join(parts)
 
-    def _extra_status(self, v):
-        try:
-            vs = v.status()
-            return {
-                "name": v.name,
-                "status": vs.get("status"),
-                "server": vs.get("server"),
-                "last_sync": vs.get("last_sync"),
-                "configured": True,
-            }
-        except VaultError as e:
-            return {"name": v.name, "server": v.server_url, "configured": True, "error": str(e)}
-
     def status(self):
-        extra_names = [v.name for v in self.extras]
         configured_extras = [v for v in self.extras if v.configured()]
-        ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(configured_extras) + 2)
-        failed = False
-        try:
-            primary_fut = ex.submit(self.primary.status)
-            brave_fut = ex.submit(brave_store.status, self.cfg)
-            extra_futs = {v.name: ex.submit(self._extra_status, v) for v in configured_extras}
-            st = primary_fut.result()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1 + len(configured_extras)) as ex:
+            f_primary = ex.submit(self.primary.status)
+            f_extras = {v.name: ex.submit(v.status) for v in configured_extras}
+            st = f_primary.result()
+            extra_names = [v.name for v in self.extras]
             st["credentials_stored"] = store.status(extra_names)
             extra_status = []
             for v in self.extras:
-                if v.name in extra_futs:
-                    extra_status.append(extra_futs[v.name].result())
+                if v.configured():
+                    try:
+                        vs = f_extras[v.name].result()
+                        extra_status.append({
+                            "name": v.name,
+                            "status": vs.get("status"),
+                            "server": vs.get("server"),
+                            "last_sync": vs.get("last_sync"),
+                            "configured": True,
+                        })
+                    except VaultError as e:
+                        extra_status.append({"name": v.name, "server": v.server_url, "configured": True, "error": str(e)})
                 else:
                     extra_status.append({"name": v.name, "server": v.server_url, "configured": False, "status": "not_configured"})
-            st["extra_vaults"] = extra_status
-            st["brave_passwords"] = brave_fut.result()
-            return st
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            ex.shutdown(wait=not failed, cancel_futures=failed)
+        st["extra_vaults"] = extra_status
+        st["brave_passwords"] = brave_store.status(self.cfg)
+        return st

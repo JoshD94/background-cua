@@ -615,14 +615,14 @@ class VaultHardeningRegressionTests(TempHome):
             with self.assertRaises(VaultError):
                 v2.folder_name("f1")
 
-    def test_regression_nits_private_tmp_fail_fast_idle_and_redaction(self):
+    def test_regression_nits_private_tmp_idle_and_redaction(self):
         import subprocess
         import time
         from unittest.mock import patch
-        from agent_secrets.vault import Vault, VaultError, VaultPool
+        from agent_secrets.vault import Vault, VaultError
 
         v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"))
-        stale_tmp = os.path.join(v.state, "bw-tmp-personal-stale")
+        stale_tmp = os.path.join(v.state, "bw-tmp.personal.stale")
         os.makedirs(stale_tmp, mode=0o700)
         self.assertEqual(v.maintain(), "locked")
         self.assertFalse(os.path.exists(stale_tmp))
@@ -649,32 +649,6 @@ class VaultHardeningRegressionTests(TempHome):
             v_idle.items()
         mock_unlock.assert_called_once()
         self.assertEqual(calls, [(("list", "items"), "fresh-key")])
-
-        class FastFailVault:
-            name = None
-
-            def configured(self):
-                return True
-
-            def items(self, refresh=False, include_folders=False):
-                raise VaultError("boom")
-
-        class SlowVault:
-            name = "slow"
-
-            def configured(self):
-                return True
-
-            def items(self, refresh=False, include_folders=False):
-                time.sleep(2.0)
-                return []
-
-        pool = VaultPool(cfg=dict(config.DEFAULTS, bw_path="/bin/true", brave_passwords=False),
-                         primary=FastFailVault(), extras=[SlowVault()])
-        t0 = time.monotonic()
-        with self.assertRaises(VaultError):
-            pool.items()
-        self.assertLess(time.monotonic() - t0, 0.5)
 
 
 class LiveParityMultiVaultTests(TempHome):
@@ -798,6 +772,328 @@ class LiveParityMultiVaultTests(TempHome):
             self.assertEqual(b.resolve("password", facts("https://fresh.example.com/login")), "pw-fresh")
             self.assertEqual(b.resolve("password", facts("https://work.example.com/login")), "pw-work")
             self.assertTrue(any(c == ("personal", ("sync",)) for c in state["calls"]))
+
+    def test_r2_blocker1_cache_token_none_after_external_lock_race(self):
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault, VaultError
+
+        now = time.time()
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"))
+
+        def fake_unlock(self_v):
+            self_v._write_session({"key": "k1", "unlocked_at": now, "last_used": now, "last_sync": now})
+            os.unlink(self_v.session_file)
+            return "k1"
+
+        def ok_run(self_v, args, env=None, timeout=90, secrets=(), stdin_data=None):
+            if args == ["list", "items"]:
+                return json.dumps([login("Example", ["https://example.com"], password="pw1", folder="f1")])
+            if args == ["list", "folders"]:
+                return json.dumps([{"id": "f1", "name": "SecretFolder"}])
+            return "{}"
+
+        with patch.object(Vault, "unlock", fake_unlock), patch.object(Vault, "_run", ok_run):
+            v.items(include_folders=True)
+
+        def fail_unlock(self_v):
+            raise VaultError("locked externally")
+
+        with patch.object(Vault, "unlock", fail_unlock):
+            with self.assertRaises(VaultError):
+                v.items()
+            with self.assertRaises(VaultError):
+                v.folder_name("f1")
+
+    def test_r2_blocker1_delete_and_create_clear_folders_cache(self):
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault, VaultError
+
+        now = time.time()
+
+        def ok_run(self_v, args, env=None, timeout=90, secrets=(), stdin_data=None):
+            if args == ["list", "items"]:
+                return json.dumps([login("Example", ["https://example.com"], folder="f1")])
+            if args == ["list", "folders"]:
+                return json.dumps([{"id": "f1", "name": "SecretFolder"}])
+            if args[:2] == ["create", "item"]:
+                return json.dumps({"id": "new-1"})
+            return "{}"
+
+        def fail_unlock(self_v):
+            raise VaultError("locked externally")
+
+        for op in ("delete", "create"):
+            v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"))
+            v._write_session({"key": "k1", "unlocked_at": now, "last_used": now, "last_sync": now})
+            with patch.object(Vault, "_run", ok_run), patch.object(Vault, "unlock", return_value="k1"):
+                v.items(include_folders=True)
+                self.assertEqual(v.folder_name("f1"), "SecretFolder")
+                if op == "delete":
+                    v.delete_item("item-1")
+                else:
+                    v.create_login_item("New", "u", "p", ["https://example.com"])
+            os.unlink(v.session_file)
+            with patch.object(Vault, "unlock", fail_unlock):
+                with self.assertRaises(VaultError):
+                    v.folder_name("f1")
+
+    def test_r2_blocker2_cleanup_stale_tmp_no_cross_vault_prefix_collision(self):
+        import threading
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault
+
+        now = time.time()
+        v_alora = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"), name="alora")
+        v_dev = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"), name="alora-dev")
+        v_dev._write_session({"key": "kd", "unlocked_at": now, "last_used": now, "last_sync": now})
+        dev_dir = config.ensure_private_dir(config.bw_data_dir("alora-dev"))
+        with open(os.path.join(dev_dir, "data.json"), "w") as f:
+            f.write('{"ok": true}')
+
+        stale_alora = os.path.join(v_alora.state, v_alora._tmp_prefix() + "stale")
+        os.makedirs(stale_alora, mode=0o700)
+
+        folders_ready = threading.Event()
+        maintain_done = threading.Event()
+        err = []
+
+        def fake_run(self_v, args, env=None, timeout=90, secrets=(), stdin_data=None):
+            if args == ["list", "items"]:
+                return json.dumps([login("DevSite", ["https://dev.example.com"], folder="f1")])
+            if args == ["list", "folders"]:
+                folders_ready.set()
+                maintain_done.wait(2.0)
+                appdata = (env or {}).get("BITWARDENCLI_APPDATA_DIR")
+                with open(os.path.join(appdata, "data.json")) as f:
+                    json.load(f)
+                return json.dumps([{"id": "f1", "name": "DevFolder"}])
+            return "{}"
+
+        def dev_worker():
+            try:
+                with patch.object(Vault, "_run", fake_run):
+                    v_dev.items(include_folders=True)
+            except BaseException as e:
+                err.append(e)
+
+        t = threading.Thread(target=dev_worker)
+        t.start()
+        self.assertTrue(folders_ready.wait(2.0))
+        self.assertEqual(v_alora.maintain(), "locked")
+        maintain_done.set()
+        t.join(timeout=5)
+        self.assertEqual(err, [])
+        self.assertFalse(os.path.exists(stale_alora))
+
+    def test_r2_shouldfix3_long_bw_error_still_triggers_session_recovery(self):
+        import subprocess
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault, _is_session_error
+
+        now = time.time()
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"))
+        v._write_session({"key": "stale", "unlocked_at": now, "last_used": now, "last_sync": now})
+        long_stderr = (
+            'Error creating lowdb storage adapter, "Malformed JSON in file: /tmp/x/data.json\n'
+            'Unexpected end of JSON input"; emptying data file.\n'
+            'Writing backup of data file to /tmp/x/data.json.bak\n'
+            'Error while creating data file backup, "Malformed JSON in file: /tmp/x/data.json\n'
+            'Unexpected end of JSON input"; continuing.\n'
+            'You are not logged in.\n'
+        )
+        self.assertGreater(len(long_stderr), 320)
+
+        calls = []
+
+        def fake_sp_run(cmd, env=None, input=None, capture_output=True, text=True, timeout=90):
+            calls.append((tuple(cmd[1:]), (env or {}).get("BW_SESSION")))
+            if (env or {}).get("BW_SESSION") == "stale":
+                return subprocess.CompletedProcess(cmd, 1, "", long_stderr)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([login("Example", ["https://example.com"])]), "")
+
+        def fake_unlock(self_v):
+            self_v._write_session({"key": "fresh", "unlocked_at": now, "last_used": now, "last_sync": now})
+            return "fresh"
+
+        with patch("subprocess.run", fake_sp_run):
+            with self.assertRaises(Exception) as cm:
+                v._run(["list", "items"], env={"BW_SESSION": "stale"})
+        self.assertTrue(_is_session_error(cm.exception))
+
+        calls.clear()
+        with patch("subprocess.run", fake_sp_run), patch.object(Vault, "unlock", fake_unlock):
+            items = v.items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(calls, [(("list", "items"), "stale"), (("list", "items"), "fresh")])
+
+    def test_r2_shouldfix4_maintain_idle_lock_no_toctou(self):
+        import fcntl
+        import threading
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault
+
+        now = time.time()
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true", lock_after_minutes=30, sync_every_minutes=60))
+        v._write_session({"key": "old", "unlocked_at": now - 3600, "last_used": now - 3600, "last_sync": now - 3600})
+        res = []
+        lock_calls = []
+
+        def fake_run(self_v, args, env=None, timeout=90, secrets=(), stdin_data=None):
+            if args == ["lock"]:
+                lock_calls.append(env)
+            return ""
+
+        def worker():
+            with patch.object(Vault, "_run", fake_run):
+                res.append(v.maintain())
+
+        with open(v.lock_file, "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            t = threading.Thread(target=worker)
+            t.start()
+            time.sleep(0.06)
+            v._write_session({"key": "fresh", "unlocked_at": now, "last_used": now, "last_sync": now})
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        t.join(timeout=5)
+        self.assertEqual(lock_calls, [])
+        self.assertEqual(v._read_session()["key"], "fresh")
+        self.assertTrue(res and res[0].startswith("unlocked"))
+
+    def test_r2_shouldfix4_maintain_sync_preserves_last_used_and_honors_zero_lock_after(self):
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault
+
+        now = time.time()
+        old_used = now - 1500
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true", lock_after_minutes=30, sync_every_minutes=60))
+        v._write_session({"key": "k1", "unlocked_at": old_used, "last_used": old_used, "last_sync": now - 7200})
+
+        with patch.object(Vault, "_run", return_value=""):
+            self.assertEqual(v.maintain(), "synced")
+        sess = v._read_session()
+        self.assertEqual(sess["last_used"], old_used)
+
+        v0 = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true", lock_after_minutes=0, sync_every_minutes=60))
+        v0._write_session({"key": "k0", "unlocked_at": now - 99999, "last_used": now - 99999, "last_sync": now})
+        with patch.object(Vault, "_run", return_value=""):
+            out = v0.maintain()
+        self.assertTrue(out.startswith("unlocked"))
+        self.assertEqual(v0._read_session()["key"], "k0")
+
+    def test_r2_shouldfix5_sync_locked_does_not_resurrect_keyless_session(self):
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault
+
+        now = time.time()
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"))
+        with patch.object(Vault, "_run", return_value=""):
+            v._sync_locked("k1")
+        self.assertIsNone(v._read_session())
+
+        v._write_session({"key": "k2", "unlocked_at": now, "last_used": now, "last_sync": 1})
+        with patch.object(Vault, "_run", return_value=""):
+            v._sync_locked("k1")
+        self.assertEqual(v._read_session()["key"], "k2")
+        self.assertEqual(v._read_session()["last_sync"], 1)
+
+        v._write_session({"last_sync": now})
+        with patch.object(Vault, "_run", return_value=""):
+            v.lock()
+        self.assertIsNone(v._read_session())
+
+    def test_r2_nit6_session_tmp_cleaned_by_lock_and_maintain(self):
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault
+
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true"))
+        tmp_path = v.session_file + ".tmp"
+        with open(tmp_path, "w") as f:
+            f.write('{"key": "leftover"}')
+        with patch.object(Vault, "_run", return_value=""):
+            v.lock()
+        self.assertFalse(os.path.exists(tmp_path))
+
+        with open(tmp_path, "w") as f:
+            f.write('{"key": "leftover"}')
+        self.assertEqual(v.maintain(), "locked")
+        self.assertFalse(os.path.exists(tmp_path))
+
+    def test_r2_nit7_parallel_waits_for_workers_no_orphaned_threads(self):
+        import threading
+        import time
+        from agent_secrets.vault import VaultError, VaultPool
+
+        started = threading.Event()
+        done = []
+
+        class FastFailVault:
+            name = None
+
+            def configured(self):
+                return True
+
+            def items(self, refresh=False, include_folders=False):
+                started.wait(1.0)
+                raise VaultError("boom")
+
+        class SlowVault:
+            name = "slow"
+
+            def configured(self):
+                return True
+
+            def items(self, refresh=False, include_folders=False):
+                started.set()
+                time.sleep(0.15)
+                done.append(True)
+                return []
+
+        pool = VaultPool(cfg=dict(config.DEFAULTS, bw_path="/bin/true", brave_passwords=False),
+                         primary=FastFailVault(), extras=[SlowVault()])
+        with self.assertRaises(VaultError):
+            pool.items()
+        self.assertEqual(done, [True])
+
+    def test_r2_nit8_memory_cache_hit_refreshes_last_used_and_resync_offline_extra(self):
+        import time
+        from unittest.mock import patch
+        from agent_secrets.vault import Vault
+
+        now = time.time()
+        v = Vault(cfg=dict(config.DEFAULTS, bw_path="/bin/true", lock_after_minutes=30))
+        v._write_session({"key": "k1", "unlocked_at": now - 600, "last_used": now - 600, "last_sync": now})
+        calls = []
+
+        def ok_run(self_v, args, env=None, timeout=90, secrets=(), stdin_data=None):
+            calls.append(tuple(args))
+            return json.dumps([login("Example", ["https://example.com"])])
+
+        with patch.object(Vault, "_run", ok_run):
+            v.items()
+            v._write_session({"key": "k1", "unlocked_at": now - 600, "last_used": now - 600, "last_sync": now})
+            v.items()
+        self.assertEqual(calls, [("list", "items")])
+        self.assertGreater(v._read_session()["last_used"], now - 10)
+
+        initial_p = [login("OldSite", ["https://old.test"], password="pw-old", iid="id-old")]
+        synced_p = initial_p + [login("FreshSite", ["https://fresh.test"], password="pw-fresh", iid="id-fresh")]
+        a_items = [login("WorkOnly", ["https://work.test"], password="pw-work", iid="id-work")]
+        cfg, pool, fake_run, state = self._fixture_pool(
+            initial_p, a_items, primary_locked=False, alora_offline_sync=True, primary_after_sync=synced_p
+        )
+        b = Broker(cfg=cfg, vault=pool, engine=FakeEngine())
+        facts = lambda url: {"url": url, "app_id": "com.brave.Browser", "element_kind": "secure"}
+        with patch.object(Vault, "_run", fake_run), patch.object(Vault, "configured", return_value=True):
+            self.assertEqual(b.resolve("password", facts("https://fresh.test/login")), "pw-fresh")
+        self.assertIn(("personal", ("sync",)), state["calls"])
+        self.assertIn(("alora", ("sync",)), state["calls"])
 
     def test_parity_cli_oserror_exits_2(self):
         import io
