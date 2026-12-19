@@ -221,6 +221,7 @@ function fakeBrowser() {
       if (name === "tabDownloadStatus") {
         const step = statusCalls.length;
         statusCalls.push(params);
+        if (step >= 1 && captures[0]?.name === "broken.zip") return { id: params.id, status: "failed", bytes: 0, expected: 30, path: null, error: "got 0 of 30 bytes" };
         if (step < 2 || captures[0]?.name === "slow.zip") return { id: params.id, status: step ? "streaming" : "armed", bytes: step * 10, expected: 30, path: null };
         return { id: params.id, status: "done", bytes: 30, expected: 30, path: "/drive/takeout-001.zip", contentType: "application/zip", seconds: 1.5, sha256: "ab" };
       }
@@ -962,6 +963,14 @@ test("download with stream:true arms a capture in a new tab, navigates it, waits
   assert.equal(result.path, "/drive/takeout-001.zip");
   assert.match(out, /saved \/drive\/takeout-001\.zip \(30 bytes, application\/zip, 1\.5 s\)/);
   assert.ok(browser.statusCalls.slice(1).every(c => c.waitMs > 0));
+  assert.equal(browser.closedCalls.at(-1).tabIds[0], browser.captures[0].tabId);
+});
+
+test("download with stream:true closes its tab when the capture fails", async () => {
+  const { cua, call, browser } = harness();
+  let error;
+  await call(async () => { error = await cua.download("https://files.test/takeout?i=1", { stream: true, name: "broken.zip" }).catch(e => e); });
+  assert.match(String(error?.message), /got 0 of 30 bytes/);
   assert.equal(browser.closedCalls.at(-1).tabIds[0], browser.captures[0].tabId);
 });
 

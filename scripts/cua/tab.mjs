@@ -844,7 +844,9 @@ export function createTabs(ctx) {
   async function download(url, options = {}) {
     if (options.stream) {
       const tab = opened(await ctx.obu("createTab", {}));
-      const result = await streamDownload(tab.id, url, options);
+      let result;
+      try { result = await streamDownload(tab.id, url, options); }
+      catch (error) { await closeTabs([tab.id], {}).catch(() => {}); throw error; }
       if (result.status === "done") await closeTabs([tab.id], {}).catch(() => {});
       return result;
     }

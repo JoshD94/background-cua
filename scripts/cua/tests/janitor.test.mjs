@@ -4,6 +4,7 @@ import { createTabJanitor } from "../janitor.mjs";
 
 function setup() {
   let clock = 0, busy = false, closedCount = 0;
+  const held = new Set();
   const finalized = [];
   const own = [1, 2, 3, 4], active = new Set();
   const request = async (method, params) => {
@@ -12,8 +13,8 @@ function setup() {
     if (method === "obu:finalizeTabs") { finalized.push(params.keep); return {}; }
     throw new Error(method);
   };
-  const janitor = createTabJanitor({ request, idleMs: 1000, now: () => clock, busy: () => busy, onClose: n => { closedCount += n; } });
-  return { janitor, finalized, active, tick: ms => { clock += ms; }, setBusy: v => { busy = v; }, closed: () => closedCount };
+  const janitor = createTabJanitor({ request, idleMs: 1000, now: () => clock, busy: () => busy, holds: id => held.has(id), onClose: n => { closedCount += n; } });
+  return { janitor, finalized, active, held, tick: ms => { clock += ms; }, setBusy: v => { busy = v; }, closed: () => closedCount };
 }
 
 test("agent tabs unused for the idle limit close; handed-off, viewed, claimed and busy cases stay", async () => {
@@ -37,4 +38,16 @@ test("agent tabs unused for the idle limit close; handed-off, viewed, claimed an
   tick(2000);
   assert.equal(await janitor.sweep(), 0);
   assert.ok(janitor.spawned.has(2));
+});
+
+test("a tab holding a download capture stays open while other idle agent tabs close", async () => {
+  const { janitor, finalized, held, tick } = setup();
+  for (const id of [1, 2]) janitor.observe("obu:createTab", {}, { id });
+  held.add(1);
+  tick(2000);
+  assert.equal(await janitor.sweep(), 1);
+  assert.ok(janitor.spawned.has(1));
+  assert.ok(!finalized[0].some(k => k.tabId === 2));
+  held.delete(1);
+  assert.equal(await janitor.sweep(), 1);
 });

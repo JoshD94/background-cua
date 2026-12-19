@@ -4,15 +4,17 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { createRouter } from "../backends.mjs";
 import { createHostOps, dispositionName, pausedFile } from "../host-ops.mjs";
 
-function bridge({ chunks = [Buffer.from("PK\u0003\u0004hello"), Buffer.from(" world")], length = null, hangAfter = Infinity } = {}) {
+function bridge({ chunks = [Buffer.from("PK\u0003\u0004hello"), Buffer.from(" world")], length = null, hangAfter = Infinity, big = null } = {}) {
   const listeners = new Set();
   const calls = [];
   let reads = 0;
   let release = null;
-  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const total = big ? big.count * big.size : chunks.reduce((n, c) => n + c.length, 0);
   const obu = {
     async request(method, params) {
       calls.push({ method, cdp: params?.method, params });
@@ -20,6 +22,7 @@ function bridge({ chunks = [Buffer.from("PK\u0003\u0004hello"), Buffer.from(" wo
       if (params.method === "Fetch.takeResponseBodyAsStream") return { stream: "s1" };
       if (params.method === "IO.read") {
         if (reads >= hangAfter) await new Promise(resolve => { release = resolve; });
+        if (big) return { base64Encoded: true, data: Buffer.alloc(big.size, reads).toString("base64"), eof: ++reads >= big.count };
         const chunk = chunks[reads++];
         return chunk ? { base64Encoded: true, data: chunk.toString("base64"), eof: reads >= chunks.length } : { data: "", eof: true };
       }
@@ -50,6 +53,8 @@ test("only a 200 document that is an attachment or not a web page counts as a fi
   assert.equal(pausedFile({ ...doc(200, { "content-type": "application/zip" }), resourceType: "Script" }), null);
   assert.deepEqual(pausedFile(doc(200, { "content-type": "text/html", "content-disposition": "attachment; filename=r.html", "content-length": "9" })), { filename: "r.html", contentType: "text/html", expected: 9, url: null });
   assert.equal(pausedFile(doc(200, { "content-type": "application/pdf" })).contentType, "application/pdf");
+  assert.equal(pausedFile(doc(200, { "content-type": "text/csv", "content-encoding": "gzip", "content-length": "9" })).expected, null);
+  assert.equal(pausedFile(doc(200, { "content-type": "text/csv", "content-encoding": "identity", "content-length": "9" })).expected, 9);
 });
 
 test("a capture continues web pages, streams the file to disk and checks its size", async () => {
@@ -78,6 +83,44 @@ test("a capture continues web pages, streams the file to disk and checks its siz
     assert.ok(b.calls.some(c => c.cdp === "Fetch.disable"));
     assert.equal(b.listeners.size, 0);
     assert.equal(host.holdsTab({ tabId: 7 }), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("streaming does not keep the chunks it already wrote in memory", async () => {
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc");
+  const b = bridge({ big: { count: 48, size: 4 * 1024 * 1024 } });
+  const dir = tmp();
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    const armed = await host.startTabDownload({ tabId: 5, to: dir });
+    b.pause(5, b.file("r1"));
+    const done = await host.tabDownloadStatus({ id: armed.id, waitMs: 20_000 });
+    assert.equal(done.status, "done");
+    assert.equal(done.bytes, b.total);
+    gc();
+    const grown = process.memoryUsage().heapUsed - before;
+    assert.ok(grown < 48 * 1024 * 1024, `heap grew ${Math.round(grown / 1048576)} MiB while streaming ${b.total / 1048576} MiB`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("two captures of the same file name in one folder keep both files", async () => {
+  const one = bridge(), two = bridge();
+  const dir = tmp();
+  try {
+    const hostA = createHostOps({ obu: one.obu, ocu: {}, secrets: { close() {} } });
+    const hostB = createHostOps({ obu: two.obu, ocu: {}, secrets: { close() {} } });
+    const a = await hostA.startTabDownload({ tabId: 1, to: dir });
+    const b = await hostB.startTabDownload({ tabId: 2, to: dir });
+    one.pause(1, one.file("r1"));
+    two.pause(2, two.file("r2"));
+    const [va, vb] = await Promise.all([hostA.tabDownloadStatus({ id: a.id, waitMs: 2000 }), hostB.tabDownloadStatus({ id: b.id, waitMs: 2000 })]);
+    assert.equal(va.status, "done");
+    assert.equal(vb.status, "done");
+    assert.deepEqual(readdirSync(dir).sort(), ["takeout-001 (1).zip", "takeout-001.zip"]);
+    assert.ok(one.calls.some(c => c.cdp === "Fetch.failRequest"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
