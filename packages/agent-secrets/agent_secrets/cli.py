@@ -192,7 +192,7 @@ def main(argv=None):
             cmd_test_item(a)
         elif a.cmd == "launchd":
             cmd_launchd(a)
-    except (Refused, VaultError, store.StoreError, privileged.PrivilegedError) as e:
+    except (Refused, VaultError, store.StoreError, OSError) as e:
         print("refused: %s" % e, file=sys.stderr)
         sys.exit(2)
 

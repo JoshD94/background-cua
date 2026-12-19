@@ -1,9 +1,15 @@
+import inspect
+import re
 import time
 
 from . import audit, brave_store, config, targets, totp, uri_match
 from .vault import VaultError, VaultPool
 
 FIELDS = ("username", "password", "totp")
+WORK_BASE_DOMAINS = frozenset({"alorawork.com"})
+PERSONAL_VAULT_ORDER = {"personal": 0, "brave": 1, "bitwarden": 2, "alora": 3}
+WORK_VAULT_ORDER = {"alora": 0, "bitwarden": 1, "personal": 2, "brave": 3}
+WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 
 class Refused(Exception):
@@ -12,6 +18,96 @@ class Refused(Exception):
 
 def _is_url(s):
     return "://" in s or ("." in s and " " not in s and "/" in s)
+
+
+def _supports_kwarg(fn, name):
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in params)
+
+
+def _accepts_positional(fn, count):
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    pos = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(pos) >= count
+
+
+def _query_target(query):
+    s = (query or "").strip()
+    if not s or " " in s or "." not in s:
+        return None
+    url = s if "://" in s else "https://" + s
+    p = uri_match.parse(url)
+    if not p or not p["host"] or "." not in p["host"]:
+        return None
+    return {"url": url}, p["host"]
+
+
+def _is_work_context(host=None, query=None):
+    if host:
+        return any(uri_match.same_base_domain(host, d) for d in WORK_BASE_DOMAINS)
+    q = (query or "").lower()
+    return "alora" in q
+
+
+def _vault_rank(item, host=None, query=None):
+    v = item.get("_vault") or "personal"
+    order = WORK_VAULT_ORDER if _is_work_context(host, query) else PERSONAL_VAULT_ORDER
+    return order.get(v, 4)
+
+
+def _query_terms(query, host=None):
+    q = (query or "").strip().lower()
+    terms = set()
+    if host:
+        for d in uri_match.equivalent_domains(host):
+            lbl = uri_match.domain_label(d)
+            if len(lbl) >= 3:
+                terms.add(lbl)
+        lbl = uri_match.domain_label(host)
+        if len(lbl) >= 3:
+            terms.add(lbl)
+    elif q:
+        for group in uri_match.EQUIVALENT_DOMAINS:
+            labels = {uri_match.domain_label(d) for d in group if len(uri_match.domain_label(d)) >= 3}
+            if q in labels:
+                terms.update(labels)
+    return terms
+
+
+def _equiv_targets(query):
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    targets_out = []
+    for group in uri_match.EQUIVALENT_DOMAINS:
+        labels = {uri_match.domain_label(d) for d in group if len(uri_match.domain_label(d)) >= 3}
+        if q in labels:
+            for d in group:
+                targets_out.append({"url": "https://" + d})
+    return targets_out
+
+
+def _name_matches_label(name, labels):
+    if not name or not labels:
+        return False
+    low = name.lower()
+    words = [w for w in WORD_SPLIT_RE.split(low) if w]
+    compact = "".join(words)
+    for lbl in labels:
+        if lbl in words or compact == lbl or compact.startswith(lbl):
+            return True
+    return False
 
 
 class Broker:
@@ -35,10 +131,9 @@ class Broker:
         fid = item.get("folderId")
         if not fid:
             return None
-        try:
+        if _accepts_positional(self.vault.folder_name, 2):
             return self.vault.folder_name(fid, item.get("_vault"))
-        except TypeError:
-            return self.vault.folder_name(fid)
+        return self.vault.folder_name(fid)
 
     def _allowed(self, item):
         if item.get("type") != 1 or item.get("deletedDate"):
@@ -61,8 +156,13 @@ class Broker:
                 keys.add((host.lower(), user))
         return keys
 
-    def _logins(self, refresh=False):
-        bw_items = [i for i in self.vault.items(refresh=refresh) if self._allowed(i)]
+    def _logins(self, refresh=False, include_folders=False):
+        need_folders = include_folders or self.cfg.get("allowed_folders") is not None
+        if _supports_kwarg(self.vault.items, "include_folders"):
+            raw_items = self.vault.items(refresh=refresh, include_folders=need_folders)
+        else:
+            raw_items = self.vault.items(refresh=refresh)
+        bw_items = [i for i in raw_items if self._allowed(i)]
         if not self.cfg.get("brave_passwords", True):
             return bw_items
         brave_items = brave_store.list_items(self.cfg)
@@ -96,21 +196,64 @@ class Broker:
             out["username"] = login.get("username")
         return out
 
-    def list_credentials(self, query=None, url=None):
-        items = self._logins()
+    def _resync(self, include_folders=False):
+        if hasattr(self.vault, "sync_if_stale"):
+            self.vault.sync_if_stale()
+        elif hasattr(self.vault, "sync"):
+            self.vault.sync()
+        return self._logins(refresh=True, include_folders=include_folders)
+
+    def _filter_credentials(self, items, query=None, url=None):
+        default = self.cfg["default_match"]
+        qt = _query_target(query) if query else None
+        q_target, q_host = qt if qt else (None, None)
+        u_target = {"url": url if "://" in url else "https://" + url} if url else None
+        u_host = _hostname(u_target["url"]) if u_target else None
+        rank_host = u_host or q_host
+        rank_target = u_target or q_target
+
         if query:
-            q = query.lower()
-            items = [i for i in items if q in (i.get("name") or "").lower()
-                     or any(q in (u.get("uri") or "").lower() for u in (i.get("login") or {}).get("uris") or [])]
-        if url:
-            t = {"url": url if "://" in url else "https://" + url}
-            items = [i for i in items if uri_match.item_matches(i, t, self.cfg["default_match"])]
-        return [self._public(i) for i in sorted(items, key=lambda i: (i.get("name") or "").lower())]
+            q = query.strip().lower()
+            terms = _query_terms(q, q_host)
+            equiv_ts = [] if q_target else _equiv_targets(q)
+            matched = []
+            for i in items:
+                name = (i.get("name") or "").lower()
+                uris = [u.get("uri") or "" for u in (i.get("login") or {}).get("uris") or []]
+                if q in name or any(q in u.lower() for u in uris):
+                    matched.append(i)
+                elif q_target and uri_match.item_matches(i, q_target, default):
+                    matched.append(i)
+                elif equiv_ts and any(uri_match.item_matches(i, et, default) for et in equiv_ts):
+                    matched.append(i)
+                elif terms and _name_matches_label(name, terms):
+                    matched.append(i)
+            items = matched
+        if u_target:
+            items = [i for i in items if uri_match.item_matches(i, u_target, default)]
+        if not query and not url:
+            return sorted(items, key=lambda i: (i.get("name") or "").lower())
+        q_low = (query or "").strip().lower()
+
+        def sort_key(i):
+            strength = uri_match.match_strength(i, rank_target, default) if rank_target else 0
+            exact_name = 1 if q_low and (i.get("name") or "").strip().lower() == q_low else 0
+            return (_vault_rank(i, rank_host, query), -exact_name, -strength, (i.get("name") or "").lower())
+
+        return sorted(items, key=sort_key)
+
+    def list_credentials(self, query=None, url=None):
+        items = self._filter_credentials(self._logins(include_folders=True), query, url)
+        if not items and (query or url):
+            items = self._filter_credentials(self._resync(include_folders=True), query, url)
+        return [self._public(i) for i in items]
 
     def _select(self, selector, match_target):
         default = self.cfg["default_match"]
-        for refresh in (False, True):
-            items = self._logins(refresh=refresh)
+        cands = []
+        scored = []
+        for attempt in (0, 1):
+            items = self._logins(refresh=False) if attempt == 0 else self._resync()
             if selector and not _is_url(selector):
                 s = selector.lower()
                 cands = [i for i in items if i["id"].lower() == s] or \
@@ -120,17 +263,30 @@ class Broker:
                 cands = [i for i in items if uri_match.item_matches(i, sel_t, default)]
             else:
                 cands = list(items)
-            if cands or not selector:
+            scored = [(uri_match.match_strength(i, match_target, default), i) for i in cands]
+            scored = [(s, i) for s, i in scored if s > 0]
+            if scored:
                 break
         if not cands:
             raise Refused("no vault item matches %r" % selector if selector else "the vault has no login items")
-        matching = [i for i in cands if uri_match.item_matches(i, match_target, default)]
         where = match_target.get("url") or ("app " + str(match_target.get("app_id")))
-        if not matching:
+        if not scored:
             if selector and len(cands) == 1:
                 raise Refused("item %r is not registered for %s; refused (phishing guard)"
                               % (cands[0].get("name"), _host(where)))
             raise Refused("no vault item is registered for %s" % _host(where))
+        if len(scored) > 1:
+            best_strength = max(s for s, _ in scored)
+            matching = [i for s, i in scored if s == best_strength]
+        else:
+            matching = [scored[0][1]]
+        if len(matching) > 1:
+            target_host = _hostname(match_target.get("url") or "")
+            best_rank = min(_vault_rank(i, target_host) for i in matching)
+            preferred = [i for i in matching if _vault_rank(i, target_host) == best_rank]
+            if len(preferred) == 1:
+                return preferred[0]
+            matching = preferred
         if len(matching) > 1:
             names = ", ".join(sorted("%s (%s)" % (i.get("name"), i["id"]) for i in matching))
             raise Refused("several items match %s: %s. Pass item=<id>." % (_host(where), names))
@@ -231,9 +387,9 @@ class Broker:
             except totp.TotpError as e:
                 if str(e) != "steam":
                     raise
-                try:
+                if _accepts_positional(self.vault.totp_via_cli, 2):
                     v = self.vault.totp_via_cli(item["id"], item.get("_vault"))
-                except TypeError:
+                else:
                     v = self.vault.totp_via_cli(item["id"])
             secret = False
         else:
