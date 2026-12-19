@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { downloadTarget } from "./downloads.mjs";
@@ -11,6 +11,16 @@ const FIELDS = /^(username|password|totp|field:.+)$/;
 
 function originOf(url) {
   try { return new URL(url).origin; } catch { return null; }
+}
+
+function hashFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", chunk => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
 }
 
 function ffmpegPath() {
@@ -223,7 +233,7 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     await obu.request("detach", { tabId: state.tabId }).catch(() => {});
     if (status !== "done") {
       await closeFile(state);
-      if (state.partial) for (const file of [state.partial, path.join(path.dirname(state.partial), `._${path.basename(state.partial)}`)]) rmSync(file, { force: true });
+      if (state.partial && !state.preservePartial) for (const file of [state.partial, path.join(path.dirname(state.partial), `._${path.basename(state.partial)}`)]) rmSync(file, { force: true });
     }
     for (const wake of state.waiters.splice(0)) wake();
     setTimeout(() => tabDownloads.delete(state.id), 30 * 60_000).unref();
@@ -232,10 +242,18 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
   function openFile(state, file) {
     Object.assign(state, { contentType: file.contentType, expected: file.expected, url: file.url, filename: file.filename });
     state.path = downloadTarget(state.options, { filename: file.filename, contentType: file.contentType, finalUrl: file.url });
-    state.partial = `${state.path}.${state.id}.partial`;
     mkdirSync(path.dirname(state.path), { recursive: true });
-    state.out = createWriteStream(state.partial, { flags: "wx" });
-    state.hash = createHash("sha256");
+    if (state.resumeFrom) {
+      if (file.expected == null || state.resumeSize >= file.expected) throw new Error(`cannot resume ${state.resumeFrom} (${state.resumeSize} bytes) for file of ${file.expected ?? "unknown"} bytes`);
+      state.partial = state.resumeFrom;
+      state.bytes = state.resumeSize;
+      state.out = createWriteStream(state.partial, { flags: "a" });
+      state.hash = null;
+    } else {
+      state.partial = `${state.path}.${state.id}.partial`;
+      state.out = createWriteStream(state.partial, { flags: "wx" });
+      state.hash = createHash("sha256");
+    }
     state.outError = new Promise((_, reject) => state.out.once("error", error => reject(fileError(error))));
     state.outError.catch(() => {});
   }
@@ -250,7 +268,7 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
         catch (error) { if (error?.fromFile) throw error; return String(error?.message ?? error); }
         if (chunk.data) {
           const bytes = Buffer.from(chunk.data, chunk.base64Encoded ? "base64" : "utf8");
-          state.hash.update(bytes);
+          if (state.hash) state.hash.update(bytes);
           state.bytes += bytes.length;
           if (!state.out.write(bytes)) await Promise.race([new Promise(resolve => state.out.once("drain", resolve)), state.outError]);
         }
@@ -268,7 +286,7 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     if (state.expected != null && state.bytes !== state.expected) throw new Error(`got ${state.bytes} of ${state.expected} bytes`);
     if (!state.options.overwrite && existsSync(state.path)) state.path = downloadTarget(state.options, { filename: state.filename, contentType: state.contentType, finalUrl: state.url });
     renameSync(state.partial, state.path);
-    state.sha256 = state.hash.digest("hex");
+    state.sha256 = state.hash ? state.hash.digest("hex") : await hashFile(state.path);
     return "done";
   }
 
@@ -316,6 +334,10 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     const file = pausedFile(paused);
     if (state.status === "armed") {
       if (!file || file.rangeStart != null) return proceed();
+      if (state.resumeFrom) {
+        cdpOn(tabId, "Fetch.failRequest", { requestId: paused.requestId, errorReason: "Aborted" }).catch(() => {});
+        return runDownloadStep(state, () => { openFile(state, file); return resumeTabDownload(state, "resuming partial file"); });
+      }
       return runDownloadStep(state, () => { openFile(state, file); return pumpOrResume(state, paused); });
     }
     if (state.status !== "resuming") return proceed();
@@ -337,11 +359,18 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     return proceed();
   }
 
-  async function startTabDownload({ tabId, to = null, name = null, overwrite = false, timeoutMs = 10 * 60_000, chunkBytes = 8 * 1024 * 1024, readTimeoutMs = 120_000, resumes = 8, resumeDelayMs = 2000 }) {
+  async function startTabDownload({ tabId, to = null, name = null, overwrite = false, resumeFrom = null, timeoutMs = 10 * 60_000, chunkBytes = 8 * 1024 * 1024, readTimeoutMs = 120_000, resumes = 8, resumeDelayMs = 2000 }) {
     if (!Number.isSafeInteger(tabId)) throw new Error("captureDownload needs a tab id");
     for (const other of tabDownloads.values()) if (other.tabId === tabId && !DOWNLOAD_DONE.has(other.status)) throw new Error(`tab ${tabId} already has download capture ${other.id} armed; cancel it first`);
+    let resumeSize = 0;
+    if (resumeFrom != null) {
+      if (typeof resumeFrom !== "string" || !resumeFrom) throw new Error("resumeFrom must be a file path");
+      const info = statSync(resumeFrom);
+      if (!info.isFile() || info.size <= 0) throw new Error(`resumeFrom must be a non-empty file: ${resumeFrom}`);
+      resumeSize = info.size;
+    }
     const id = `dl-${tabId}-${Date.now().toString(36)}`;
-    const state = { id, tabId, status: "armed", options: { to, name, overwrite }, chunkBytes, readTimeoutMs, timeoutMs, maxResumes: resumes, resumeDelayMs, resumes: 0, stalls: 0, lastBreakBytes: -1, bytes: 0, expected: null, path: null, contentType: null, startedAt: Date.now(), waiters: [], unsubscribe: () => {} };
+    const state = { id, tabId, status: "armed", options: { to, name, overwrite }, resumeFrom, resumeSize, preservePartial: resumeFrom != null, chunkBytes, readTimeoutMs, timeoutMs, maxResumes: resumes, resumeDelayMs, resumes: 0, stalls: 0, lastBreakBytes: -1, bytes: resumeSize, expected: null, path: null, contentType: null, startedAt: Date.now(), waiters: [], unsubscribe: () => {} };
     tabDownloads.set(id, state);
     state.unsubscribe = obu.onNotification(message => {
       const p = message.params ?? {};
