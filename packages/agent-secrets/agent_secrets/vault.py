@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import json
@@ -42,6 +43,7 @@ class Vault:
         self.lock_file = os.path.join(self.state, "bw%s.lock" % suffix)
         self._items = None
         self._folders = None
+        self._last_sync_at = 0
 
     def _secret_key(self, kind):
         if self.name:
@@ -170,9 +172,11 @@ class Vault:
 
     def _sync_locked(self, key):
         self._run(["sync"], env={"BW_SESSION": key}, timeout=120)
+        now = _now()
         sess = self._read_session() or {}
-        sess["last_sync"] = _now()
+        sess["last_sync"] = now
         self._write_session(sess)
+        self._last_sync_at = now
         self._items = None
         self._folders = None
 
@@ -180,6 +184,14 @@ class Vault:
         key = self.unlock()
         with self._locked():
             self._sync_locked(key)
+
+    def sync_if_stale(self, min_age_seconds=15):
+        sess = self._read_session() or {}
+        last = max(self._last_sync_at, sess.get("last_sync") or 0)
+        if last and (_now() - last) < min_age_seconds:
+            return False
+        self.sync()
+        return True
 
     def lock(self):
         with self._locked():
@@ -204,17 +216,41 @@ class Vault:
             return "synced"
         return "unlocked, idle %d min" % (idle // 60)
 
+    def _fast_key(self):
+        sess = self._read_session()
+        if not sess or not sess.get("key"):
+            return None
+        idle = _now() - sess.get("last_used", 0)
+        if idle < max(60, (self.cfg["lock_after_minutes"] - 2) * 60):
+            sess["last_used"] = _now()
+            self._write_session(sess)
+            return sess["key"]
+        return None
+
+    def _fetch_items_and_folders(self, key):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_items = pool.submit(self._run, ["list", "items"], {"BW_SESSION": key}, 120)
+            f_folders = pool.submit(self._run, ["list", "folders"], {"BW_SESSION": key}, 60)
+            raw = json.loads(f_items.result())
+            folders = {f["id"]: f["name"] for f in json.loads(f_folders.result())}
+        tag = self.name or "personal"
+        for item in raw:
+            item["_vault"] = tag
+        return raw, folders
+
     def items(self, refresh=False):
         if self._items is None or refresh:
+            key = self._fast_key()
+            if key:
+                try:
+                    with self._locked():
+                        self._items, self._folders = self._fetch_items_and_folders(key)
+                    return self._items
+                except VaultError:
+                    pass
             key = self.unlock()
             with self._locked():
-                raw = json.loads(self._run(["list", "items"], env={"BW_SESSION": key}, timeout=120))
-                tag = self.name or "personal"
-                for item in raw:
-                    item["_vault"] = tag
-                self._items = raw
-                self._folders = {f["id"]: f["name"] for f in json.loads(
-                    self._run(["list", "folders"], env={"BW_SESSION": key}))}
+                self._items, self._folders = self._fetch_items_and_folders(key)
         return self._items
 
     def folder_name(self, folder_id):
@@ -285,9 +321,13 @@ class VaultPool:
         return active
 
     def items(self, refresh=False):
+        active = self._active_vaults()
+        if len(active) <= 1:
+            return active[0].items(refresh=refresh) if active else []
         merged = []
-        for v in self._active_vaults():
-            merged.extend(v.items(refresh=refresh))
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            for chunk in pool.map(lambda v: v.items(refresh=refresh), active):
+                merged.extend(chunk)
         return merged
 
     def folder_name(self, folder_id, vault_name=None):
@@ -299,12 +339,44 @@ class VaultPool:
         return self._by_name(vault_name).totp_via_cli(item_id)
 
     def unlock(self):
-        for v in self._active_vaults():
-            v.unlock()
+        active = self._active_vaults()
+        if len(active) <= 1:
+            for v in active:
+                v.unlock()
+            return
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            list(pool.map(lambda v: v.unlock(), active))
 
     def sync(self):
-        for v in self._active_vaults():
-            v.sync()
+        active = self._active_vaults()
+        if len(active) <= 1:
+            for v in active:
+                v.sync()
+            return
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            list(pool.map(lambda v: v.sync(), active))
+
+    def sync_if_stale(self, min_age_seconds=15):
+        active = self._active_vaults()
+        if not active:
+            return False
+
+        def _one(v):
+            try:
+                return v.sync_if_stale(min_age_seconds), None
+            except VaultError as e:
+                return False, e
+
+        if len(active) == 1:
+            synced, err = _one(active[0])
+            if err:
+                raise err
+            return synced
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            results = list(pool.map(_one, active))
+        if all(err is not None for _, err in results):
+            raise results[0][1]
+        return any(synced for synced, _ in results)
 
     def lock(self):
         for v in [self.primary] + self.extras:
@@ -319,25 +391,29 @@ class VaultPool:
         return "; ".join(parts)
 
     def status(self):
-        st = self.primary.status()
-        extra_names = [v.name for v in self.extras]
-        st["credentials_stored"] = store.status(extra_names)
-        extra_status = []
-        for v in self.extras:
-            if v.configured():
-                try:
-                    vs = v.status()
-                    extra_status.append({
-                        "name": v.name,
-                        "status": vs.get("status"),
-                        "server": vs.get("server"),
-                        "last_sync": vs.get("last_sync"),
-                        "configured": True,
-                    })
-                except VaultError as e:
-                    extra_status.append({"name": v.name, "server": v.server_url, "configured": True, "error": str(e)})
-            else:
-                extra_status.append({"name": v.name, "server": v.server_url, "configured": False, "status": "not_configured"})
+        configured_extras = [v for v in self.extras if v.configured()]
+        with ThreadPoolExecutor(max_workers=1 + len(configured_extras)) as pool:
+            f_primary = pool.submit(self.primary.status)
+            f_extras = {v.name: pool.submit(v.status) for v in configured_extras}
+            st = f_primary.result()
+            extra_names = [v.name for v in self.extras]
+            st["credentials_stored"] = store.status(extra_names)
+            extra_status = []
+            for v in self.extras:
+                if v.configured():
+                    try:
+                        vs = f_extras[v.name].result()
+                        extra_status.append({
+                            "name": v.name,
+                            "status": vs.get("status"),
+                            "server": vs.get("server"),
+                            "last_sync": vs.get("last_sync"),
+                            "configured": True,
+                        })
+                    except VaultError as e:
+                        extra_status.append({"name": v.name, "server": v.server_url, "configured": True, "error": str(e)})
+                else:
+                    extra_status.append({"name": v.name, "server": v.server_url, "configured": False, "status": "not_configured"})
         st["extra_vaults"] = extra_status
         st["brave_passwords"] = brave_store.status(self.cfg)
         return st
