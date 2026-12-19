@@ -932,6 +932,9 @@ test("calling a tab property like a method gets a precise hint", async () => {
   let error;
   try { const t = { url: "https://x.test/" }; t.url(); } catch (e) { error = e; }
   assert.match(notFunctionHint(error), /\.url is a property \(the page URL string\), not a method/);
+  let inline;
+  try { ({ title: "x" }).title(); } catch (e) { inline = e; }
+  assert.match(notFunctionHint(inline), /\.title is a property/);
   assert.equal(notFunctionHint(new TypeError("foo is not a function")), null);
   assert.equal(notFunctionHint(new Error("t.url is not a function")), null);
 });
