@@ -58,6 +58,11 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
   saves to the Mac's `~/Downloads/cua/` with no save dialog → `{ path, size, contentType }` (`text: true` adds the
   text; from Yoga `scp mac:'<path>' .`). A `goto`/`open` that lands on a download is stopped before any dialog and
   saved the same way. Google export URLs rate-limit (HTTP 429) after a few quick calls: space them out.
+- Big or login-gated files (Google Takeout, bank exports): `cua.download(url, { stream: true, to })` arms a capture
+  in a new tab, lets Brave follow the redirects and re-auth itself, and streams the body straight to `to` (never
+  memory, never `~/Downloads`) with a size and sha256 check. When the site asks you to sign in again first:
+  `dl = await tab.captureDownload({ to }); await tab.goto(url)`, finish the login in that tab, then `await dl.wait()`
+  (call it again in later cua calls until `status` is `done`; `dl.cancel()` removes the partial file).
 - `cua.getTab(id)` on his tab never moves it into the agent group.
 
 ## Credentials (never see a secret)

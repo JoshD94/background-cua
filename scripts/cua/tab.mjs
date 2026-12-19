@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
+import { downloadTarget } from "./downloads.mjs";
 import { keyEvents, typingCommands } from "./keys.mjs";
 import { compactText, findSubmit, imageSize, loginFields, pickElement, tabRole, textChanges } from "./elements.mjs";
 import { runPilot } from "./pilot.mjs";
@@ -191,30 +192,6 @@ async function pageAim(timeoutMs, interactive) {
   }
 }
 const MODIFIER_BITS = { alt: 1, option: 1, opt: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
-
-const TYPE_EXTENSIONS = { "text/html": ".html", "text/plain": ".txt", "text/csv": ".csv", "application/pdf": ".pdf", "application/json": ".json", "application/zip": ".zip", "image/png": ".png", "image/jpeg": ".jpg" };
-
-export const downloadsDir = () => process.env.CUA_DOWNLOADS_DIR || path.join(os.homedir(), "Downloads", "cua");
-
-export function downloadTarget(options, remote) {
-  const urlName = (() => { try { return decodeURIComponent(new URL(remote.finalUrl ?? remote.url).pathname.split("/").pop() ?? ""); } catch { return ""; } })();
-  const clean = name => String(name ?? "").replace(/[\/\0:]+/g, "_").replace(/^\.+/, "").trim().slice(0, 180);
-  const base = clean(options.name) || clean(remote.filename) || clean(urlName) || "download";
-  const ext = TYPE_EXTENSIONS[String(remote.contentType ?? "").split(";")[0].trim().toLowerCase()];
-  const name = path.extname(base) || !ext || options.name ? base : `${base}${ext}`;
-  let dir = downloadsDir(), file = name;
-  if (options.to) {
-    const to = String(options.to).replace(/^~(?=$|\/)/, os.homedir());
-    const isDir = to.endsWith("/") || (existsSync(to) && statSync(to).isDirectory()) || !path.extname(to);
-    if (isDir) dir = to; else { dir = path.dirname(to); file = path.basename(to); }
-  }
-  let target = path.resolve(dir, file);
-  if (!options.overwrite) {
-    const ext = path.extname(file), stem = file.slice(0, file.length - ext.length);
-    for (let i = 1; existsSync(target); i++) target = path.resolve(dir, `${stem} (${i})${ext}`);
-  }
-  return target;
-}
 
 function mouseModifiers(value) {
   if (value == null) return 0;
@@ -685,7 +662,8 @@ export function createTabs(ctx) {
       press,
       type,
       clickAt,
-      download: (url, options = {}) => download(url ?? known.url, options),
+      download: (url, options = {}) => options.stream ? streamDownload(tabId, url ?? known.url, options) : download(url ?? known.url, options),
+      captureDownload: options => captureDownload(tabId, options),
       async evaluate(expression, ...args) {
         if (typeof expression === "function") expression = `(${expression})(...${JSON.stringify(args)})`;
         else if (typeof expression !== "string") throw new Error("tab.evaluate takes a JavaScript string or a function; it runs in the page, so pass cua values as extra arguments: tab.evaluate((sel) => document.querySelector(sel)?.textContent, \"h1\")");
@@ -864,6 +842,14 @@ export function createTabs(ctx) {
   }
 
   async function download(url, options = {}) {
+    if (options.stream) {
+      const tab = opened(await ctx.obu("createTab", {}));
+      let result;
+      try { result = await streamDownload(tab.id, url, options); }
+      catch (error) { await closeTabs([tab.id], {}).catch(() => {}); throw error; }
+      if (result.status === "done") await closeTabs([tab.id], {}).catch(() => {});
+      return result;
+    }
     if (typeof url !== "string" || !/^(https?|data):/i.test(url)) throw new Error(`download(url) needs an http(s) or data: URL, got ${inspect(url, { depth: 1 })}`);
     const timeoutMs = options.timeoutMs ?? 60_000;
     const remote = /^data:/i.test(url) ? dataUrl(url) : await ctx.obu("fetchResource", { url, timeoutMs, ...(options.maxBytes ? { maxBytes: options.maxBytes } : {}) }, timeoutMs + 10_000);
@@ -877,6 +863,38 @@ export function createTabs(ctx) {
     if (options.emit === false) return saved;
     ctx.write(`saved ${file} (${bytes.length} bytes${remote.contentType ? `, ${remote.contentType.split(";")[0]}` : ""})`, "cua.download");
     return ctx.echo(saved);
+  }
+
+  const DOWNLOAD_ENDED = new Set(["done", "failed", "cancelled"]);
+
+  async function captureDownload(tabId, options = {}) {
+    if (!isObject(options)) throw new Error("tab.captureDownload(options) takes { to, name, overwrite, timeoutMs }");
+    const started = await ctx.host("startTabDownload", { tabId, to: options.to ?? null, name: options.name ?? null, overwrite: options.overwrite === true, timeoutMs: options.timeoutMs ?? 10 * 60_000 }, 20_000);
+    const id = started.id;
+    const status = (waitMs = 0) => ctx.host("tabDownloadStatus", { id, waitMs }, waitMs + 10_000);
+    async function wait(waitOptions = {}) {
+      const budget = waitBudget(waitOptions.timeoutMs ?? 6 * 3600_000, ctx.budget?.() ?? Infinity, 5000);
+      const deadline = Date.now() + budget.ms;
+      let view = await status();
+      while (!DOWNLOAD_ENDED.has(view.status) && Date.now() < deadline) view = await status(Math.min(30_000, Math.max(0, deadline - Date.now())));
+      if (view.status === "failed" || view.status === "cancelled") throw Object.assign(new Error(`download capture ${id} ${view.status}${view.error ? `: ${view.error}` : ""}; nothing saved`), { cuaSource: "page" });
+      if (view.status !== "done") {
+        if (waitOptions.emit !== false) ctx.write(`(download ${id} ${view.status}: ${view.bytes}${view.expected ? ` of ${view.expected}` : ""} bytes so far${budget.note}; call wait() again in the next cua call)`, "cua.download");
+        return view;
+      }
+      if (waitOptions.emit !== false) ctx.write(`saved ${view.path} (${view.bytes} bytes${view.contentType ? `, ${view.contentType.split(";")[0]}` : ""}, ${view.seconds} s)`, "cua.download");
+      return view;
+    }
+    return Object.freeze({ id, status: () => status(), wait, cancel: () => ctx.host("cancelTabDownload", { id }, 60_000) });
+  }
+
+  async function streamDownload(tabId, url, options = {}) {
+    if (typeof url !== "string" || !/^https?:/i.test(url)) throw new Error(`download(url, { stream: true }) needs an http(s) URL, got ${inspect(url, { depth: 1 })}`);
+    const capture = await captureDownload(tabId, options);
+    try { await ctx.obu("navigate", { tabId, url, timeoutMs: 5000 }, 10_000); }
+    catch (error) { await capture.cancel().catch(() => {}); throw error; }
+    const view = await capture.wait({ timeoutMs: options.timeoutMs, emit: options.emit });
+    return view.status === "done" ? view : { ...view, capture };
   }
 
   async function savedDownload(blocked, options = {}) {

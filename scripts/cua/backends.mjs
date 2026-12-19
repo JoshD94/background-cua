@@ -149,7 +149,8 @@ export class ObuBackend {
     this.connectRetryMs = connectRetryMs;
     this.socket = null;
     this.socketPath = null;
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.buffered = 0;
     this.nextId = 1;
     this.pending = new Map();
     this.connecting = null;
@@ -197,7 +198,7 @@ export class ObuBackend {
       });
       socket.on("data", chunk => this.#onData(chunk));
       socket.on("close", () => {
-        if (this.socket === socket) this.socket = null;
+        if (this.socket === socket) { this.socket = null; this.chunks = []; this.buffered = 0; }
         for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("Browser bridge socket closed")); }
         this.pending.clear();
       });
@@ -205,12 +206,17 @@ export class ObuBackend {
   }
 
   #onData(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    while (this.buffer.length >= 4) {
-      const length = this.buffer.readUInt32LE(0);
-      if (this.buffer.length < 4 + length) return;
-      const payload = this.buffer.subarray(4, 4 + length);
-      this.buffer = this.buffer.subarray(4 + length);
+    this.chunks.push(chunk);
+    this.buffered += chunk.length;
+    while (this.buffered >= 4) {
+      if (this.chunks[0].length < 4) this.chunks = [Buffer.concat(this.chunks, this.buffered)];
+      const length = this.chunks[0].readUInt32LE(0);
+      if (this.buffered < 4 + length) return;
+      const frame = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.buffered);
+      const payload = frame.subarray(4, 4 + length);
+      const rest = frame.subarray(4 + length);
+      this.chunks = rest.length ? [rest] : [];
+      this.buffered = rest.length;
       let message;
       try { message = JSON.parse(payload.toString("utf8")); } catch { continue; }
       const pending = message?.id !== undefined ? this.pending.get(String(message.id)) : undefined;
@@ -317,7 +323,10 @@ export function createRouter({ ocu, obu, host, appLocks = null, shield = createS
         return host[name](params);
       }
       if (backend !== "obu") throw new Error(`Unknown backend request ${method}`);
-      if (name === "detach") attached.delete(params.tabId);
+      if (name === "detach") {
+        attached.delete(params.tabId);
+        if (host.holdsTab?.(params)) return { kept: "download capture" };
+      }
       const result = await obu.request(name, params, timeoutMs ?? 15_000);
       if (name === "attach") attached.add(params.tabId);
       if (name === "finalizeTabs") attached.clear();

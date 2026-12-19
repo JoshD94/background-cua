@@ -91,6 +91,8 @@ function fakeBrowser() {
   const closedCalls = [];
   const batches = [];
   const pageScripts = {};
+  const captures = [];
+  const statusCalls = [];
   const browser = {
     navigateLater(url, ms) { const tab = browser.current; tab.status = "loading"; setTimeout(() => { load(tab, url); }, ms); },
   };
@@ -212,10 +214,22 @@ function fakeBrowser() {
       if (name === "isSealed") return false;
       if (name === "sessionAlive") return alive.has(params.session);
       if (name === "unseal") return true;
+      if (name === "startTabDownload") {
+        captures.push(params);
+        return { id: `dl-${params.tabId}`, status: "armed" };
+      }
+      if (name === "tabDownloadStatus") {
+        const step = statusCalls.length;
+        statusCalls.push(params);
+        if (step >= 1 && captures[0]?.name === "broken.zip") return { id: params.id, status: "failed", bytes: 0, expected: 30, path: null, error: "got 0 of 30 bytes" };
+        if (step < 2 || captures[0]?.name === "slow.zip") return { id: params.id, status: step ? "streaming" : "armed", bytes: step * 10, expected: 30, path: null };
+        return { id: params.id, status: "done", bytes: 30, expected: 30, path: "/drive/takeout-001.zip", contentType: "application/zip", seconds: 1.5, sha256: "ab" };
+      }
+      if (name === "cancelTabDownload") return { id: params.id, status: "cancelled" };
     }
     throw new Error(`unexpected ${method}`);
   }
-  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, pageScripts, set findSupported(v) { findSupported = v; }, set blankFailures(v) { blankFailures = v; } };
+  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, pageScripts, captures, statusCalls, set findSupported(v) { findSupported = v; }, set blankFailures(v) { blankFailures = v; } };
 }
 
 function harness({ budget, recipes = createRecipes({ file: "off" }) } = {}) {
@@ -937,4 +951,38 @@ test("calling a tab property like a method gets a precise hint", async () => {
   assert.match(notFunctionHint(inline), /\.title is a property/);
   assert.equal(notFunctionHint(new TypeError("foo is not a function")), null);
   assert.equal(notFunctionHint(new Error("t.url is not a function")), null);
+});
+
+test("download with stream:true arms a capture in a new tab, navigates it, waits and closes the tab", async () => {
+  const { cua, call, browser } = harness();
+  let result;
+  const out = await call(async () => { result = await cua.download("https://files.test/takeout?i=1", { stream: true, to: "/drive/" }); });
+  assert.equal(browser.captures.length, 1);
+  assert.equal(browser.captures[0].to, "/drive/");
+  assert.equal(result.status, "done");
+  assert.equal(result.path, "/drive/takeout-001.zip");
+  assert.match(out, /saved \/drive\/takeout-001\.zip \(30 bytes, application\/zip, 1\.5 s\)/);
+  assert.ok(browser.statusCalls.slice(1).every(c => c.waitMs > 0));
+  assert.equal(browser.closedCalls.at(-1).tabIds[0], browser.captures[0].tabId);
+});
+
+test("download with stream:true closes its tab when the capture fails", async () => {
+  const { cua, call, browser } = harness();
+  let error;
+  await call(async () => { error = await cua.download("https://files.test/takeout?i=1", { stream: true, name: "broken.zip" }).catch(e => e); });
+  assert.match(String(error?.message), /got 0 of 30 bytes/);
+  assert.equal(browser.closedCalls.at(-1).tabIds[0], browser.captures[0].tabId);
+});
+
+test("captureDownload hands back a handle whose wait reports progress when the call runs out of time", async () => {
+  const { cua, call, browser } = harness({ budget: () => 5500 });
+  let view;
+  const out = await call(async () => {
+    const tab = await cua.open("https://shop.test/");
+    const capture = await tab.captureDownload({ name: "slow.zip" });
+    view = await capture.wait({ timeoutMs: 1 });
+  });
+  assert.equal(browser.captures[0].name, "slow.zip");
+  assert.equal(view.status, "streaming");
+  assert.match(out, /call wait\(\) again in the next cua call/);
 });

@@ -3,6 +3,7 @@ export function createTabJanitor({
   idleMs = 300_000,
   now = Date.now,
   busy = () => false,
+  holds = () => false,
   onClose = () => {},
   adeRegistry = null,
   threadId = null,
@@ -51,7 +52,7 @@ export function createTabJanitor({
 
   async function sweep() {
     if (busy()) return 0;
-    const stale = [...spawned].filter(([id, at]) => !kept.has(id) && now() - at >= idleMs).map(([id]) => id);
+    const stale = [...spawned].filter(([id, at]) => !kept.has(id) && !holds(id) && now() - at >= idleMs).map(([id]) => id);
     if (!stale.length) return 0;
     const own = new Set(((await request("obu:getTabs", {}, 5000)) ?? []).map(t => t.id));
     const viewing = new Set(((await request("obu:getUserTabs", {}, 5000)) ?? []).filter(t => t.active).map(t => t.id));

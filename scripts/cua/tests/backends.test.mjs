@@ -101,3 +101,41 @@ test("socketCandidates puts active.json first and ObuBackend waits through a bri
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ObuBackend reads a big reply that arrives in small pieces without recopying it per piece", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cua-obu-"));
+  const sockPath = path.join(dir, "host.sock");
+  const data = Buffer.alloc(24 * 1024 * 1024, 7).toString("base64");
+  const notes = [];
+  const server = createServer(socket => {
+    readFrames(socket, msg => {
+      const bytes = Buffer.concat([frame({ jsonrpc: "2.0", method: "onCDPEvent", params: { n: 1 } }), frame({ jsonrpc: "2.0", id: msg.id, result: { data } }), frame({ jsonrpc: "2.0", method: "onCDPEvent", params: { n: 2 } })]);
+      let at = 0;
+      const pump = () => {
+        while (at < bytes.length) {
+          const piece = bytes.subarray(at, at + 4096 - (at % 3));
+          at += piece.length;
+          if (!socket.write(piece)) return socket.once("drain", pump);
+        }
+      };
+      pump();
+    });
+  });
+  await new Promise(resolve => server.listen(sockPath, resolve));
+  const obu = new ObuBackend({ sessionId: "cua-test", env: { OBU_SOCKET: sockPath } });
+  obu.onNotification(message => notes.push(message.params.n));
+  try {
+    const started = performance.now();
+    const res = await obu.request("executeCdp", { method: "IO.read" }, 20_000);
+    const ms = performance.now() - started;
+    assert.equal(res.data.length, data.length);
+    assert.equal(res.data, data);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(notes, [1, 2]);
+    assert.ok(ms < 2500, `took ${Math.round(ms)} ms`);
+  } finally {
+    obu.close();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

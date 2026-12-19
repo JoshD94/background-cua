@@ -17,6 +17,7 @@ Tabs (Brave, background — works on ALL tabs inside & outside ADE with zero foc
   await tab.waitFor("text" | { selector } | { text, gone: true }, { timeout? }) instead of cua.sleep after loads
   tab.press("cmd+b" | "shift+down" | ",", { repeat? }) · tab.type("text\n") · tab.clickAt(selector | [x, y]) trusted input in your hidden tab
   cua.download(url, { to?, name?, text? }) → { path, size } saved to ~/Downloads/cua with his cookies, no save dialog
+  big or login-gated files: cua.download(url, { stream: true, to? }) streams through a real tab to disk (size + sha256 checked) · dl = await tab.captureDownload({ to? }); await tab.goto(url); …log in…; await dl.wait()
   await cua.finalize() closes only tabs you spawned (releases user tabs untouched) and quits apps cua opened · tab.close({ userApproved? }) / cua.closeTabs(ids, { userApproved? }) closes ADE/deliverable tabs (user tabs outside ADE only when userApproved: true)
 Apps (SkyLight default for coords/drag/scroll/keys; closed apps open hidden; Brave pages: use tabs):
   app = await cua.getApp("Notes", { windowId?, initialState? }) · app.query("Send") · app.getAXState({ windowPlacement?: "agent_display" | "restore" })

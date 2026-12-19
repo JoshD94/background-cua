@@ -75,6 +75,7 @@ export function runServer() {
   const janitor = createTabJanitor({
     request: (method, params, timeoutMs) => router.request(method, params, timeoutMs),
     busy: () => trace !== null,
+    holds: tabId => host.holdsTab({ tabId }),
     onClose: tabs => log.write({ ts: new Date().toISOString(), session, client, ev: "idle_close", tabs }),
     adeRegistry,
     threadId,
