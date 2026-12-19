@@ -22,7 +22,7 @@ const PROPERTIES = { url: "the page URL string", title: "the page title string",
 
 export function notFunctionHint(error) {
   if (error?.name !== "TypeError") return null;
-  const m = /^\S*?\.(url|title|id|kind) is not a function/.exec(String(error.message));
+  const m = /\.(url|title|id|kind) is not a function/.exec(String(error.message));
   if (!m) return null;
   return `Hint: .${m[1]} is a property (${PROPERTIES[m[1]]}), not a method: read it without parentheses, e.g. tab.${m[1]}.`;
 }
