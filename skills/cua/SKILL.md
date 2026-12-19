@@ -62,7 +62,8 @@ tabs, so background-only work needs no permission ask. Tools: `cua` (JavaScript)
   in a new tab, lets Brave follow the redirects and re-auth itself, and streams the body straight to `to` (never
   memory, never `~/Downloads`) with a size and sha256 check. When the site asks you to sign in again first:
   `dl = await tab.captureDownload({ to }); await tab.goto(url)`, finish the login in that tab, then `await dl.wait()`
-  (call it again in later cua calls until `status` is `done`; `dl.cancel()` removes the partial file).
+  (call it again in later cua calls until `status` is `done`; `dl.cancel()` removes the partial file). A body that
+  breaks off resumes in the same tab from the next byte with a Range request (`resumes` in the status; it gives up after 8 resumes in a row with no new bytes).
 - `cua.getTab(id)` on his tab never moves it into the agent group.
 
 ## Credentials (never see a secret)
