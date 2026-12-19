@@ -32,14 +32,23 @@ export function dispositionName(header) {
 }
 
 export function pausedFile(paused) {
-  if (paused?.resourceType !== "Document" || paused.responseErrorReason || paused.responseStatusCode !== 200) return null;
+  const status = paused?.responseStatusCode;
+  if (paused?.resourceType !== "Document" || paused.responseErrorReason || (status !== 200 && status !== 206)) return null;
   const headers = Object.fromEntries((paused.responseHeaders ?? []).map(h => [String(h.name).toLowerCase(), String(h.value)]));
   const disposition = headers["content-disposition"] ?? "";
   const contentType = headers["content-type"] ?? "";
   if (!/^\s*attachment/i.test(disposition) && (!contentType || FILE_DOCUMENT_TYPES.test(contentType))) return null;
   const length = Number(headers["content-length"]);
   const encoded = !/^\s*(identity\s*)?$/i.test(headers["content-encoding"] ?? "");
-  return { filename: dispositionName(disposition), contentType: contentType || null, expected: !encoded && Number.isSafeInteger(length) && length >= 0 ? length : null, url: paused.request?.url ?? null };
+  const file = { filename: dispositionName(disposition), contentType: contentType || null, expected: !encoded && Number.isSafeInteger(length) && length >= 0 ? length : null, url: paused.request?.url ?? null };
+  if (status === 200) return file;
+  const range = /^\s*bytes\s+(\d+)-\d+\/(\d+)\s*$/i.exec(headers["content-range"] ?? "");
+  return range && !encoded ? { ...file, expected: Number(range[2]), rangeStart: Number(range[1]) } : null;
+}
+
+export function rangeHeaders(requestHeaders, start) {
+  const kept = Object.entries(requestHeaders ?? {}).filter(([name]) => !/^(range|if-range)$/i.test(name)).map(([name, value]) => ({ name, value: String(value) }));
+  return [...kept, { name: "Range", value: `bytes=${start}-` }];
 }
 
 export function sessionAlive(session, kill = process.kill) {
@@ -191,7 +200,17 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
 
   const cdpOn = (tabId, method, commandParams = {}, timeoutMs) => obu.request("executeCdp", { target: { tabId }, method, commandParams, ...(timeoutMs ? { timeoutMs } : {}) }, (timeoutMs ?? 10_000) + 5000);
   const DOWNLOAD_DONE = new Set(["done", "failed", "cancelled"]);
-  const downloadView = s => ({ id: s.id, tabId: s.tabId, status: s.status, path: s.path, bytes: s.bytes, expected: s.expected, contentType: s.contentType, seconds: Math.round(((s.endedAt ?? Date.now()) - s.startedAt) / 100) / 10, ...(s.sha256 ? { sha256: s.sha256 } : {}), ...(s.error ? { error: s.error } : {}) });
+  const downloadView = s => ({ id: s.id, tabId: s.tabId, status: s.status, path: s.path, bytes: s.bytes, expected: s.expected, contentType: s.contentType, seconds: Math.round(((s.endedAt ?? Date.now()) - s.startedAt) / 100) / 10, ...(s.resumes ? { resumes: s.resumes } : {}), ...(s.sha256 ? { sha256: s.sha256 } : {}), ...(s.error ? { error: s.error } : {}) });
+
+  const RESPONSE_PATTERN = { urlPattern: "*", resourceType: "Document", requestStage: "Response" };
+  const RESUME_PATTERNS = [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }, RESPONSE_PATTERN];
+  const fileError = error => Object.assign(error, { fromFile: true });
+
+  async function closeFile(state) {
+    const out = state.out;
+    if (!out || out.closed) return;
+    await new Promise(resolve => { out.once("close", resolve); out.destroy(); });
+  }
 
   async function finishTabDownload(state, status, error = null) {
     if (DOWNLOAD_DONE.has(state.status)) return;
@@ -202,68 +221,136 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     state.unsubscribe();
     await cdpOn(state.tabId, "Fetch.disable").catch(() => {});
     await obu.request("detach", { tabId: state.tabId }).catch(() => {});
-    if (status !== "done" && state.partial) rmSync(state.partial, { force: true });
+    if (status !== "done") {
+      await closeFile(state);
+      if (state.partial) for (const file of [state.partial, path.join(path.dirname(state.partial), `._${path.basename(state.partial)}`)]) rmSync(file, { force: true });
+    }
     for (const wake of state.waiters.splice(0)) wake();
     setTimeout(() => tabDownloads.delete(state.id), 30 * 60_000).unref();
   }
 
-  async function streamTabDownload(state, paused, file) {
-    state.status = "streaming";
-    clearTimeout(state.armTimer);
-    Object.assign(state, { contentType: file.contentType, expected: file.expected, url: file.url });
+  function openFile(state, file) {
+    Object.assign(state, { contentType: file.contentType, expected: file.expected, url: file.url, filename: file.filename });
     state.path = downloadTarget(state.options, { filename: file.filename, contentType: file.contentType, finalUrl: file.url });
     state.partial = `${state.path}.${state.id}.partial`;
     mkdirSync(path.dirname(state.path), { recursive: true });
+    state.out = createWriteStream(state.partial, { flags: "wx" });
+    state.hash = createHash("sha256");
+    state.outError = new Promise((_, reject) => state.out.once("error", error => reject(fileError(error))));
+    state.outError.catch(() => {});
+  }
+
+  async function pumpBody(state, paused) {
     const { stream } = await cdpOn(state.tabId, "Fetch.takeResponseBodyAsStream", { requestId: paused.requestId });
-    const out = createWriteStream(state.partial, { flags: "wx" });
-    const hash = createHash("sha256");
-    const outError = new Promise((_, reject) => out.once("error", reject));
-    outError.catch(() => {});
     try {
       for (;;) {
         if (state.cancelRequested) throw new Error("cancelled");
-        const chunk = await Promise.race([cdpOn(state.tabId, "IO.read", { handle: stream, size: state.chunkBytes }, state.readTimeoutMs), outError]);
+        let chunk;
+        try { chunk = await Promise.race([cdpOn(state.tabId, "IO.read", { handle: stream, size: state.chunkBytes }, state.readTimeoutMs), state.outError]); }
+        catch (error) { if (error?.fromFile) throw error; return String(error?.message ?? error); }
         if (chunk.data) {
           const bytes = Buffer.from(chunk.data, chunk.base64Encoded ? "base64" : "utf8");
-          hash.update(bytes);
+          state.hash.update(bytes);
           state.bytes += bytes.length;
-          if (!out.write(bytes)) await Promise.race([new Promise(resolve => out.once("drain", resolve)), outError]);
+          if (!state.out.write(bytes)) await Promise.race([new Promise(resolve => state.out.once("drain", resolve)), state.outError]);
         }
-        if (chunk.eof) break;
+        if (chunk.eof) return state.expected != null && state.bytes < state.expected ? "the body ended early" : null;
       }
-      await Promise.race([new Promise((resolve, reject) => out.end(error => error ? reject(error) : resolve())), outError]);
-      if (state.cancelRequested) throw new Error("cancelled");
-      if (state.expected != null && state.bytes !== state.expected) throw new Error(`got ${state.bytes} of ${state.expected} bytes`);
-      if (!state.options.overwrite && existsSync(state.path)) state.path = downloadTarget(state.options, { filename: file.filename, contentType: file.contentType, finalUrl: file.url });
-      renameSync(state.partial, state.path);
-      state.sha256 = hash.digest("hex");
-    } catch (error) {
-      await new Promise(resolve => { if (out.closed) resolve(); else { out.once("close", resolve); out.destroy(); } });
-      rmSync(state.partial, { force: true });
-      throw error;
     } finally {
-      out.destroy();
-      cdpOn(state.tabId, "IO.close", { handle: stream }).catch(() => {}).then(() => cdpOn(state.tabId, "Fetch.failRequest", { requestId: paused.requestId, errorReason: "Aborted" })).catch(() => {});
+      await cdpOn(state.tabId, "IO.close", { handle: stream }).catch(() => {});
+      await cdpOn(state.tabId, "Fetch.failRequest", { requestId: paused.requestId, errorReason: "Aborted" }).catch(() => {});
     }
   }
 
-  async function startTabDownload({ tabId, to = null, name = null, overwrite = false, timeoutMs = 10 * 60_000, chunkBytes = 8 * 1024 * 1024, readTimeoutMs = 120_000 }) {
+  async function completeFile(state) {
+    await Promise.race([new Promise((resolve, reject) => state.out.end(error => error ? reject(error) : resolve())), state.outError]);
+    if (state.cancelRequested) throw new Error("cancelled");
+    if (state.expected != null && state.bytes !== state.expected) throw new Error(`got ${state.bytes} of ${state.expected} bytes`);
+    if (!state.options.overwrite && existsSync(state.path)) state.path = downloadTarget(state.options, { filename: state.filename, contentType: state.contentType, finalUrl: state.url });
+    renameSync(state.partial, state.path);
+    state.sha256 = state.hash.digest("hex");
+    return "done";
+  }
+
+  async function resumeTabDownload(state, reason) {
+    const short = `got ${state.bytes} of ${state.expected} bytes (${reason})`;
+    if (state.bytes > state.lastBreakBytes) state.stalls = 0;
+    state.lastBreakBytes = state.bytes;
+    if (state.expected == null || !state.url || state.stalls >= state.maxResumes) throw new Error(state.resumes ? `${short} after ${state.resumes} resumes` : short);
+    state.stalls += 1;
+    state.resumes += 1;
+    state.status = "resuming";
+    state.lastBreak = reason;
+    clearTimeout(state.armTimer);
+    state.armTimer = setTimeout(() => finishTabDownload(state, "failed", `${short}; resume ${state.resumes} got no file within ${Math.round(state.timeoutMs / 1000)} s`), state.timeoutMs);
+    await new Promise(resolve => setTimeout(resolve, Math.min(state.resumeDelayMs * state.stalls, 30_000)));
+    if (state.status !== "resuming") return "resuming";
+    await cdpOn(state.tabId, "Fetch.enable", { patterns: RESUME_PATTERNS });
+    const attempt = state.resumes;
+    cdpOn(state.tabId, "Page.navigate", { url: state.url }, state.timeoutMs).then(
+      result => result?.errorText && retryResume(state, attempt, result.errorText),
+      error => /timed out/i.test(String(error?.message)) || retryResume(state, attempt, String(error?.message ?? error)));
+    return "resuming";
+  }
+
+  function retryResume(state, attempt, reason) {
+    if (state.status !== "resuming" || state.resumes !== attempt) return;
+    runDownloadStep(state, () => resumeTabDownload(state, reason));
+  }
+
+  async function pumpOrResume(state, paused) {
+    state.status = "streaming";
+    clearTimeout(state.armTimer);
+    const broke = await pumpBody(state, paused);
+    if (state.cancelRequested) throw new Error("cancelled");
+    return broke ? resumeTabDownload(state, broke) : completeFile(state);
+  }
+
+  function runDownloadStep(state, step) {
+    step().then(result => result === "done" && finishTabDownload(state, "done"), error => finishTabDownload(state, state.cancelRequested ? "cancelled" : "failed", state.cancelRequested ? null : error.message));
+  }
+
+  function onDownloadPaused(state, paused) {
+    const { tabId } = state;
+    const proceed = () => cdpOn(tabId, "Fetch.continueRequest", { requestId: paused.requestId }).catch(() => {});
+    const file = pausedFile(paused);
+    if (state.status === "armed") {
+      if (!file || file.rangeStart != null) return proceed();
+      return runDownloadStep(state, () => { openFile(state, file); return pumpOrResume(state, paused); });
+    }
+    if (state.status !== "resuming") return proceed();
+    const sameOrigin = originOf(paused.request?.url) === originOf(state.url);
+    if (paused.responseStatusCode == null && !paused.responseErrorReason) {
+      if (!sameOrigin) return proceed();
+      return cdpOn(tabId, "Fetch.continueRequest", { requestId: paused.requestId, headers: rangeHeaders(paused.request?.headers, state.bytes) }).catch(() => {});
+    }
+    if (file && file.rangeStart === state.bytes && file.expected === state.expected) return runDownloadStep(state, () => pumpOrResume(state, paused));
+    if (file) {
+      cdpOn(tabId, "Fetch.failRequest", { requestId: paused.requestId, errorReason: "Aborted" }).catch(() => {});
+      const got = file.rangeStart == null ? `the whole file again (HTTP ${paused.responseStatusCode})` : `bytes from ${file.rangeStart} of ${file.expected}`;
+      return finishTabDownload(state, "failed", `resume at ${state.bytes} of ${state.expected} bytes got ${got}`);
+    }
+    if (sameOrigin && (paused.responseErrorReason || paused.responseStatusCode >= 500)) {
+      cdpOn(tabId, "Fetch.failRequest", { requestId: paused.requestId, errorReason: "Aborted" }).catch(() => {});
+      return retryResume(state, state.resumes, paused.responseErrorReason ?? `HTTP ${paused.responseStatusCode}`);
+    }
+    return proceed();
+  }
+
+  async function startTabDownload({ tabId, to = null, name = null, overwrite = false, timeoutMs = 10 * 60_000, chunkBytes = 8 * 1024 * 1024, readTimeoutMs = 120_000, resumes = 8, resumeDelayMs = 2000 }) {
     if (!Number.isSafeInteger(tabId)) throw new Error("captureDownload needs a tab id");
     for (const other of tabDownloads.values()) if (other.tabId === tabId && !DOWNLOAD_DONE.has(other.status)) throw new Error(`tab ${tabId} already has download capture ${other.id} armed; cancel it first`);
     const id = `dl-${tabId}-${Date.now().toString(36)}`;
-    const state = { id, tabId, status: "armed", options: { to, name, overwrite }, chunkBytes, readTimeoutMs, bytes: 0, expected: null, path: null, contentType: null, startedAt: Date.now(), waiters: [], unsubscribe: () => {} };
+    const state = { id, tabId, status: "armed", options: { to, name, overwrite }, chunkBytes, readTimeoutMs, timeoutMs, maxResumes: resumes, resumeDelayMs, resumes: 0, stalls: 0, lastBreakBytes: -1, bytes: 0, expected: null, path: null, contentType: null, startedAt: Date.now(), waiters: [], unsubscribe: () => {} };
     tabDownloads.set(id, state);
     state.unsubscribe = obu.onNotification(message => {
       const p = message.params ?? {};
       if (message.method !== "onCDPEvent" || p.method !== "Fetch.requestPaused" || p.source?.tabId !== tabId) return;
-      const paused = p.params ?? {};
-      const file = state.status === "armed" ? pausedFile(paused) : null;
-      if (!file) { cdpOn(tabId, "Fetch.continueRequest", { requestId: paused.requestId }).catch(() => {}); return; }
-      streamTabDownload(state, paused, file).then(() => finishTabDownload(state, "done"), error => state.cancelRequested ? finishTabDownload(state, "cancelled") : finishTabDownload(state, "failed", error.message));
+      onDownloadPaused(state, p.params ?? {});
     });
     try {
       await obu.request("attach", { tabId });
-      await cdpOn(tabId, "Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Response" }] });
+      await cdpOn(tabId, "Fetch.enable", { patterns: [RESPONSE_PATTERN] });
     } catch (error) {
       await finishTabDownload(state, "failed", error.message);
       throw error;
@@ -288,7 +375,7 @@ export function createHostOps({ obu, ocu, secrets, adeRegistry = null, threadId 
     const state = tabDownloads.get(id);
     if (!state) throw new Error(`No download capture ${id}`);
     if (state.status === "armed") await finishTabDownload(state, "cancelled");
-    else if (state.status === "streaming") {
+    else if (state.status === "streaming" || state.status === "resuming") {
       state.cancelRequested = true;
       await finishTabDownload(state, "cancelled");
     }

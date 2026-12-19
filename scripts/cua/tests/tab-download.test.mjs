@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { createRouter } from "../backends.mjs";
-import { createHostOps, dispositionName, pausedFile } from "../host-ops.mjs";
+import { createHostOps, dispositionName, pausedFile, rangeHeaders } from "../host-ops.mjs";
 
 function bridge({ chunks = [Buffer.from("PK\u0003\u0004hello"), Buffer.from(" world")], length = null, hangAfter = Infinity, big = null } = {}) {
   const listeners = new Set();
@@ -55,6 +55,13 @@ test("only a 200 document that is an attachment or not a web page counts as a fi
   assert.equal(pausedFile(doc(200, { "content-type": "application/pdf" })).contentType, "application/pdf");
   assert.equal(pausedFile(doc(200, { "content-type": "text/csv", "content-encoding": "gzip", "content-length": "9" })).expected, null);
   assert.equal(pausedFile(doc(200, { "content-type": "text/csv", "content-encoding": "identity", "content-length": "9" })).expected, 9);
+  assert.deepEqual(pausedFile(doc(206, { "content-type": "application/zip", "content-length": "6", "content-range": "bytes 9-14/15" })), { filename: null, contentType: "application/zip", expected: 15, url: null, rangeStart: 9 });
+  assert.equal(pausedFile(doc(206, { "content-type": "application/zip", "content-range": "bytes 9-14/*" })), null);
+  assert.equal(pausedFile(doc(206, { "content-type": "application/zip" })), null);
+});
+
+test("a resume request keeps the page's headers and asks for the rest of the file", () => {
+  assert.deepEqual(rangeHeaders({ "User-Agent": "Brave", range: "bytes=0-", "If-Range": "x" }, 9), [{ name: "User-Agent", value: "Brave" }, { name: "Range", value: "bytes=9-" }]);
 });
 
 test("a capture continues web pages, streams the file to disk and checks its size", async () => {
@@ -129,7 +136,7 @@ test("a short body fails the capture and leaves no partial file", async () => {
   const dir = tmp();
   try {
     const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
-    const armed = await host.startTabDownload({ tabId: 3, to: dir });
+    const armed = await host.startTabDownload({ tabId: 3, to: dir, resumes: 0 });
     b.pause(3, b.file("r1"));
     const view = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
     assert.equal(view.status, "failed");
@@ -195,4 +202,122 @@ test("a capture whose attach fails is released so the tab can be armed again", a
   const armed = await host.startTabDownload({ tabId: 2 });
   assert.equal(armed.status, "armed");
   await host.cancelTabDownload({ id: armed.id });
+});
+
+function resumableBridge({ resumeStatus = 206, cuts = [9] } = {}) {
+  const body = Buffer.from("PK\u0003\u0004hello world");
+  const url = "https://dl.example.com/download/takeout-001.zip?x=1";
+  const ends = [...cuts, body.length];
+  const listeners = new Set();
+  const calls = [];
+  const served = new Map();
+  let streams = 0;
+  let from = 0;
+  const pause = paused => { for (const fn of listeners) fn({ method: "onCDPEvent", params: { source: { tabId: 6 }, method: "Fetch.requestPaused", params: paused } }); };
+  const zip = (requestId, status, extra = []) => ({ requestId, resourceType: "Document", responseStatusCode: status, request: { url }, responseHeaders: [{ name: "Content-Type", value: "application/zip" }, { name: "Content-Disposition", value: "attachment; filename=\"takeout-001.zip\"" }, ...extra] });
+  const obu = {
+    async request(method, params) {
+      calls.push({ method, cdp: params?.method, params });
+      if (method !== "executeCdp") return {};
+      const cp = params.commandParams;
+      if (params.method === "Fetch.takeResponseBodyAsStream") { streams += 1; served.set(`s${streams}`, false); return { stream: `s${streams}` }; }
+      if (params.method === "IO.read") {
+        if (served.get(cp.handle)) return { data: "", eof: true };
+        served.set(cp.handle, true);
+        const end = ends[streams - 1];
+        const piece = body.subarray(from, end);
+        from = end;
+        return { base64Encoded: true, data: piece.toString("base64"), eof: end === body.length };
+      }
+      if (params.method === "Page.navigate") return new Promise(() => setImmediate(() => {
+        pause({ requestId: "sso", resourceType: "Document", request: { url: "https://accounts.example.com/check", headers: {} } });
+        pause({ requestId: `again${streams}`, resourceType: "Document", request: { url: cp.url, headers: { "User-Agent": "Brave" } } });
+      }));
+      if (params.method === "Fetch.continueRequest" && String(cp.requestId).startsWith("again")) setImmediate(() => {
+        if (resumeStatus === 206) pause(zip(`rest${streams}`, 206, [{ name: "Content-Length", value: String(body.length - from) }, { name: "Content-Range", value: `bytes ${from}-${body.length - 1}/${body.length}` }]));
+        else pause(zip(`rest${streams}`, 200, [{ name: "Content-Length", value: String(body.length) }]));
+      });
+      return {};
+    },
+    onNotification(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+  return { obu, calls, listeners, body, url, start: () => pause(zip("first", 200, [{ name: "Content-Length", value: String(body.length) }])) };
+}
+
+test("a body that ends early resumes from the next byte with a Range request in the same tab", async () => {
+  const b = resumableBridge();
+  const dir = tmp();
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    const armed = await host.startTabDownload({ tabId: 6, to: dir, resumeDelayMs: 1 });
+    b.start();
+    const done = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
+    assert.equal(done.status, "done");
+    assert.equal(done.resumes, 1);
+    assert.equal(done.bytes, 15);
+    assert.deepEqual(readFileSync(done.path), b.body);
+    assert.equal(done.sha256, createHash("sha256").update(b.body).digest("hex"));
+    assert.deepEqual(readdirSync(dir), ["takeout-001.zip"]);
+    const enables = b.calls.filter(c => c.cdp === "Fetch.enable").map(c => c.params.commandParams.patterns.map(p => p.requestStage));
+    assert.deepEqual(enables, [["Response"], ["Request", "Response"]]);
+    assert.equal(b.calls.find(c => c.cdp === "Page.navigate").params.commandParams.url, b.url);
+    const continued = b.calls.filter(c => c.cdp === "Fetch.continueRequest");
+    assert.equal(continued.find(c => c.params.commandParams.requestId === "sso").params.commandParams.headers, undefined);
+    assert.deepEqual(continued.find(c => c.params.commandParams.requestId === "again1").params.commandParams.headers, [{ name: "User-Agent", value: "Brave" }, { name: "Range", value: "bytes=9-" }]);
+    assert.ok(b.calls.some(c => c.cdp === "Fetch.failRequest" && c.params.commandParams.requestId === "first"));
+    assert.equal(b.listeners.size, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a resume that gets the whole file again fails and leaves no partial file", async () => {
+  const b = resumableBridge({ resumeStatus: 200 });
+  const dir = tmp();
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    const armed = await host.startTabDownload({ tabId: 6, to: dir, resumeDelayMs: 1 });
+    b.start();
+    await new Promise(resolve => setImmediate(resolve));
+    const partial = readdirSync(dir).find(name => name.endsWith(".partial"));
+    writeFileSync(path.join(dir, `._${partial}`), "sidecar");
+    const view = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
+    assert.equal(view.status, "failed");
+    assert.match(view.error, /resume at 9 of 15 bytes got the whole file again \(HTTP 200\)/);
+    assert.deepEqual(readdirSync(dir), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("each break that made progress gets a fresh resume budget", async () => {
+  const b = resumableBridge({ cuts: [3, 7, 12] });
+  const dir = tmp();
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    const armed = await host.startTabDownload({ tabId: 6, to: dir, resumes: 1, resumeDelayMs: 1 });
+    b.start();
+    const done = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
+    assert.equal(done.status, "done");
+    assert.equal(done.resumes, 3);
+    assert.deepEqual(readFileSync(done.path), b.body);
+    const ranges = b.calls.filter(c => c.cdp === "Fetch.continueRequest" && c.params.commandParams.headers).map(c => c.params.commandParams.headers.at(-1).value);
+    assert.deepEqual(ranges, ["bytes=3-", "bytes=7-", "bytes=12-"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a reload that fails to connect is tried again", async () => {
+  const b = resumableBridge();
+  let failed = 0;
+  const request = b.obu.request;
+  b.obu.request = async (method, params) => {
+    if (params?.method === "Page.navigate" && failed++ === 0) { b.calls.push({ method, cdp: params.method, params }); return { errorText: "net::ERR_INTERNET_DISCONNECTED" }; }
+    return request(method, params);
+  };
+  const dir = tmp();
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    const armed = await host.startTabDownload({ tabId: 6, to: dir, resumeDelayMs: 1 });
+    b.start();
+    const done = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
+    assert.equal(done.status, "done");
+    assert.equal(done.resumes, 2);
+    assert.deepEqual(readFileSync(done.path), b.body);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
