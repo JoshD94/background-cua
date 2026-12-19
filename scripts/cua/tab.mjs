@@ -94,6 +94,7 @@ function resizeJpeg(bytes, maxEdge) {
 }
 
 const CLOSED = /is not part of browser session|No tab with id/;
+const numericId = value => typeof value === "string" && /^\s*\d{1,15}\s*$/.test(value) ? Number(value) : value;
 const closedTab = (error, tabId) => CLOSED.test(String(error?.message)) ? new Error(`Tab ${tabId} is closed or no longer in this cua session (agent tabs close when their session ends); cua.listTabs() shows open tabs, cua.open(url) starts a new one`) : error;
 const UNATTACHED = /Debugger unattached|not attached|Detached while handling/i;
 const FRAME_TRANSIENT = /Frame with ID \d+ is not ready|Cannot access contents of url "about:blank"/i;
@@ -471,7 +472,7 @@ export function createTabs(ctx) {
       return sendInput(paced(commands, options.delayMs ?? 0));
     }
     async function inPage(fn, ...args) {
-      const result = await withDebugger(tabId, () => cdp(tabId, "Runtime.evaluate", { expression: `(${fn})(...${JSON.stringify(args)})`, returnByValue: true, awaitPromise: true }));
+      const result = await retryTransient(() => withDebugger(tabId, () => cdp(tabId, "Runtime.evaluate", { expression: `(${fn})(...${JSON.stringify(args)})`, returnByValue: true, awaitPromise: true })));
       if (result?.exceptionDetails) throw pageError(result.exceptionDetails);
       return result?.result?.value;
     }
@@ -689,7 +690,7 @@ export function createTabs(ctx) {
         if (typeof expression === "function") expression = `(${expression})(...${JSON.stringify(args)})`;
         else if (typeof expression !== "string") throw new Error("tab.evaluate takes a JavaScript string or a function; it runs in the page, so pass cua values as extra arguments: tab.evaluate((sel) => document.querySelector(sel)?.textContent, \"h1\")");
         if (await ctx.host("isSealed", { tabId })) throw new Error("evaluate is off for this tab after a credential fill; navigate with tab.goto() first");
-        return withDebugger(tabId, async () => {
+        return retryTransient(() => withDebugger(tabId, async () => {
           let result;
           try { result = await cdp(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); }
           catch (error) {
@@ -698,7 +699,7 @@ export function createTabs(ctx) {
           }
           if (result?.exceptionDetails) throw pageError(result.exceptionDetails);
           return result?.result?.value;
-        });
+        }));
       },
       async goto(url, options = {}) {
         if (typeof url !== "string" || !url) throw new Error(`tab.goto(url) needs a URL string, got ${inspect(url, { depth: 1 })}`);
@@ -802,6 +803,7 @@ export function createTabs(ctx) {
 
   async function findTab(reference) {
     const tabs = await userTabs();
+    reference = numericId(reference);
     if (Number.isSafeInteger(reference)) {
       const tab = tabs.find(t => t.id === reference);
       if (!tab) throw closedTab(new Error("No tab with id"), reference);
@@ -853,16 +855,24 @@ export function createTabs(ctx) {
 
   const formatTab = (t, owned) => `${t.id}${t.active ? "*" : ""} ${clip(t.title, 70)} — ${clip(t.url, 90)}${t.tabGroup ? ` [group ${t.tabGroup}${t.tabGroup === "ADE" && owned?.has(t.id) ? ", this thread" : ""}]` : ""}`;
 
+  function dataUrl(url) {
+    const m = /^data:([^,]*?)(;base64)?,(.*)$/is.exec(url);
+    if (!m) throw new Error(`download(url): malformed data: URL ${clip(url, 60)}`);
+    const contentType = m[1] || "text/plain;charset=US-ASCII";
+    const bytes = m[2] ? Buffer.from(m[3], "base64") : Buffer.from(decodeURIComponent(m[3]), "utf8");
+    return { ok: true, status: 200, contentType, base64: bytes.toString("base64"), finalUrl: null };
+  }
+
   async function download(url, options = {}) {
-    if (typeof url !== "string" || !/^https?:/i.test(url)) throw new Error(`download(url) needs an http(s) URL, got ${inspect(url, { depth: 1 })}`);
+    if (typeof url !== "string" || !/^(https?|data):/i.test(url)) throw new Error(`download(url) needs an http(s) or data: URL, got ${inspect(url, { depth: 1 })}`);
     const timeoutMs = options.timeoutMs ?? 60_000;
-    const remote = await ctx.obu("fetchResource", { url, timeoutMs, ...(options.maxBytes ? { maxBytes: options.maxBytes } : {}) }, timeoutMs + 10_000);
+    const remote = /^data:/i.test(url) ? dataUrl(url) : await ctx.obu("fetchResource", { url, timeoutMs, ...(options.maxBytes ? { maxBytes: options.maxBytes } : {}) }, timeoutMs + 10_000);
     if (!remote?.ok && !options.allowError) throw new Error(`download: ${url} answered HTTP ${remote?.status}${remote?.finalUrl && remote.finalUrl !== url ? ` from ${clip(remote.finalUrl.split("?")[0], 100)}` : ""}${remote?.status === 429 ? " (rate limited: wait before retrying)" : ""}; nothing saved`);
     const bytes = Buffer.from(remote.base64 ?? "", "base64");
     const file = downloadTarget(options, remote);
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, bytes);
-    const saved = { path: file, size: bytes.length, contentType: remote.contentType ?? null, status: remote.status, finalUrl: remote.finalUrl ?? url };
+    const saved = { path: file, size: bytes.length, contentType: remote.contentType ?? null, status: remote.status, finalUrl: remote.finalUrl ?? (/^data:/i.test(url) ? null : url) };
     if (options.text) saved.text = bytes.toString("utf8");
     if (options.emit === false) return saved;
     ctx.write(`saved ${file} (${bytes.length} bytes${remote.contentType ? `, ${remote.contentType.split(";")[0]}` : ""})`, "cua.download");
@@ -894,6 +904,7 @@ export function createTabs(ctx) {
   }
 
   function tabIdOf(entry) {
+    entry = numericId(entry);
     if (Number.isSafeInteger(entry)) return entry;
     if (isObject(entry) && Number.isSafeInteger(entry.id)) return entry.id;
     if (isObject(entry) && Number.isSafeInteger(entry.tabId)) return entry.tabId;
@@ -999,7 +1010,7 @@ export function createTabs(ctx) {
       return this.listTabs(options);
     },
     async finalize(options = {}) {
-      const keep = (options.keep ?? []).map(entry => isObject(entry) ? { tabId: entry.tabId ?? entry.id, status: entry.status ?? "handoff" } : { tabId: entry, status: "handoff" });
+      const keep = (options.keep ?? []).map(entry => isObject(entry) ? { tabId: numericId(entry.tabId ?? entry.id), status: entry.status ?? "handoff" } : { tabId: numericId(entry), status: "handoff" });
       await ctx.obu("finalizeTabs", { keep });
       ctx.forget("tab:");
       for (const binding of [...ctx.dirty]) if (binding.kind === "tab") ctx.dirty.delete(binding);

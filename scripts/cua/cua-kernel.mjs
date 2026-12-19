@@ -6,7 +6,7 @@ import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import { createCua } from "./api.mjs";
 import { API_DOCS } from "./cua-docs.mjs";
-import { errorMeta, undefinedHint } from "./errors.mjs";
+import { errorMeta, notFunctionHint, undefinedHint } from "./errors.mjs";
 import { EACH, RETURN_SLOT, awaitHint, rewriteTopLevel } from "./rewrite.mjs";
 
 const owner = new AsyncLocalStorage();
@@ -134,7 +134,7 @@ async function evaluate(run, code, content) {
     return { content, isError: false };
   } catch (error) {
     content.push({ type: "text", text: `Error: ${message(error)}`, _meta: errorMeta(error) });
-    const hint = awaitHint(code, error) ?? undefinedHint(error);
+    const hint = awaitHint(code, error) ?? undefinedHint(error) ?? notFunctionHint(error);
     if (hint) content.push({ type: "text", text: hint });
     return { content, isError: true };
   }

@@ -84,6 +84,7 @@ function fakeBrowser() {
   const attached = new Set();
   let nextId = 100;
   let findSupported = true;
+  let blankFailures = 0;
   const owners = new Map();
   const alive = new Set();
   const claimed = [];
@@ -108,7 +109,12 @@ function fakeBrowser() {
     calls[name] = (calls[name] ?? 0) + 1;
     if (backend === "obu") {
       const known = id => { if (!tabs.has(id)) throw new Error(`Tab ${id} is not part of browser session cua-1`); };
-      if (name === "attach") { known(params.tabId); attached.add(params.tabId); return {}; }
+      if (name === "attach") {
+        known(params.tabId);
+        if (blankFailures > 0) { blankFailures--; throw new Error('Cannot access contents of url "about:blank". Extension manifest must request permission to access this host.'); }
+        attached.add(params.tabId);
+        return {};
+      }
       if (name === "detach") { attached.delete(params.tabId); return {}; }
       if (name === "executeCdp") {
         if (!attached.has(params.target.tabId)) throw new Error("Debugger unattached");
@@ -209,7 +215,7 @@ function fakeBrowser() {
     }
     throw new Error(`unexpected ${method}`);
   }
-  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, pageScripts, set findSupported(v) { findSupported = v; } };
+  return { rpc, tabs, fills, calls, attached, load, owners, alive, claimed, closedCalls, batches, pageScripts, set findSupported(v) { findSupported = v; }, set blankFailures(v) { blankFailures = v; } };
 }
 
 function harness({ budget, recipes = createRecipes({ file: "off" }) } = {}) {
@@ -554,7 +560,12 @@ test("cua.download saves the bytes without a browser download, never overwrites,
     assert.equal(readFileSync(custom.path, "utf8"), "hello, world: (x)\n");
     assert.match(out, /saved .*Report\.txt \(18 bytes, text\/plain\)/);
     await assert.rejects(cua.download("https://files.test/missing"), /HTTP 404; nothing saved/);
-    await assert.rejects(cua.download("file:///etc/passwd"), /needs an http\(s\) URL/);
+    await assert.rejects(cua.download("file:///etc/passwd"), /needs an http\(s\) or data: URL/);
+    const b64 = await cua.download("data:application/json;base64," + Buffer.from('{"a":1}').toString("base64"), { name: "out.json", emit: false });
+    assert.equal(readFileSync(b64.path, "utf8"), '{"a":1}');
+    assert.equal(b64.contentType, "application/json");
+    const plain = await cua.download("data:,hello%20there", { emit: false, text: true });
+    assert.equal(plain.text, "hello there");
   } finally {
     delete process.env.CUA_DOWNLOADS_DIR;
     rmSync(dir, { recursive: true, force: true });
@@ -893,4 +904,34 @@ test("cua.tabs aliases cua.listTabs", async () => {
   const listed = await cua.tabs({ emit: false });
   assert.equal(listed.length, 1);
   assert.equal(listed[0].id, 701);
+});
+
+test("numeric string tab ids work like numbers in getTab, useTab, closeTabs and finalize", async () => {
+  const { cua, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  const again = await cua.getTab(String(tab.id), { initialState: false });
+  assert.equal(again.id, tab.id);
+  const used = await cua.useTab(` ${tab.id} `, { state: false });
+  assert.equal(used.id, tab.id);
+  await cua.finalize({ keep: [String(tab.id)] });
+  const other = await cua.open("https://site.test/article", { state: false });
+  const result = await cua.closeTabs([String(other.id)]);
+  assert.deepEqual(result.closed, [other.id]);
+  assert.equal(browser.tabs.has(other.id), false);
+});
+
+test("evaluate retries while a fresh tab is still on about:blank", async () => {
+  const { cua, browser } = harness();
+  const tab = await cua.open("https://site.test/article", { state: false });
+  browser.blankFailures = 2;
+  assert.equal(await tab.evaluate("1 + 1"), "eval:1 + 1");
+});
+
+test("calling a tab property like a method gets a precise hint", async () => {
+  const { notFunctionHint } = await import("../errors.mjs");
+  let error;
+  try { const t = { url: "https://x.test/" }; t.url(); } catch (e) { error = e; }
+  assert.match(notFunctionHint(error), /\.url is a property \(the page URL string\), not a method/);
+  assert.equal(notFunctionHint(new TypeError("foo is not a function")), null);
+  assert.equal(notFunctionHint(new Error("t.url is not a function")), null);
 });
