@@ -321,3 +321,56 @@ test("a reload that fails to connect is tried again", async () => {
     assert.deepEqual(readFileSync(done.path), b.body);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("resumeFrom continues an existing partial file on disk and verifies full sha256", async () => {
+  const b = resumableBridge({ cuts: [9] });
+  const dir = tmp();
+  const partial = path.join(dir, "takeout-001.zip.old.partial");
+  writeFileSync(partial, b.body.subarray(0, 9));
+  let servedRange = false;
+  const origRequest = b.obu.request;
+  b.obu.request = async (method, params) => {
+    if (method === "executeCdp" && params?.method === "IO.read") {
+      if (servedRange) return { data: "", eof: true };
+      servedRange = true;
+      return { base64Encoded: true, data: b.body.subarray(9).toString("base64"), eof: true };
+    }
+    if (method === "executeCdp" && params?.method === "Fetch.continueRequest" && String(params.commandParams.requestId).startsWith("again")) {
+      b.calls.push({ method, cdp: params.method, params });
+      setImmediate(() => {
+        for (const fn of b.listeners) fn({ method: "onCDPEvent", params: { source: { tabId: 6 }, method: "Fetch.requestPaused", params: { requestId: "rest", resourceType: "Document", responseStatusCode: 206, request: { url: b.url }, responseHeaders: [{ name: "Content-Type", value: "application/zip" }, { name: "Content-Disposition", value: 'attachment; filename="takeout-001.zip"' }, { name: "Content-Length", value: String(b.body.length - 9) }, { name: "Content-Range", value: `bytes 9-${b.body.length - 1}/${b.body.length}` }] } } });
+      });
+      return {};
+    }
+    return origRequest(method, params);
+  };
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    const armed = await host.startTabDownload({ tabId: 6, to: dir, resumeFrom: partial, resumeDelayMs: 1 });
+    b.start();
+    const done = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
+    assert.equal(done.status, "done");
+    assert.equal(done.bytes, 15);
+    assert.deepEqual(readFileSync(done.path), b.body);
+    assert.equal(done.sha256, createHash("sha256").update(b.body).digest("hex"));
+    assert.deepEqual(readdirSync(dir), ["takeout-001.zip"]);
+    const continued = b.calls.find(c => c.cdp === "Fetch.continueRequest" && String(c.params.commandParams.requestId).startsWith("again"));
+    assert.deepEqual(continued.params.commandParams.headers, [{ name: "User-Agent", value: "Brave" }, { name: "Range", value: "bytes=9-" }]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resumeFrom preserves the existing partial file when the server refuses Range", async () => {
+  const b = resumableBridge({ resumeStatus: 200 });
+  const dir = tmp();
+  const partial = path.join(dir, "takeout-001.zip.old.partial");
+  writeFileSync(partial, b.body.subarray(0, 9));
+  try {
+    const host = createHostOps({ obu: b.obu, ocu: {}, secrets: { close() {} } });
+    const armed = await host.startTabDownload({ tabId: 6, to: dir, resumeFrom: partial, resumeDelayMs: 1 });
+    b.start();
+    const view = await host.tabDownloadStatus({ id: armed.id, waitMs: 2000 });
+    assert.equal(view.status, "failed");
+    assert.match(view.error, /resume at 9 of 15 bytes got the whole file again/);
+    assert.deepEqual(readFileSync(partial), b.body.subarray(0, 9));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

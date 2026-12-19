@@ -868,9 +868,9 @@ export function createTabs(ctx) {
   const DOWNLOAD_ENDED = new Set(["done", "failed", "cancelled"]);
 
   async function captureDownload(tabId, options = {}) {
-    if (!isObject(options)) throw new Error("tab.captureDownload(options) takes { to, name, overwrite, timeoutMs, resumes, readTimeoutMs }");
+    if (!isObject(options)) throw new Error("tab.captureDownload(options) takes { to, name, overwrite, resumeFrom, timeoutMs, resumes, readTimeoutMs }");
     const tuning = Object.fromEntries(["resumes", "readTimeoutMs", "chunkBytes"].filter(key => Number.isSafeInteger(options[key]) && options[key] >= 0).map(key => [key, options[key]]));
-    const started = await ctx.host("startTabDownload", { tabId, to: options.to ?? null, name: options.name ?? null, overwrite: options.overwrite === true, timeoutMs: options.timeoutMs ?? 10 * 60_000, ...tuning }, 20_000);
+    const started = await ctx.host("startTabDownload", { tabId, to: options.to ?? null, name: options.name ?? null, overwrite: options.overwrite === true, resumeFrom: options.resumeFrom ?? null, timeoutMs: options.timeoutMs ?? 10 * 60_000, ...tuning }, 20_000);
     const id = started.id;
     const status = (waitMs = 0) => ctx.host("tabDownloadStatus", { id, waitMs }, waitMs + 10_000);
     async function wait(waitOptions = {}) {
