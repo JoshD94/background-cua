@@ -1,3 +1,4 @@
+import inspect
 import re
 import time
 
@@ -17,6 +18,28 @@ class Refused(Exception):
 
 def _is_url(s):
     return "://" in s or ("." in s and " " not in s and "/" in s)
+
+
+def _supports_kwarg(fn, name):
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in params)
+
+
+def _accepts_positional(fn, count):
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    pos = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(pos) >= count
 
 
 def _query_target(query):
@@ -108,10 +131,9 @@ class Broker:
         fid = item.get("folderId")
         if not fid:
             return None
-        try:
+        if _accepts_positional(self.vault.folder_name, 2):
             return self.vault.folder_name(fid, item.get("_vault"))
-        except TypeError:
-            return self.vault.folder_name(fid)
+        return self.vault.folder_name(fid)
 
     def _allowed(self, item):
         if item.get("type") != 1 or item.get("deletedDate"):
@@ -134,8 +156,13 @@ class Broker:
                 keys.add((host.lower(), user))
         return keys
 
-    def _logins(self, refresh=False):
-        bw_items = [i for i in self.vault.items(refresh=refresh) if self._allowed(i)]
+    def _logins(self, refresh=False, include_folders=False):
+        need_folders = include_folders or self.cfg.get("allowed_folders") is not None
+        if _supports_kwarg(self.vault.items, "include_folders"):
+            raw_items = self.vault.items(refresh=refresh, include_folders=need_folders)
+        else:
+            raw_items = self.vault.items(refresh=refresh)
+        bw_items = [i for i in raw_items if self._allowed(i)]
         if not self.cfg.get("brave_passwords", True):
             return bw_items
         brave_items = brave_store.list_items(self.cfg)
@@ -169,12 +196,12 @@ class Broker:
             out["username"] = login.get("username")
         return out
 
-    def _resync(self):
+    def _resync(self, include_folders=False):
         if hasattr(self.vault, "sync_if_stale"):
             self.vault.sync_if_stale()
         elif hasattr(self.vault, "sync"):
             self.vault.sync()
-        return self._logins(refresh=True)
+        return self._logins(refresh=True, include_folders=include_folders)
 
     def _filter_credentials(self, items, query=None, url=None):
         default = self.cfg["default_match"]
@@ -216,9 +243,9 @@ class Broker:
         return sorted(items, key=sort_key)
 
     def list_credentials(self, query=None, url=None):
-        items = self._filter_credentials(self._logins(), query, url)
+        items = self._filter_credentials(self._logins(include_folders=True), query, url)
         if not items and (query or url):
-            items = self._filter_credentials(self._resync(), query, url)
+            items = self._filter_credentials(self._resync(include_folders=True), query, url)
         return [self._public(i) for i in items]
 
     def _select(self, selector, match_target):
@@ -360,9 +387,9 @@ class Broker:
             except totp.TotpError as e:
                 if str(e) != "steam":
                     raise
-                try:
+                if _accepts_positional(self.vault.totp_via_cli, 2):
                     v = self.vault.totp_via_cli(item["id"], item.get("_vault"))
-                except TypeError:
+                else:
                     v = self.vault.totp_via_cli(item["id"])
             secret = False
         else:

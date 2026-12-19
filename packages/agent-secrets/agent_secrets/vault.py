@@ -1,10 +1,12 @@
-from concurrent.futures import ThreadPoolExecutor
+import concurrent.futures
 import contextlib
 import fcntl
+import inspect
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 
 from . import brave_store, config, store
@@ -30,6 +32,30 @@ def _now():
     return time.time()
 
 
+def _supports_kwarg(fn, name):
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in params)
+
+
+def _is_session_error(err):
+    msg = str(err).lower()
+    if "timed out" in msg or "not found" in msg:
+        return False
+    return any(tok in msg for tok in (
+        "vault is locked",
+        "locked",
+        "not logged in",
+        "unauthenticated",
+        "not authenticated",
+        "session",
+        "invalid master password",
+        "mac failed",
+    ))
+
+
 class Vault:
     def __init__(self, cfg=None, name=None, server_url=None, extra_ca_file=None):
         self.cfg = cfg or config.load()
@@ -43,6 +69,7 @@ class Vault:
         self.lock_file = os.path.join(self.state, "bw%s.lock" % suffix)
         self._items = None
         self._folders = None
+        self._cache_token = None
         self._last_sync_at = 0
 
     def _secret_key(self, kind):
@@ -86,7 +113,12 @@ class Vault:
             raise VaultError("bw %s timed out" % args[0])
         if r.returncode != 0:
             msg = (r.stderr or r.stdout or "").strip()
-            for s in secrets:
+            redact = list(secrets)
+            if env:
+                for key_name in ("BW_SESSION", "BW_PASSWORD", "BW_CLIENTSECRET"):
+                    if env.get(key_name):
+                        redact.append(env[key_name])
+            for s in redact:
                 if s:
                     msg = msg.replace(s, "[redacted]")
             raise VaultError("bw %s failed: %s" % (args[0], msg[:300]))
@@ -110,14 +142,67 @@ class Vault:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.session_file)
 
+    def _session_idle_expired(self, sess):
+        limit = self.cfg.get("lock_after_minutes") or 0
+        if limit <= 0:
+            return False
+        return (_now() - (sess.get("last_used") or 0)) >= limit * 60
+
+    def _session_cache_token(self):
+        sess = self._read_session()
+        if not sess or not sess.get("key") or self._session_idle_expired(sess):
+            return None
+        return (sess["key"], sess.get("last_sync") or 0)
+
+    def _invalidate_stale_cache(self):
+        if self._items is None and self._folders is None:
+            return
+        if self._cache_token is None:
+            return
+        if self._session_cache_token() != self._cache_token:
+            self._items = None
+            self._folders = None
+            self._cache_token = None
+
+    def _tmp_prefix(self):
+        return "bw-tmp-%s-" % (self.name or "personal")
+
+    def _cleanup_stale_tmp(self):
+        prefix = self._tmp_prefix()
+        try:
+            stale = [
+                e.path for e in os.scandir(self.state)
+                if e.name.startswith(prefix) and e.is_dir(follow_symlinks=False)
+            ]
+        except OSError:
+            return
+        if not stale:
+            return
+        with self._locked():
+            for p in stale:
+                shutil.rmtree(p, ignore_errors=True)
+
+    def _copy_data_file_private(self, src_data, tmp_dir):
+        os.chmod(tmp_dir, 0o700)
+        dst_data = os.path.join(tmp_dir, "data.json")
+        fd = os.open(dst_data, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as dst, open(src_data, "rb") as src:
+                shutil.copyfileobj(src, dst)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(dst_data)
+            raise
+
     def raw_status(self, session_key=None):
         env = {"BW_SESSION": session_key} if session_key else None
         out = self._run(["status"], env=env, timeout=30)
         return json.loads(out)
 
     def status(self):
-        sess = self._read_session()
-        st = self.raw_status(sess and sess.get("key"))
+        with self._locked():
+            sess = self._read_session()
+            st = self.raw_status(sess and sess.get("key"))
         return {
             "name": self.name or "personal",
             "status": st.get("status"),
@@ -149,13 +234,14 @@ class Vault:
         with self._locked():
             sess = self._read_session()
             if sess:
-                try:
-                    if self.raw_status(sess["key"]).get("status") == "unlocked":
-                        sess["last_used"] = _now()
-                        self._write_session(sess)
-                        return sess["key"]
-                except VaultError:
-                    pass
+                if sess.get("key") and not self._session_idle_expired(sess):
+                    try:
+                        if self.raw_status(sess["key"]).get("status") == "unlocked":
+                            sess["last_used"] = _now()
+                            self._write_session(sess)
+                            return sess["key"]
+                    except VaultError:
+                        pass
                 self._drop_session()
             self.configure_server()
             if self.raw_status().get("status") == "unauthenticated":
@@ -175,10 +261,12 @@ class Vault:
         now = _now()
         sess = self._read_session() or {}
         sess["last_sync"] = now
+        sess["last_used"] = now
         self._write_session(sess)
         self._last_sync_at = now
         self._items = None
         self._folders = None
+        self._cache_token = None
 
     def sync(self):
         key = self.unlock()
@@ -186,10 +274,21 @@ class Vault:
             self._sync_locked(key)
 
     def sync_if_stale(self, min_age_seconds=15):
-        sess = self._read_session() or {}
-        last = max(self._last_sync_at, sess.get("last_sync") or 0)
-        if last and (_now() - last) < min_age_seconds:
-            return False
+        with self._locked():
+            sess = self._read_session()
+            last = max(self._last_sync_at, (sess.get("last_sync") or 0) if sess else 0)
+            if last and (_now() - last) < min_age_seconds:
+                return False
+            if sess and sess.get("key") and not self._session_idle_expired(sess):
+                try:
+                    self._sync_locked(sess["key"])
+                    return True
+                except VaultError as e:
+                    if not _is_session_error(e):
+                        raise
+                    self._drop_session()
+            elif sess and self._session_idle_expired(sess):
+                self._drop_session()
         self.sync()
         return True
 
@@ -200,9 +299,12 @@ class Vault:
                 self._run(["lock"], env={"BW_SESSION": sess["key"]} if sess else None, timeout=30)
             finally:
                 self._drop_session()
-            self._items = None
+                self._items = None
+                self._folders = None
+                self._cache_token = None
 
     def maintain(self):
+        self._cleanup_stale_tmp()
         sess = self._read_session()
         if not sess:
             return "locked"
@@ -212,56 +314,110 @@ class Vault:
             return "locked after %d idle minutes" % (idle // 60)
         if _now() - sess.get("last_sync", 0) > self.cfg["sync_every_minutes"] * 60:
             with self._locked():
+                sess = self._read_session()
+                if not sess or not sess.get("key"):
+                    return "locked"
+                if _now() - sess.get("last_sync", 0) <= self.cfg["sync_every_minutes"] * 60:
+                    return "unlocked, idle %d min" % ((_now() - sess.get("last_used", 0)) // 60)
                 self._sync_locked(sess["key"])
             return "synced"
         return "unlocked, idle %d min" % (idle // 60)
 
-    def _fast_key(self):
-        sess = self._read_session()
-        if not sess or not sess.get("key"):
-            return None
-        idle = _now() - sess.get("last_used", 0)
-        if idle < max(60, (self.cfg["lock_after_minutes"] - 2) * 60):
-            sess["last_used"] = _now()
-            self._write_session(sess)
-            return sess["key"]
-        return None
+    def _run_with_session(self, args, timeout=120):
+        with self._locked():
+            sess = self._read_session()
+            if sess and sess.get("key") and not self._session_idle_expired(sess):
+                try:
+                    out = self._run(args, env={"BW_SESSION": sess["key"]}, timeout=timeout)
+                    sess["last_used"] = _now()
+                    self._write_session(sess)
+                    return out
+                except VaultError as e:
+                    if not _is_session_error(e):
+                        raise
+                    self._drop_session()
+            elif sess and self._session_idle_expired(sess):
+                self._drop_session()
+        key = self.unlock()
+        with self._locked():
+            return self._run(args, env={"BW_SESSION": key}, timeout=timeout)
 
-    def _fetch_items_and_folders(self, key):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_items = pool.submit(self._run, ["list", "items"], {"BW_SESSION": key}, 120)
-            f_folders = pool.submit(self._run, ["list", "folders"], {"BW_SESSION": key}, 60)
-            raw = json.loads(f_items.result())
-            folders = {f["id"]: f["name"] for f in json.loads(f_folders.result())}
+    def _load_items_pair(self, key, include_folders):
+        if include_folders:
+            src_dir = config.ensure_private_dir(config.bw_data_dir(self.name))
+            src_data = os.path.join(src_dir, "data.json")
+            if os.path.isfile(src_data):
+                with tempfile.TemporaryDirectory(prefix=self._tmp_prefix(), dir=self.state) as tmp:
+                    self._copy_data_file_private(src_data, tmp)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                        f_items = ex.submit(self._run, ["list", "items"], {"BW_SESSION": key}, 120)
+                        f_folders = ex.submit(
+                            self._run,
+                            ["list", "folders"],
+                            {"BW_SESSION": key, "BITWARDENCLI_APPDATA_DIR": tmp},
+                            60,
+                        )
+                        raw_items = f_items.result()
+                        raw_folders = f_folders.result()
+                raw = json.loads(raw_items)
+                folders = {f["id"]: f["name"] for f in json.loads(raw_folders)}
+            else:
+                raw = json.loads(self._run(["list", "items"], env={"BW_SESSION": key}, timeout=120))
+                folders = {f["id"]: f["name"] for f in json.loads(
+                    self._run(["list", "folders"], env={"BW_SESSION": key}, timeout=60))}
+        else:
+            raw = json.loads(self._run(["list", "items"], env={"BW_SESSION": key}, timeout=120))
+            folders = None
         tag = self.name or "personal"
         for item in raw:
             item["_vault"] = tag
         return raw, folders
 
-    def items(self, refresh=False):
-        if self._items is None or refresh:
-            key = self._fast_key()
-            if key:
-                try:
-                    with self._locked():
-                        self._items, self._folders = self._fetch_items_and_folders(key)
-                    return self._items
-                except VaultError:
-                    pass
-            key = self.unlock()
+    def items(self, refresh=False, include_folders=False):
+        self._invalidate_stale_cache()
+        if self._items is None or refresh or (include_folders and self._folders is None):
+            loaded = False
+            token = None
             with self._locked():
-                self._items, self._folders = self._fetch_items_and_folders(key)
+                sess = self._read_session()
+                if sess and sess.get("key") and not self._session_idle_expired(sess):
+                    try:
+                        raw, folders = self._load_items_pair(sess["key"], include_folders)
+                        sess["last_used"] = _now()
+                        self._write_session(sess)
+                        token = (sess["key"], sess.get("last_sync") or 0)
+                        loaded = True
+                    except VaultError as e:
+                        if not _is_session_error(e):
+                            raise
+                        self._drop_session()
+                elif sess and self._session_idle_expired(sess):
+                    self._drop_session()
+            if not loaded:
+                key = self.unlock()
+                with self._locked():
+                    raw, folders = self._load_items_pair(key, include_folders)
+                    token = self._session_cache_token()
+            self._items = raw
+            if include_folders:
+                self._folders = folders
+            elif refresh:
+                self._folders = None
+            self._cache_token = token
         return self._items
 
     def folder_name(self, folder_id):
+        if not folder_id:
+            return None
+        self._invalidate_stale_cache()
         if self._folders is None:
-            self.items()
-        return self._folders.get(folder_id) if folder_id else None
+            raw = json.loads(self._run_with_session(["list", "folders"], timeout=120))
+            self._folders = {f["id"]: f["name"] for f in raw}
+            self._cache_token = self._session_cache_token()
+        return self._folders.get(folder_id)
 
     def totp_via_cli(self, item_id):
-        key = self.unlock()
-        with self._locked():
-            return self._run(["get", "totp", item_id], env={"BW_SESSION": key}).strip()
+        return self._run_with_session(["get", "totp", item_id], timeout=90).strip()
 
     def create_login_item(self, name, username, password, uris, totp=None, notes=None):
         key = self.unlock()
@@ -275,6 +431,7 @@ class Vault:
         with self._locked():
             out = self._run(["create", "item"], env={"BW_SESSION": key}, secrets=(password, enc), stdin_data=enc)
         self._items = None
+        self._cache_token = None
         return json.loads(out)["id"]
 
     def delete_item(self, item_id, permanent=True):
@@ -283,6 +440,7 @@ class Vault:
             self._run(["delete", "item", item_id] + (["--permanent"] if permanent else []),
                       env={"BW_SESSION": key})
         self._items = None
+        self._cache_token = None
 
 
 class VaultPool:
@@ -320,14 +478,34 @@ class VaultPool:
                 active.append(v)
         return active
 
-    def items(self, refresh=False):
-        active = self._active_vaults()
-        if len(active) <= 1:
-            return active[0].items(refresh=refresh) if active else []
+    def _parallel(self, vaults, fn):
+        if len(vaults) <= 1:
+            return [fn(v) for v in vaults]
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(vaults))
+        futs = [ex.submit(fn, v) for v in vaults]
+        fut_to_idx = {f: idx for idx, f in enumerate(futs)}
+        results = [None] * len(vaults)
+        failed = False
+        try:
+            for f in concurrent.futures.as_completed(futs):
+                results[fut_to_idx[f]] = f.result()
+            return results
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            ex.shutdown(wait=not failed, cancel_futures=failed)
+
+    def items(self, refresh=False, include_folders=False):
         merged = []
-        with ThreadPoolExecutor(max_workers=len(active)) as pool:
-            for chunk in pool.map(lambda v: v.items(refresh=refresh), active):
-                merged.extend(chunk)
+
+        def _fetch(v):
+            if _supports_kwarg(v.items, "include_folders"):
+                return v.items(refresh=refresh, include_folders=include_folders)
+            return v.items(refresh=refresh)
+
+        for batch in self._parallel(self._active_vaults(), _fetch):
+            merged.extend(batch)
         return merged
 
     def folder_name(self, folder_id, vault_name=None):
@@ -339,22 +517,10 @@ class VaultPool:
         return self._by_name(vault_name).totp_via_cli(item_id)
 
     def unlock(self):
-        active = self._active_vaults()
-        if len(active) <= 1:
-            for v in active:
-                v.unlock()
-            return
-        with ThreadPoolExecutor(max_workers=len(active)) as pool:
-            list(pool.map(lambda v: v.unlock(), active))
+        self._parallel(self._active_vaults(), lambda v: v.unlock())
 
     def sync(self):
-        active = self._active_vaults()
-        if len(active) <= 1:
-            for v in active:
-                v.sync()
-            return
-        with ThreadPoolExecutor(max_workers=len(active)) as pool:
-            list(pool.map(lambda v: v.sync(), active))
+        self._parallel(self._active_vaults(), lambda v: v.sync())
 
     def sync_if_stale(self, min_age_seconds=15):
         active = self._active_vaults()
@@ -367,13 +533,7 @@ class VaultPool:
             except VaultError as e:
                 return False, e
 
-        if len(active) == 1:
-            synced, err = _one(active[0])
-            if err:
-                raise err
-            return synced
-        with ThreadPoolExecutor(max_workers=len(active)) as pool:
-            results = list(pool.map(_one, active))
+        results = self._parallel(active, _one)
         if all(err is not None for _, err in results):
             raise results[0][1]
         return any(synced for synced, _ in results)
@@ -390,30 +550,41 @@ class VaultPool:
             parts.append("%s: %s" % (v.name or "personal", v.maintain()))
         return "; ".join(parts)
 
+    def _extra_status(self, v):
+        try:
+            vs = v.status()
+            return {
+                "name": v.name,
+                "status": vs.get("status"),
+                "server": vs.get("server"),
+                "last_sync": vs.get("last_sync"),
+                "configured": True,
+            }
+        except VaultError as e:
+            return {"name": v.name, "server": v.server_url, "configured": True, "error": str(e)}
+
     def status(self):
+        extra_names = [v.name for v in self.extras]
         configured_extras = [v for v in self.extras if v.configured()]
-        with ThreadPoolExecutor(max_workers=1 + len(configured_extras)) as pool:
-            f_primary = pool.submit(self.primary.status)
-            f_extras = {v.name: pool.submit(v.status) for v in configured_extras}
-            st = f_primary.result()
-            extra_names = [v.name for v in self.extras]
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(configured_extras) + 2)
+        failed = False
+        try:
+            primary_fut = ex.submit(self.primary.status)
+            brave_fut = ex.submit(brave_store.status, self.cfg)
+            extra_futs = {v.name: ex.submit(self._extra_status, v) for v in configured_extras}
+            st = primary_fut.result()
             st["credentials_stored"] = store.status(extra_names)
             extra_status = []
             for v in self.extras:
-                if v.configured():
-                    try:
-                        vs = f_extras[v.name].result()
-                        extra_status.append({
-                            "name": v.name,
-                            "status": vs.get("status"),
-                            "server": vs.get("server"),
-                            "last_sync": vs.get("last_sync"),
-                            "configured": True,
-                        })
-                    except VaultError as e:
-                        extra_status.append({"name": v.name, "server": v.server_url, "configured": True, "error": str(e)})
+                if v.name in extra_futs:
+                    extra_status.append(extra_futs[v.name].result())
                 else:
                     extra_status.append({"name": v.name, "server": v.server_url, "configured": False, "status": "not_configured"})
-        st["extra_vaults"] = extra_status
-        st["brave_passwords"] = brave_store.status(self.cfg)
-        return st
+            st["extra_vaults"] = extra_status
+            st["brave_passwords"] = brave_fut.result()
+            return st
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            ex.shutdown(wait=not failed, cancel_futures=failed)
